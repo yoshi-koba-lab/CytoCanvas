@@ -1,0 +1,108 @@
+{
+ "_comment": "生成物。手で編集しない。frontend/src/render/colormap.ts と backend/core/binning.py の両方がこれを読み、同一の色を出す。",
+ "_generated_from": "matplotlib 3.9.2",
+ "_format": "lut = base64(256*3 uint8 RGB)",
+ "_n": 256,
+ "order": [
+  "flowjo",
+  "grey",
+  "turbo",
+  "jet",
+  "viridis",
+  "plasma",
+  "magma",
+  "inferno",
+  "cividis",
+  "hot",
+  "bone",
+  "cool",
+  "spectral",
+  "cubehelix"
+ ],
+ "maps": {
+  "flowjo": {
+   "label": "FlowJo風",
+   "desc": "青緑→緑→黄→橙→赤。FlowJoの既定に近い",
+   "bg": "light",
+   "lut": "AJbIAJbGAJfEAJfBAJi/AJi9AJm7AJm5AJq2AJq0AJuyAJuwAJyuAJyrAJ2pAJ2nAJ6lAJ6jAJ6gAJ+eAJ+cAKCaAKCYAKGVAKGTAKKRAKKPAKONAKOLAKSIAKSGAKWEAKWCAKaAAKZ9AKZ7AKd5AKd3AKh1AKhyAKlwAKluAKpsAKpqAKtnAKtlAKxjAKxhAK1fAK1cAK5aAK5YAK5WAK9UAK9RALBPALBNALFLALFJALJGALJEALNCALNAALQ+AbQ8BbU7CLY6DLY5D7c4E7g3F7g2Grk1Hro0IbszJbsyKbwxLL0wML0wM74vN78uO78tPsAsQsErRcIqScIpTcMoUMQnVMQmV8UlW8YkX8cjYsciZsghaskgbckgccofdMseeMsdfMwcf80bg84ahs4Zis8YjtAXkdAWldEVmNIUnNMToNMSo9QRp9UQqtUQrtYPstcOtdcNudgMvdkLwNoKxNoJx9sIy9wHz9wG0t0F1t4E2d8D3d8C4eAB5OEA5uAA598A590A59wA6NoA6NkA6dcA6dYA6dQA6tMA6tEA69AA684A680A7MsA7MoA7MgA7ccA7cUA7sQA7sIA7sEA778A774A8LwA8LsA8LoA8bgA8bcA8rUA8rQA8rIA87EA868A9K4A9KwA9KsA9akA9agA9aYA9qUA9qMA96IA96AA958A+J0A+JwA+ZoA+ZkA+ZcA+pYA+pQA+5MA+5EA+5AA/I4A/I0A/YsA/YoA/YgA/ocA/oUA/4QA/4IA/4EA/n8B/X0B/XwB/HoB+3gC+3YC+nUC+nMD+XED+G8D+G4E92wE9moE9mkF9WcF9GUF9GMG82IG82AG8l4H8VwH8VsH8FkH71cI71YI7lQI7lIJ7VAJ7E8J7E0K60sK6kkK6kgL6UYL6UQL6EMM50EM5z8M5j0M5TwN5ToN5DgN5DcO4zUO4jMO4jEP4TAP4C4P4CwQ3yoQ3ykQ3icR3SUR3SQR3CIR2yAS2x4S2h0S2hsT2RkT2BcT2BYU1xQU"
+  },
+  "grey": {
+   "label": "グレー",
+   "desc": "淡灰→黒。白背景の論文figに",
+   "bg": "light",
+   "lut": "zc3NzMzMy8vLy8vLysrKycnJyMjIx8fHx8fHxsbGxcXFxMTEw8PDw8PDwsLCwcHBwMDAv7+/v7+/vr6+vb29vLy8u7u7u7u7urq6ubm5uLi4t7e3tra2tra2tbW1tLS0s7OzsrKysrKysbGxsLCwr6+vrq6urq6ura2trKysq6urqqqqqqqqqampqKiop6enpqampqampaWlpKSko6OjoqKioqKioaGhoKCgn5+fnp6enp6enZ2dnJycm5ubmpqampqamZmZmJiYl5eXlpaWlpaWlZWVlJSUk5OTkpKSkpKSkZGRkJCQj4+Pjo6OjY2NjY2NjIyMi4uLioqKiYmJiYmJiIiIh4eHhoaGhYWFhYWFhISEg4ODgoKCgYGBgYGBgICAf39/fn5+fX19fX19fHx8e3t7enp6eXl5eXl5eHh4d3d3dnZ2dXV1dXV1dHR0c3NzcnJycXFxcXFxcHBwb29vbm5ubW1tbW1tbGxsa2trampqaWlpaWlpaGhoZ2dnZmZmZWVlZGRkZGRkY2NjYmJiYWFhYGBgYGBgX19fXl5eXV1dXFxcXFxcW1tbWlpaWVlZWFhYWFhYV1dXVlZWVVVVVFRUVFRUU1NTUlJSUVFRUFBQUFBQT09PTk5OTU1NTExMTExMS0tLSkpKSUlJSEhISEhIR0dHRkZGRUVFREREREREQ0NDQkJCQUFBQEBAQEBAPz8/Pj4+PT09PDw8Ozs7Ozs7Ojo6OTk5ODg4Nzc3Nzc3NjY2NTU1NDQ0MzMzMzMzMjIyMTExMDAwLy8vLy8vLi4uLS0tLCwsKysrKysrKioqKSkpKCgoJycnJycnJiYmJSUlJCQkIyMjIyMjIiIiISEhICAgHx8fHx8fHh4eHR0dHBwcGxsbGxsbGhoaGRkZGBgYFxcXFxcXFhYWFRUVFBQUExMTEhISEhISEREREBAQDw8PDg4ODg4ODQ0NDAwMCwsLCgoKCgoKCQkJCAgIBwcHBgYGBgYGBQUFBAQEAwMDAgICAgICAQEBAAAA"
+  },
+  "turbo": {
+   "label": "Turbo",
+   "desc": "虹色だが知覚的に滑らか。jetの改良版で密度差が見やすい",
+   "bg": "light",
+   "lut": "MBI7MhVDMxhKNBtRNR5YNiFfNyRmOCdtOSpzOi15Oy+APDKGPTWLPjiRPzuXPz6cQECiQUOnQUasQkmxQku1Q066RFG/RFTDRFbHRVnLRVzPRV7TRmHWRmTaRmbdRmngRmvjR27mR3HpR3PrR3buR3jwR3vyRn30RoD2RoL4RoX6Rof7RYr8RYz9RI/+Q5H+QpT/QZb/QJn/Ppv+PZ7+O6D9OqP8OKX7N6j6Nav4M633Ma/1L7L0LrTyLLfwKrnuKLzrJ77pJcDnI8PkIsXiIMffH8ndHsvaHM3YG9DVGtLSGtTQGdXNGNfKGNnIGNvFGN3CGN7AGOC9GeK7GeO5GuS2HOa0HeeyH+mvIOqsIuuqJeynJ+6kKu+hLPCeL/GbMvKYNfOUOPSRPPWOP/aKQ/eHRviESviATvl9Uvp6Vfp2WftzXfxvYfxsZf1paf1mbf5icf5fdf5cef5Zff9WgP9ThP9RiP9Oi/9Lj/9Jkv9Hlv5Emf5CnP5An/0/of09pPw8p/w6qfs5rPs4r/o3sfk2tPg2t/c1ufY1vPU0vvQ0wfM0w/E0xvA0yO80y+00zew00Oo00uk11Oc11+U12eQ22+I23eA339834d0349s45dk459c56dU569M57NE67s8678068cs68sk69Mc69cU69sM698E6+L45+bw5+ro5+7g4+7Y3/LM2/LE2/a41/aw0/qkz/qcy/qQx/qEw/p4v/pst/pks/pYr/pMq/pAp/Y0n/Yom/Icl/IQj+4Ei+34h+nsf+Xge+XUd+HIc928a9mwZ9WkY9GYX82MV8mAU8V0T8FsS71gR7VUQ7FMP61AO6k4N6EsM50kM5UcL5EUK4kMK4UEJ3z8I3T0I3DsH2jkH2DcG1jUG1DMF0jEF0C8Fzi0EzCsEyioEyCgDxSYDwyUDwSMCviECvCACuR4Ctx0CtBsBshoBrxgBrBcBqRYBpxQBpBMBoRIBnhABmw8BmA4BlQ0BkgsBjgoBiwkCiAgChQcCgQYCfgUCegQD"
+  },
+  "jet": {
+   "label": "Jet（従来の虹色）",
+   "desc": "MATLAB由来。見慣れているが知覚的には非均一",
+   "bg": "light",
+   "lut": "AACAAACEAACJAACNAACSAACWAACbAACfAACkAACoAACtAACyAAC2AAC7AAC/AADEAADIAADNAADRAADWAADaAADfAADjAADoAADtAADxAAD2AAD6AAD/AAD/AAD/AAD/AAD/AAT/AAj/AAz/ABD/ABT/ABj/ABz/ACD/ACT/ACj/ACz/ADD/ADT/ADj/ADz/AED/AET/AEj/AEz/AFD/AFT/AFj/AFz/AGD/AGT/AGj/AGz/AHD/AHT/AHj/AHz/AID/AIT/AIj/AIz/AJD/AJT/AJj/AJz/AKD/AKT/AKj/AKz/ALD/ALT/ALj/ALz/AMD/AMT/AMj/AMz/AND/ANT/ANj/ANz+AOD7AOT4Auj0BuzxCfDuDPTrD/jnE/zkFv/hGf/eHP/bH//XI//UJv/RKf/OLP/KMP/HM//ENv/BOf++PP+6QP+3Q/+0Rv+xSf+tTf+qUP+nU/+kVv+gWv+dXf+aYP+XY/+UZv+Qav+Nbf+KcP+Hc/+Dd/+Aev99ff96gP93g/9zh/9wiv9tjf9qkP9mlP9jl/9gmv9dnf9aoP9WpP9Tp/9Qqv9Nrf9Jsf9GtP9Dt/9Auv88vv85wf82xP8zx/8wyv8szv8p0f8m1P8j1/8f2/8c3v8Z4f8W5P8T5/8P6/8M7v8J8fwG9PgC+PUA+/EA/u0A/+oA/+YA/+IA/94A/9sA/9cA/9MA/9AA/8wA/8gA/8QA/8EA/70A/7kA/7YA/7IA/64A/6sA/6cA/6MA/58A/5wA/5gA/5QA/5EA/40A/4kA/4YA/4IA/34A/3oA/3cA/3MA/28A/2wA/2gA/2QA/2AA/10A/1kA/1UA/1IA/04A/0oA/0cA/0MA/z8A/zsA/zgA/zQA/zAA/y0A/ykA/yUA/yIA/x4A/xoA/xYA/xMA+g8A9gsA8QgA7QQA6AAA5AAA3wAA2gAA1gAA0QAAzQAAyAAAxAAAvwAAuwAAtgAAsgAArQAAqAAApAAAnwAAmwAAlgAAkgAAjQAAiQAAhAAAgAAA"
+  },
+  "viridis": {
+   "label": "Viridis",
+   "desc": "知覚均一・色覚多様性に配慮",
+   "bg": "dark",
+   "lut": "RAFURAJWRQRXRQVZRgdaRghcRgpdRgteRw1gRw5hRxBjRxFkRxNlSBRnSBZoSBdpSBhqSBpsSBttSBxuSB1vSB9wSCBxSCFzSCN0SCR1SCV2SCZ3SCh4SCl5Ryp6Ryx6Ry17Ry58Ry99RjB+RjJ+RjN/RjSARTWBRTeBRTiCRDmDRDqDRDuEQz2EQz6FQj+FQkCGQkGGQUKHQUSHQEWIQEaIP0eIP0iJPkmJPkqJPkyKPU2KPU6KPE+KPFCLO1GLO1KLOlOLOlSMOVWMOVaMOFiMOFmMN1qMN1uNNlyNNl2NNV6NNV+NNGCNNGGNM2KNM2ONMmSOMmWOMWaOMWeOMWiOMGmOMGqOL2uOL2yOLm2OLm6OLm+OLXCOLXGOLHGOLHKOLHOOK3SOK3WOKnaOKneOKniOKXmOKXqOKXuOKHyOKH2OJ36OJ3+OJ4COJoGOJoKOJoKOJYOOJYSOJYWOJIaOJIeOI4iOI4mOI4qNIouNIoyNIo2NIY6NIY+NIZCNIZGMIJKMIJKMIJOMH5SMH5WLH5aLH5eLH5iLH5mKH5qKHpuKHpyJHp2JH56JH5+IH6CIH6GIH6GHH6KHIKOGIKSGIaWFIaaFIqeFIqiEI6mDJKqDJauCJayCJq2BJ62BKK6AKa9/KrB/LLF+LbJ9LrN8L7R8MbV7MrZ6NLZ5Nbd5N7h4OLl3Orp2O7t1Pbx0P7xzQL1yQr5xRL9wRsBvSMFuSsFtTMJsTsNrUMRqUsVpVMVoVsZnWMdlWshkXMhjXsliYMpgY8tfZcteZ8xcac1bbM1abs5YcM9Xc9BWddBUd9FTetFRfNJQf9NOgdNNhNRLhtVJidVIi9ZGjtZFkNdDk9dBldhAmNg+m9k8ndk7oNo5oto3pds2qNs0qtwyrdwwsN0vst0ttd4ruN4put4ovd8mwN8lwt8jxeAhyOAgyuEfzeEd0OEc0uIb1eIa2OIZ2uMZ3eMY3+MY4uQY5eQZ5+QZ6uUa7OUb7+Uc8eUd9OYe9uYg+OYh++cj/ecl"
+  },
+  "plasma": {
+   "label": "Plasma",
+   "desc": "知覚均一。紫→桃→黄で明暗差が大きい",
+   "bg": "dark",
+   "lut": "DQiHEAeIEweJFgeKGQaMGwaNHQaOIAaPIgaQJAaRJgWRKAWSKgWTLAWULgWVLwWWMQWXMwWXNQSYNwSZOASaOgSaPASbPgScPwScQQSdQwOeRAOeRgOfSAOfSQOgSwOhTAKhTgKiUAKiUQKjUwKjVQKkVgGkWAGkWQGlWwGlXAGmXgGmYAGmYQCnYwCnZACnZgCnZwCoaQCoagCobACobgCobwCocQCocgGodAGodQGodwGoeAGoegKoewKofQOofgOogASogQSngwWnhAWnhgamhwemiAimigmliwqljQuljgykjw2kkQ6jkg+jlBCilRGhlhOhmBSgmRWfmhafnBeenRidnhmdoBqcoRuboh2aox6apR+ZpiCYpyGXqCKWqiOVqySUrCaUrSeTriiSsCmRsSqQsiuPsyyOtC6NtS+MtjCLtzGKuDKJujOIuzSIvDWHvTeGvjiFvzmEwDqDwTuCwjyBwz2AxD5/xUB+xkF9x0J8yEN7yUR6ykV6y0Z5zEd4zEl3zUp2zkt1z0x00E1z0U5y0k9x01Fx1FJw1VNv1VRu1lVt11Zs2Fdr2Vhq2lpq2ltp21xo3F1n3V5m3l9l3mFk32Jj4GNj4WRi4mVh4mZg42hf5Gle5Wpd5Wtd5mxc525b529a6HBZ6XFY6XJX6nRX63VW63ZV7HdU7XlT7XpS7ntR73xR735Q8H9P8IBO8YFN8YNM8oRL84VL84dK9IhJ9IlI9YtH9YxG9o1F9o9E95BE95FD95NC+JRB+JVA+Zc/+Zg++Zo++ps9+pw8+p47+586+6E5+6I4/KM4/KU3/KY2/Kg1/Kk0/asz/awz/a4y/a8x/bEw/bIv/bQv/bUu/rct/rgs/ros/rsr/r0q/r4q/sAp/cIp/cMo/cUn/cYn/cgn/com/csm/M0l/M4l/NAl/NIl+9Mk+9Uk+9ck+tgk+tok+dwk+d0l+N8l+OEl9+Il9+Ql9uYm9ugm9ekm9esn9O0n8+4n8/An8vIn8fQm8fUl8Pck8Pkh"
+  },
+  "magma": {
+   "label": "Magma",
+   "desc": "知覚均一。黒背景で映える",
+   "bg": "dark",
+   "lut": "AAAEAQAFAQEGAQEIAgEJAgILAgINAwMPAwMSBAQUBQQWBgUYBgUaBwYcCAceCQcgCggiCwkkDAkmDQopDgsrEAstEQwvEg0xEw00FA42FQ44Fg87GA89GRA/GhBCHBBEHRFHHhFJIBFLIRFOIhFQJBJTJRJVJxJYKRFaKhFcLBFfLRFhLxFjMRFlMxBnNBBpNhBrOBBsOQ9uOw9wPQ9xPw9yQA90Qg91RA92RRB3RxB4SRB4ShB5TBF6ThF7TxJ7URJ8UhN8VBN9VhR9VxV+WRV+WhZ+XBZ/XRd/Xxh/YBiAYhmAZBqAZRqAZxuAaByBahyBax2BbR2Bbh6BcB+Bch+BcyCBdSGBdiGBeCKBeSKCeyOCfCOCfiSCgCWCgSWBgyaBhCaBhieBiCeBiSiBiymBjCmBjiqBkCqBkSuBkyuAlCyAliyAmC2AmS2Amy5/nC5/ni9/oC9/oTB+ozB+pTF+pjF9qDJ9qjN9qzN8rTR8rjR7sDV7sjV7szZ6tTZ6tzd5uDd5ujh4vDl4vTl3vzp3wDp2wjt1xDx1xTx0xz1zyD5zyj5yzD9xzUBxz0Bw0EFv0kJv00Nu1URt1kVs2EVs2UZr20dq3Ehp3klo30po4Exn4k1m405l5E9k5VBk51Jj6FNi6VRi6lZh61dg7Fhg7Vpf7lte711e8F9e8WBd8mJd8mRc82Vc9Gdc9Glc9Wtc9mxc9m5c93Bc93Jc+HRc+HZc+Xhd+Xld+Xtd+n1e+n9e+oFf+4Nf+4Vg+4dh/Ilh/Ipi/Ixj/I5k/JBl/ZJm/ZRn/ZZo/Zhp/Zpq/Ztr/p1s/p9t/qFu/qNv/qVx/qdy/qlz/qp0/qx2/q53/rB4/rJ6/rR7/rZ8/rd+/rl//ruB/r2C/r+E/sGF/sKH/sSI/saK/siM/sqN/syP/s2Q/s+S/tGU/tOV/tWX/teZ/tia/dqc/dye/d6g/eCh/eKj/eOl/eWn/eep/emq/eus/Oyu/O6w/PCy/PK0/PS2/Pa4/Pe5/Pm7/Pu9/P2/"
+  },
+  "inferno": {
+   "label": "Inferno",
+   "desc": "知覚均一。magmaより高輝度側が黄色い",
+   "bg": "dark",
+   "lut": "AAAEAQAFAQEGAQEIAgEKAgIMAgIOAwIQBAMSBAMUBQQXBgQZBwUbCAUdCQYfCgciCwckDAgmDQgpDgkrEAktEQowEgoyFAs0FQs3Fgs5GAw8GQw+GwxBHAxDHgxFHwxIIQxKIwxMJAxPJgxRKAtTKQtVKwtXLQtZLwpbMQpcMgpeNApfNglhOAliOQljOwlkPQllPglmQApnQgpoRApoRQppRwtqSQtqSgxrTAxrTQ1sTw1sUQ5sUg5tVA9tVQ9tVxBuWRBuWhFuXBJuXRJuXxNuYRNuYhRuZBVuZRVuZxZuaRZuahdubBhubRhubxlucRluchpudBpudRtudxxteBxteh1tfB1tfR5tfx5sgB9sgiBshCBrhSFrhyFriCJqiiJqjCNpjSNpjyRpkCVokiVokyZnlSZnlydmmCdmmihlmylknSlknypjoCpjoitioyxhpSxgpi1gqC5fqS5eqy9erTBdrjBcsDFbsTJaszJatDNZtjRYtzVXuTVWujZVvDdUvThTvzlSwDpRwTpQwztPxDxOxj1Nxz5MyD9LykBKy0FJzEJIzkNHz0RG0EVF0kZE00dD1EhC1UpB10s/2Ew+2U092k4821A73VE63lI431M34FU24VY14lc041kz5Fox5Vww5l0v514u6GAt6WEr6mMq62Qp62Yo7Gcm7Wkl7mok72wj724h8G8g8XEf8XMd8nQc83Yb83gZ9HkY9XsX9X0V9n4U9oAT94IS94QQ+IUP+IcO+IkM+YsL+YwK+Y4J+pAI+pIH+pQH+5YG+5cG+5kG+5sG+50H/J8H/KEI/KMJ/KUK/KYM/KgN/KoP/KwR/K4S/LAU/LIW/LQY+7Ya+7gd+7of+7wh+74j+sAm+sIo+sQq+sYt+ccv+cky+cs1+M03+M8699E999NA9tVD9tdG9dlJ9dtM9N1P9N9T9OFW8+Na8+Vd8uZh8uhl8upp8ext8e1x8e918fF58vJ98vSC8/WG8/aK9PiO9fmS9vqW+Pua+fyd+v2h/P+k"
+  },
+  "cividis": {
+   "label": "Cividis",
+   "desc": "第二色覚（P型・D型）でも判別できるよう最適化",
+   "bg": "dark",
+   "lut": "ACJOACNPACRRACVTACVUACZWACdYAChZAChbACldACpfACphACtiACxkACxmAC1oAC5qAC5sAC9tADBvADBwADFwADFxATJxBTNxCDNwDDRwDzVwEjVwFDZwFjdwGDdvGjhvHDlvHjpvIDpvITtuIzxuJDxuJj1uJz5uKT9uKj9tK0BtLUFtLkFtL0JtMUNtMkNtM0RtNEVsNUVsNkZsOEdsOUhsOkhsO0lsPEpsPUpsPktsP0xsQExsQU1sQk5sQ05sRE9sRVBsRlFsR1FsSFJsSVNsSlNsS1RsTFVsTVVsTlZsT1dsUFdsUVhtUlltU1ptVFptVVttVVxtVlxtV11tWF5tWV5uWl9uW2BuXGFuXWFuXmJuXmNvX2NvYGRvYWVvYmVvY2ZwZGdwZWhwZWhwZmlwZ2pxaGpxaWtxamxxa21ybG1ybG5ybW9ybm9zb3BzcHFzcXJ0cnJ0cnN0c3R1dHR1dXV1dnZ2d3d2d3d3eHh3eXl3enp4e3p4fHt4fXx4fnx4fn14f354gH94gX94goB5g4F5hIJ5hYJ5hoN5h4R4iIV4iYV4ioZ4i4d4jIh4jYh4jol4j4p4kIt4kYt4kox4ko14k454lI53lY93lpB3l5F3mJJ3mZJ3mpN2m5R2nJV2nZV2npZ2n5d1oJh1oZl1opl1o5p0pJt0pZx0ppx0p51zqJ5zqZ9zqqBzq6ByrKFyraJyrqNxr6RxsKVxsaVws6ZwtKdvtahvtqlvt6luuKpuuattuqxtu61tvK5sva5svq9rv7BrwLFqwbJqwrNpw7NpxLRoxbVoxrZnx7dnyLhmyblly7llzLpkzbtjzrxjz71i0L5i0b9h0sBg08Bf1MFf1cJe1sNd18Rc2cVc2sZb28da3MhZ3chY3slY38pX4MtW4cxV4s1U5M5T5c9S5tBR59FQ6NJP6dNO6tNM69RL7dVK7tZJ79dI8NhG8dlF8tpE89tC9dxB9t0/994++N88+eA6++E4/OI2/eM0/uQ0/uU1/uY2/ug4"
+  },
+  "hot": {
+   "label": "Hot（黒→赤→黄→白）",
+   "desc": "高密度が白飛びして目立つ",
+   "bg": "dark",
+   "lut": "CwAADQAAEAAAEgAAFQAAGAAAGgAAHQAAIAAAIgAAJQAAJwAAKgAALQAALwAAMgAANQAANwAAOgAAPAAAPwAAQgAARAAARwAASgAATAAATwAAUQAAVAAAVwAAWQAAXAAAXwAAYQAAZAAAZgAAaQAAbAAAbgAAcQAAdAAAdgAAeQAAewAAfgAAgQAAgwAAhgAAiQAAiwAAjgAAkAAAkwAAlgAAmAAAmwAAngAAoAAAowAApQAAqAAAqwAArQAAsAAAswAAtQAAuAAAugAAvQAAwAAAwgAAxQAAyAAAygAAzQAAzwAA0gAA1QAA1wAA2gAA3QAA3wAA4gAA5AAA5wAA6gAA7AAA7wAA8gAA9AAA9wAA+QAA/AAA/wAA/wIA/wUA/wgA/woA/w0A/xAA/xIA/xUA/xcA/xoA/x0A/x8A/yIA/yUA/ycA/yoA/ywA/y8A/zIA/zQA/zcA/zoA/zwA/z8A/0EA/0QA/0cA/0kA/0wA/08A/1EA/1QA/1YA/1kA/1wA/14A/2EA/2QA/2YA/2kA/2sA/24A/3EA/3MA/3YA/3kA/3sA/34A/4AA/4MA/4YA/4gA/4sA/44A/5AA/5MA/5UA/5gA/5sA/50A/6AA/6IA/6UA/6gA/6oA/60A/7AA/7IA/7UA/7cA/7oA/70A/78A/8IA/8UA/8cA/8oA/8wA/88A/9IA/9QA/9cA/9oA/9wA/98A/+EA/+QA/+cA/+kA/+wA/+8A//EA//QA//YA//kA//wA//4A//8D//8H//8L//8P//8T//8X//8b//8f//8i//8m//8q//8u//8y//82//86//8+//9C//9G//9K//9O//9S//9W//9a//9e//9h//9l//9p//9t//9x//91//95//99//+B//+F//+J//+N//+R//+V//+Z//+d//+g//+k//+o//+s//+w//+0//+4//+8///A///E///I///M///Q///U///Y///c///f///j///n///r///v///z///3///7////"
+  },
+  "bone": {
+   "label": "Bone（青みグレー）",
+   "desc": "控えめ。モノクロ印刷に近い",
+   "bg": "dark",
+   "lut": "AAAAAQEBAgICAwMEBAMFBAQGBQUHBgYJBwcKCAgLCQkMCgoNCgoPCwsQDAwRDQ0SDg4TDw8VEBAWEREXEhEYEhIaExMbFBQcFRUdFhYeFxcgGBghGBgiGRkjGholGxsmHBwnHR0oHh4pHx8rIB8sICAtISEuIiIvIyMxJCQyJSUzJiY0JiY2Jyc3KCg4KSk5Kio6Kys8LCw9LS0+Li0/Li5BLy9CMDBDMTFEMjJFMzNHNDRINDRJNTVKNjZLNzdNODhOOTlPOjpQOztSPDtTPDxUPT1VPj5WPz9YQEBZQUFaQkJbQkJdQ0NeRERfRUVgRkZhR0djSEhkSUllSklmSkpnS0tpTExqTU1rTk5sT09uUFBvUFBwUVFxUlNyU1RzVFV0VVZ1Vld2V1l2V1p3WFt4WVx5Wl16W197XGB8XWF9XmJ9XmN+X2V/YGaAYWeBYmiCY2mDZGuEZWyEZm2FZm6GZ2+HaHGIaXKJanOKa3SLbHWLbHeMbXiNbnmOb3qPcHuQcX2Rcn6Sc3+Sc4CTdIGUdYOVdoSWd4WXeIaYeYeZeomZeoqae4ubfIycfY2dfo+ef5CfgJGggZKggZShgpWig5ajhJekhZilhpqmh5uniJyniJ2oiZ6piqCqi6GrjKKsjaOtjqSuj6auj6evkKiwkamxkqqyk6yzlK20la61lq+1lrC2l7K3mLO4mbS5mrW6m7a7nLi8nbm8nbq9nru+n7y/oL7Aob/BosDCo8HDpMLDpMTEpcXFpsbGp8fHqcjIqsnJrMrKrcrKrsvLsMzMsc3Nss7OtM/PtdDQt9HRuNLRudLSu9PTvNTUvdXVv9bWwNfXwdjYw9jYxNnZxtrax9vbyNzcyt3dy97ezN/fzuDfz+Dg0eHh0uLi0+Pj1eTk1uXl1+bm2ebm2ufn2+jo3enp3urq4Ovr4ezs4u3t5O7t5e7u5u/v6PDw6fHx6vLy7PPz7fT07/T08PX18fb28/f39Pj49fn59/r6+Pv7+vz7+/z8/P39/v7+////"
+  },
+  "cool": {
+   "label": "Cool（シアン→マゼンタ）",
+   "desc": "2色系の単純な密度勾配",
+   "bg": "light",
+   "lut": "AP//Af7/Av3/A/z/BPv/Bfr/Bvn/B/j/CPf/Cfb/CvX/C/T/DPP/DfL/DvH/D/D/EO//Ee7/Eu3/E+z/FOv/Fer/Fun/F+j/GOf/Geb/GuX/G+T/HOP/HeL/HuH/H+D/IN//Id7/It3/I9z/JNv/Jdr/Jtn/J9j/KNf/Kdb/KtX/K9T/LNP/LdL/LtH/L9D/MM//Mc7/Ms3/M8z/NMv/Ncr/Nsn/N8j/OMf/Ocb/OsX/O8T/PMP/PcL/PsH/P8D/QL//Qb7/Qr3/Q7z/RLv/Rbr/Rrn/R7j/SLf/Sbb/SrX/S7T/TLP/TbL/TrH/T7D/UK//Ua7/Uq3/U6z/VKv/Var/Vqn/V6j/WKf/Wab/WqX/W6T/XKP/XaL/XqH/X6D/YJ//YZ7/Yp3/Y5z/ZJv/ZZr/Zpn/Z5j/aJf/aZb/apX/a5T/bJP/bZL/bpH/b5D/cI//cY7/co3/c4z/dIv/dYr/don/d4j/eIf/eYb/eoX/e4T/fIP/fYL/foH/f4D/gH//gX7/gn3/g3z/hHv/hXr/hnn/h3j/iHf/iXb/inX/i3T/jHP/jXL/jnH/j3D/kG//kW7/km3/k2z/lGv/lWr/lmn/l2j/mGf/mWb/mmX/m2T/nGP/nWL/nmH/n2D/oF//oV7/ol3/o1z/pFv/pVr/pln/p1j/qFf/qVb/qlX/q1T/rFP/rVL/rlH/r1D/sE//sU7/sk3/s0z/tEv/tUr/tkn/t0j/uEf/uUb/ukX/u0T/vEP/vUL/vkH/v0D/wD//wT7/wj3/wzz/xDv/xTr/xjn/xzj/yDf/yTb/yjX/yzT/zDP/zTL/zjH/zzD/0C//0S7/0i3/0yz/1Cv/1Sr/1in/1yj/2Cf/2Sb/2iX/2yT/3CP/3SL/3iH/3yD/4B//4R7/4h3/4xz/5Bv/5Rr/5hn/5xj/6Bf/6Rb/6hX/6xT/7BP/7RL/7hH/7xD/8A//8Q7/8g3/8wz/9Av/9Qr/9gn/9wj/+Af/+Qb/+gX/+wT//AP//QL//gH//wD/"
+  },
+  "spectral": {
+   "label": "Spectral",
+   "desc": "青→黄→赤の発散型。中間帯が見やすい",
+   "bg": "light",
+   "lut": "Xk+iXFGjW1OkWValV1imVVqnVFyoUl+pUGGqTmOsTWWtS2iuSWqvSGywRm6xRHGyQnOzQXW0P3e1PXm2O3y3On64OIC5NoK6NYW7M4e8M4m9NYu8N467OZC6O5K5PZW4P5e3QZm2Q5u1RZ60R6CzSaKyS6SxTqewUKmvUquuVK6tVrCtWLKsWrSrXLeqXrmpYLuoYr2nZMCmZsKlacOla8SlbsWlccaldMeldsilecmlfMqlfsylgc2lhM6lhs+lidCkjNGkj9KkkdOklNSkl9WkmdaknNekn9ikotmkpNqkp9ukqtykrN2krt6jsd+js+CiteGiuOKhuuOhvOSgv+Wgweagw+efxuifyOmeyuqezeudz+yd0e2c0+2c1u6b2O+b2vCa3fGa3/KZ4fOZ5PSY5vWY5/Wa6Pab6fad6vee6/eg7Peh7fij7vik7/mm8Pmn8fmp8vqq8/qs9Pqt9fuv9vuw9/yy+Py0+fy1+v23+/24/P66/f67/v69//++//6+//28//y6//u4//q2//i0//ey//aw//Wu//Os//Kq//Go//Cm/u+j/u2h/uyf/uud/uqb/umZ/ueX/uaV/uWT/uSR/uKP/uGN/uCL/t6J/tyI/tqG/tiE/taD/tSB/tJ//tB+/s58/sx7/sp5/sh3/cd2/cV0/cNy/cFx/b9v/b1t/bts/blq/bdo/bVn/bNl/bFj/a9i/a1g/Kpf/Khe/KVd+6Nc+6Bb+51Z+ptY+phX+pZW+ZNV+ZFT+Y5S+IxR+IlQ+IZP94RO94FM9n9L9nxK9npJ9XdI9XVH9XJF9HBE9G1D82tD8mlE8GdE72ZF7mRF7WJG62BG6l5H6VxH6FtI51lI5VdJ5FVJ41NK4lFK4VBL305L3kxL3UpM3EhM2kZN2URN2ENO10FO1j9P1D1P0jpO0DhOzTZNyzNNyTFMxy5MxSxLwypLwSdKviVKvCJJuiBJuB5IthtItBlHsRdHrxRGrRJGqw9FqQ1FpwtEpAhEogZDoANDngFC"
+  },
+  "cubehelix": {
+   "label": "Cubehelix",
+   "desc": "輝度が単調増加。白黒印刷でも順序が保たれる",
+   "bg": "dark",
+   "lut": "AAAAAgECAwEDBQIFBwIGCAMICgMKCwQMDAUODgUPDwYREAcTEQgVEggXEwkZFAobFQsdFgwfFg0hFw4jGA8lGBAnGREpGRIrGRMtGhQvGhYxGhczGhg1Gxo2Gxs4Gxw6Gx47Gx89GiE+GiJAGiRBGiVDGidEGShFGSpGGSxHGS1IGC9JGDFKGDJLFzRMFzZMFzdNFjlNFjtOFj1OFj9OFkBOFUJOFURPFUZOFUdOFUlOFUtOFU1OFU5NFVBNFVJMFlNMFlVLFldLF1hKF1pJGFtIGV1IGV5HGmBGG2FFHGNEHWRDHmVCH2dBIGhAImk/I2o+JWs9Jmw8KG07Km46K285LXA4L3E3MXI2M3M1NXQ1OHQ0OnUzPHYyP3YyQXcxRHcxRngwSXgwTHkvTnkvUXkvVHkvV3ovWnovXXovYHovY3ovZnowaXswbHsxb3sxcnsydXszeHs0e3o1fno2gXo3hHo4h3o6ino7jXo9kHo+k3pAlnpCmXlEnHlGn3lIoXlKpHlMp3lPqXlRrHlUrnlWsXlZs3lbtXlet3lhuXlkvHlnvnlqv3ltwXpww3pzxXp2xnp5yHt8yXt/ynyDzHyGzX2Jzn2Mz36P0H6T0X+W0YCZ0oCc04Gg04Kj04Om1ISp1IWs1Iav1Iey1Yi11Ym41Iq71Iy+1I3B1I7D1JDG05HJ05LL0pTO0pXQ0pfS0ZjU0JrX0JzZz53bz5/dzqHfzaLgzKTizKbky6jlyqnnyqvoya3pyK/qyLHsx7LtxrTuxrbuxbjvxbrwxLzxxL3xw7/yw8HywsPywsXzwsbzwsjzwcrzwczzwc3zwc/zwdHzwtLzwtTzwtbzwtfzw9nzw9ryxNzyxN3yxd/yxuDxxuHxx+PxyOTwyeXwyufwy+jwzOnvzervz+vv0Ozv0e3v0+7v1O/v1vDv1/Hv2fLv2/Pv3PPv3vTv4PXw4vbw4/bw5ffx5/jx6fjy6/nz7fr07/r08Pv18vv29Pz39vz4+P36+v37+/78/f7+////"
+  }
+ }
+}

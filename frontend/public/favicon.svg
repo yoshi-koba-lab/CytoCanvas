@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="CytoCanvas">
+  <title>CytoCanvas</title>
+  <defs>
+    <radialGradient id="gA" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#3cdc5a" stop-opacity=".85"/>
+      <stop offset="100%" stop-color="#3cdc5a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gP" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f0b414" stop-opacity=".85"/>
+      <stop offset="100%" stop-color="#f0b414" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gC" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#eb2d3c" stop-opacity=".85"/>
+      <stop offset="100%" stop-color="#eb2d3c" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- 濃色のタイル。白いタブ列の中で沈まないように -->
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="#161a1e"/>
+  <!-- 細胞 -->
+  <circle cx="256" cy="256" r="150" fill="#607488"/>
+  <!-- 蛍光のにじみ（Alexa488 / PE / APC）-->
+  <circle cx="256" cy="106" r="110" fill="url(#gA)"/>
+  <circle cx="386" cy="331" r="110" fill="url(#gP)"/>
+  <circle cx="126" cy="331" r="110" fill="url(#gC)"/>
+  <!-- 蛍光そのもの。地色のリングで粒を立たせる -->
+  <circle cx="256" cy="106" r="58" fill="#3cdc5a" stroke="#161a1e" stroke-width="9"/>
+  <circle cx="386" cy="331" r="58" fill="#f0b414" stroke="#161a1e" stroke-width="9"/>
+  <circle cx="126" cy="331" r="58" fill="#eb2d3c" stroke="#161a1e" stroke-width="9"/>
+</svg>

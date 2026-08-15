@@ -1,0 +1,47 @@
+{
+ "_comment": "軸目盛りの正本。frontend/src/render/axis.ts と backend/api/axis.py の **両方がこれを読む**。どちらの側にも step_ladder や target_ticks を書き写さないこと（片方だけ直して画面と書き出しがずれる、というのがこのファイルを作った理由そのもの）。",
+ "_why": "以前は frontend が {1,2,5,10}、backend が {1,2,2.5,5,10} という別々の段階列を持っていた。span=131072（= 2^17。FSC/SSC の半レンジで実際に出る値）で刻みが 50000 と 25000 に割れ、画面の軸が 0/50K/100K、/api/export/png と /api/export/page の軸が 0/25K/50K/75K/100K/125K になっていた。同じ図の PNG と PDF で目盛りが違う状態。",
+ "_edit": "colormaps.json と違い **これは手で書くファイル**（生成物ではない）。値を変えたら両実装のテストが同時に落ちること、が正しい状態。",
+ "_version": 1,
+ "target_ticks": 6,
+ "_target_ticks": "線形軸で狙う目盛り本数。★画素長に依存させないこと。サーバは /api/plot/grid の返り値がどんな大きさで描かれるか知らないので、画素依存の目標本数は原理的に一致させられない。狭いときの詰まりは本数ではなく下の min_label_gap（ラベル間引き）で処理する。",
+ "step_ladder": [
+  1,
+  2,
+  2.5,
+  5,
+  10
+ ],
+ "_step_ladder": "線形軸の刻み = m × 10^k。raw = span / target_ticks とし、mag = 10^floor(log10(raw)) に対して raw <= m * mag を満たす最小の m をこの並びから選ぶ（末尾の 10 は「次の桁の 1」）。★2.5 を落とすと span=131072 で刻みが 25000 → 50000 になり目盛りが 6 本から 3 本に減る。FACS の軸レンジは 2^18=262144 とその半分・4分の1が普通に出るので、2.5 の段は残す。",
+ "linear": {
+  "min_label_gap": 0.04,
+  "_min_label_gap": "ラベル同士の最小間隔（軸長に対する比）。近すぎるラベルは消すが **目盛り線は残す**。値 0 のラベルは常に残す。"
+ },
+ "biexp": {
+  "_comment": "logicle / asinh / hyperlog / log 軸。0 のまわりが線形、外側が対数。",
+  "major_multipliers": [
+   1
+  ],
+  "minor_multipliers": [
+   2,
+   5
+  ],
+  "label_minor": false,
+  "_label_minor": "★false = 2·10^k と 5·10^k は目盛り線だけ引いてラベルを出さない。FlowJo / FACSDiva と同じ見え方で、これが FACS の軸として正しい。すべての目盛りにラベルを付けると 10^2〜10^5 の間が数字で埋まって読めなくなる。",
+  "zero_tick": true,
+  "_zero_tick": "0 に目盛りとラベルを出す（log 軸だけ false 相当で、0 は軸に載らない）。負イベントが 10〜18% あるので 0 の位置が見えないと軸が読めない。",
+  "min_tick_gap": 0.018,
+  "_min_tick_gap": "目盛り線同士の最小間隔（軸長に対する比）。これより近い目盛りは落とす。major と minor がぶつかったら major を残す。",
+  "min_label_gap": 0.05,
+  "superscript_from_decade": 3,
+  "_superscript_from_decade": "10^k のラベルを上付きにし始める k。k < 3 は '1' '10' '100'、k >= 3 は '10³' '10⁴' '10⁵'。負側は先頭に '-' を付ける。★上付き文字を持たないフォントで焼くときのために、各目盛りは label（上付きあり）と label_plain（ASCII: '1K' '10K'）を両方持つ。",
+  "superscript_digits": "⁰¹²³⁴⁵⁶⁷⁸⁹",
+  "superscript_minus": "⁻",
+  "_superscript_chars": "上付きに使う実際の文字。'10^3' と '10³' が混ざらないよう、字面もここを唯一の出所にする。"
+ },
+ "label": {
+  "kilo_threshold": 1000,
+  "mega_threshold": 1000000,
+  "_rule": "|v| >= mega_threshold → (v/1e6)+'M'、>= kilo_threshold → (v/1e3)+'K'、それ以外はそのまま。末尾の 0 は落とす（'50.0' → '50'）。v == 0 は '0'。★step_ladder が作る値（m×10^k, m ∈ {1,2,2.5,5}）では Python の %g と JS の Number.toPrecision(3) が同じ文字列になるので、どちらの実装でも一致する。"
+ }
+}

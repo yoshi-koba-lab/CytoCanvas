@@ -1,0 +1,14 @@
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+dist/
+build/
+.DS_Store
+*.fcs
+*.Experiment
+workspaces/
+.pytest_cache/
+.run/
+*.fcsws.json
