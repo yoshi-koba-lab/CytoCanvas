@@ -1,0 +1,618 @@
+/* =============================================================================
+   CytoCanvas — アプリの外枠
+   =============================================================================
+   受け持ち: ルート（.app）/ ヘッダ（.topbar）/ 3分割グリッド（.main）/
+             左ペイン（ファイル一覧）/ 右ペインの**容器とタブ帯だけ** /
+             通知トースト（.msgbar）/ 致命エラー画面（.fatal）
+
+   ★右パネルの**中身**（チャネル表・ゲート木・統計表・ターゲット名の編集）は
+     styles/panels.css の持ち物。ここに書くと、あちらの規則と同じ詳細度で
+     争って「どちらが後に読まれたか」だけで見た目が決まる（読み込み順は
+     styles.css で shell → panels なので、ここに残すと**あちらが勝てる**
+     ケースと勝てないケースが混在して原因が追えなくなる）。
+
+   ★奥行きは**面の差**で作る。--bg（最奥）< --surface-1（ペイン）<
+     --surface-2/3（ペイン内の小さな面）。濃い 1px 罫線を敷き詰めるのが
+     「90年代のホームページ」の正体なので、線は --line-faint 程度に留める。
+
+   ★色・余白・角丸・影・所要時間はすべて styles/tokens.css から取る。
+     生の 16 進数や ms をここに書いた時点で、明暗テーマの切替は壊れる。
+   ========================================================================== */
+
+/* =============================================================================
+   ルート
+   ★この規則が無いとヘッダと本体が縦に積まれず、グリッドが高さを持てない
+     （旧スタイルシートの分割時に落ちていた）。height:100% は
+     html/body/#root の 100%（base.css）と連鎖して初めて効く。
+   ========================================================================== */
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+}
+
+/* =============================================================================
+   ヘッダ
+   ========================================================================== */
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  flex: none;
+  padding: var(--sp-3) var(--sp-5);
+  background: var(--surface-1);
+  /* 線ではなく面で浮かせる。--ring（内側の明るい縁）+ 弱い影で1枚手前に見せ、
+     境界線は「あるかないか分からない」程度にする。 */
+  border-bottom: 1px solid var(--line-faint);
+  box-shadow: var(--ring), var(--shadow-sm);
+  /* ★z-index は付けない。position だけ付けて「後ろの兄弟より後に描く」状態に
+     すると、影が下のツールバーに落ちる。z-index を持たせると、下に来る
+     ProjectBar のパスピッカー（z-index を持つ子）との前後が逆転しかねない。 */
+  position: relative;
+}
+
+/* ---- 製品の識別（マーク + 名前）-------------------------------------------- */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  flex: none;
+  /* 文字を選択させない。ここは押せる物ではないので、ドラッグで青く反転すると
+     「操作できる物」に見えてしまう。 */
+  user-select: none;
+}
+.brand-mark {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  /* 角丸タイルの内側に光の縁を回す（favicon と同じ作り）。 */
+  border-radius: var(--r-sm);
+}
+.brand-mark .bm-tile {
+  fill: var(--surface-3);
+  stroke: var(--line-strong);
+  stroke-width: 0.8;
+}
+.brand-mark .bm-cell {
+  fill: var(--text-3);
+  opacity: 0.55;
+}
+/* 蛍光の粒。3色は ok / warn / err を流用する（新しい色を増やさない）。
+   地色のリングを回して、細胞の上でも粒が立つようにする。 */
+.brand-mark .bm-dot {
+  stroke: var(--surface-3);
+  stroke-width: 0.9;
+}
+.brand-mark .bm-a { fill: var(--ok); }
+.brand-mark .bm-p { fill: var(--warn); }
+.brand-mark .bm-c { fill: var(--err); }
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: var(--lh-tight);
+}
+.brand-name {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semi);
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+/* 副題（「FACS 解析」）。狭い窓ではヘッダ1行に収めるため畳む。
+   消えても意味は .brand の title 属性が持っている。 */
+@media (max-width: 1180px) {
+  .brand-sub { display: none; }
+}
+
+/* ---- 中央ビューの切替（セグメント）---------------------------------------- */
+/* .tabs（base.css）の見た目をそのまま使う。ここでは並びだけ決める。
+   ★.viewswitch のボタンには `tab` クラスを付けない。付けると
+     `.tabs .tab` で右パネルのタブを探している採寸スクリプトが、
+     ラベルが重なる「補正」でヘッダのボタンを拾う。 */
+.viewswitch {
+  flex: none;
+}
+.viewswitch > button {
+  gap: var(--sp-3);
+  padding: 0 var(--sp-5);
+}
+/* 選ばれていないビューのアイコンは一段落とす（文字より先に目が行かないように）。 */
+.viewswitch > button > svg { opacity: 0.7; }
+.viewswitch > button.on > svg { opacity: 1; }
+
+/* ---- 戻す / 進む ---------------------------------------------------------- */
+.histctl {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+/* ---- 右端の状態表示（読むだけの値）---------------------------------------- */
+/* ★ここは「操作」ではなく「計器」。彩度を持たせるのは、注意が要る状態
+     （未接続・未補正）だけに限る。 */
+.topbar-status {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-5);
+  /* 残り幅を全部取って右へ寄せる。min-width:0 が無いと、中身の長い
+     tooltip 付き要素がヘッダを押し広げて横スクロールが出る。 */
+  margin-left: auto;
+  min-width: 0;
+}
+/* キー（小さい大文字）+ 値（等幅）の組。桁が揺れないので差分が読める。 */
+.stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+  white-space: nowrap;
+  cursor: default;
+}
+.stat > .val {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+}
+.stat > .val.faint { font-weight: var(--fw-normal); }
+
+/* 接続状態。文字よりも脈打つ点のほうが速く読める（.dot.live は base.css）。 */
+.conn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex: none;
+}
+.conn-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  letter-spacing: var(--ls-label);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.conn.off .conn-state { color: var(--err); }
+
+/* =============================================================================
+   本体（左 | 中央 | 右）
+   ★列幅は App.tsx が inline で決める（畳んだ側は細いレール幅になる）。
+     ここでは**変化を滑らかにする**だけ。grid-template-columns は
+     トラック数が同じときだけ補間されるので、補正画面（1列）への
+     切替は瞬時に切り替わる（それで良い＝全幅へ切り替えたと分かる）。
+   ========================================================================== */
+.main {
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg);
+  transition: grid-template-columns var(--t-slow) var(--ease);
+}
+
+.left,
+.right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  /* ★ペイン自身はスクロールさせない。中の一覧（.samples / .tabbody）だけを
+     スクローラにする。ペインごと流すと、畳むレールや見出しが一緒に動く。 */
+  overflow: hidden;
+  background: var(--surface-1);
+  transition: background var(--t-base) var(--ease);
+}
+/* ★左ペインだけは最後の逃げ道としてペイン自身も流せるようにする。
+   場所ピッカー（PathPicker）はドロップダウンを**その場で開く**ので、
+   .loadbox が一覧の最小高さを足した分よりも高くなることがある。
+   overflow:hidden のままだと、窓が低いときに一覧の下端（「このフォルダを使う」）
+   へ手が届かなくなる。 */
+.left {
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+/* 罫線を引かずに、中央（--bg = 最奥）との**面の差**で境目を出す。 */
+.center {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+
+/* ---- ペインの開閉ハンドル -------------------------------------------------- */
+/* 開いているとき: 見出しを兼ねた細い帯（ラベル + 件数 + シェブロン）。
+   畳んだとき  : 縦に伸びるレール。シェブロンだけを中央に置く。 */
+.pane-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex: none;
+  width: 100%;
+  height: var(--control-h);
+  /* ★見出しを兼ねているので、ペインごと流れたとき（場所ピッカーを開いて
+     .loadbox が伸びたとき）でも上に残す。透明背景のままだと、下を流れる
+     一覧が透けて重なるので、ペインと同じ面を敷く。 */
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-1);
+  padding: 0 var(--sp-3) 0 var(--sp-4);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--text-3);
+  justify-content: flex-start;
+  transition:
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.pane-toggle:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: transparent;
+  color: var(--text);
+}
+/* ★押し込みの 1px 沈み（base.css）は帯には要らない。見出しが揺れて見える。 */
+.pane-toggle:active:not(:disabled) {
+  background: var(--surface-3);
+  translate: none;
+}
+.pane-toggle .eyebrow {
+  color: inherit;
+  transition: color var(--t-fast) var(--ease);
+}
+/* 開いている間はシェブロンを隠しておき、触ったときだけ出す
+   （畳めることは分かるが、常時出しておくと矢印だらけになる）。 */
+.pane-toggle > .pane-chev {
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
+}
+.pane-toggle:hover > .pane-chev,
+.pane-toggle:focus-visible > .pane-chev {
+  opacity: 1;
+}
+
+/* 畳んだレール。★シェブロンは**常時**出す（唯一の戻り道なので、
+   ホバーしないと見えない作りにすると開き方が分からなくなる）。 */
+.collapsed > .pane-toggle {
+  flex: 1 1 auto;
+  height: auto;
+  padding: var(--sp-4) 0;
+  justify-content: center;
+  align-items: flex-start;
+  background: var(--surface-2);
+}
+.collapsed > .pane-toggle > .pane-chev {
+  margin-left: 0;
+  opacity: 1;
+}
+.collapsed > .pane-toggle:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--accent);
+}
+
+/* =============================================================================
+   左ペイン（ファイル）
+   ========================================================================== */
+.samplelist {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* 読み込みの操作は1枚の面に載せて、下の一覧と役割を分ける。 */
+.loadbox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  flex: none;
+  /* 上下左右の余白を揃えて、下の一覧の行頭（16px）と文字の左端を合わせる。 */
+  margin: var(--sp-2) var(--sp-4) var(--sp-5);
+  padding: var(--sp-4);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  box-shadow: var(--ring);
+}
+.loadrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+}
+.loadbox .hint {
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-normal);
+  color: var(--text-3);
+}
+
+/* ---- ファイルの行 ---------------------------------------------------------- */
+.samples {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--sp-4) var(--sp-5);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+/* ★行の区切りに罫線を使わない。角丸の面をホバー・選択で切り替えるほうが、
+   密度を落とさずに1行ずつを塊として読める。 */
+.samples li {
+  padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    background var(--t-fast) var(--ease),
+    box-shadow var(--t-fast) var(--ease);
+}
+.samples li:hover { background: var(--surface-2); }
+/* ★選択行の inset ラインは base.css の :focus-visible（詳細度 0,1,0）より
+   強いので、そのままだと**選択中の行だけフォーカスリングが出ない**。
+   キーボードで一覧を辿れなくなるため、ここで明示的に戻す。 */
+.samples li:focus-visible,
+.samples li.sel:focus-visible {
+  box-shadow: var(--focus);
+}
+/* 選択は**面の色**で示す。太字だけだと、隣の行と見分けるのに一拍かかる。 */
+.samples li.sel {
+  background: var(--accent-bg);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.samples li.sel:hover { background: var(--accent-bg); }
+.samples li.empty {
+  padding: var(--sp-7) var(--sp-4);
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  text-align: center;
+  cursor: default;
+}
+.samples li.empty:hover { background: transparent; }
+
+.samples .row1 {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+.samples .name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  transition: color var(--t-fast) var(--ease);
+}
+.samples li:hover .name { color: var(--text); }
+.samples li.sel .name {
+  color: var(--text);
+  font-weight: var(--fw-semi);
+}
+.samples .row2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+/* パスは最後の手掛かり。★direction:rtl で**末尾**を残して頭を省略する
+   （/Volumes/... の頭は全行同じで、区別に効くのは末尾のフォルダ名）。 */
+.samples .row3 {
+  margin-top: var(--sp-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+}
+.samples .row3::before,
+.samples .row3::after {
+  /* ★LRM（U+200E）で文字列を挟む。無いと先頭の "/" が右端へ回り込む
+       （direction:rtl の段落で、端の中立文字が RTL に解決されるため）。 */
+  content: "\200E";
+}
+
+/* 破棄（×）。★行に触るまで出さない。常時出していると、一覧が
+   「消すボタンの列」に見えて、目的のファイル名から注意が逸れる。 */
+.samples .x {
+  flex: none;
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
+}
+.samples li:hover .x,
+.samples li.sel .x,
+.samples .x:focus-visible {
+  opacity: 1;
+}
+
+/* =============================================================================
+   右ペインの容器（タブ帯まで。中身は panels.css）
+   ========================================================================== */
+/* base.css の .tabs は inline-flex の小さなセグメント。右ペインでは
+   幅いっぱいに割り付ける（4つのタブが等幅で並ぶ）。 */
+.right > .tabs {
+  display: flex;
+  flex: none;
+  margin: 0 var(--sp-4) var(--sp-3);
+}
+.right > .tabs > button {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 var(--sp-2);
+}
+.tabbody {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* =============================================================================
+   通知（トースト）
+   ★以前は本体の下に**行として積まれていた**ので、通知が出るたびに
+     .main の高さが変わり、プロットの ResizeObserver が鳴って描き直していた。
+     浮かせれば版面は動かない。
+   ★右下に置く理由: 右ペインの上（幅 340px 側）に重なり、プロットの
+     データ領域に被りにくい。
+   ========================================================================== */
+.msgbar {
+  position: fixed;
+  right: var(--sp-6);
+  bottom: var(--sp-6);
+  z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--sp-3);
+  width: min(380px, calc(100vw - var(--sp-9)));
+  /* 容器はクリックを通す。受けるのは各トーストだけ（下のプロットを
+     操作できなくしない）。 */
+  pointer-events: none;
+}
+.msg {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-4);
+  width: 100%;
+  padding: var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  /* ★不透明な面の上に色味を**重ねる**。--*-bg は半透明なので、単体で
+     背景にするとプロットのデータが透けて文字が読めなくなる。 */
+  background: var(--surface-3);
+  box-shadow: var(--ring), var(--shadow-lg);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  animation: toast-in var(--t-base) var(--ease);
+}
+@keyframes toast-in {
+  from { opacity: 0; translate: var(--sp-8) 0; }
+  to   { opacity: 1; translate: none; }
+}
+.msg-icon {
+  flex: none;
+  display: inline-flex;
+  margin-top: var(--sp-1);
+  color: var(--text-3);
+}
+.msg-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: var(--lh-normal);
+  /* 長いエラーは3行で打ち切る（全文は title 属性と detail にある）。 */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.msg .x { flex: none; margin-top: calc(var(--sp-1) * -1); }
+
+.msg.error {
+  background: linear-gradient(var(--err-bg), var(--err-bg)), var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--err), var(--ring), var(--shadow-lg);
+}
+.msg.error .msg-icon { color: var(--err); }
+.msg.warning {
+  background: linear-gradient(var(--warn-bg), var(--warn-bg)), var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--warn), var(--ring), var(--shadow-lg);
+}
+.msg.warning .msg-icon { color: var(--warn); }
+.msg.info {
+  box-shadow: inset 2px 0 0 var(--accent-dim), var(--ring), var(--shadow-lg);
+}
+.msg.info .msg-icon { color: var(--accent); }
+.msg.info .msg-text { color: var(--text-2); }
+
+/* 通知の × と、ファイル行の破棄。枠なしの小さな押せる場所。 */
+button.x {
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  padding: 0;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-3);
+}
+button.x:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+button.x:active:not(:disabled) { translate: none; }
+/* 文字入りのもの（「全消去」）。正方形の当たり判定だと文字が溢れる。 */
+button.x.all {
+  width: auto;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+}
+
+/* =============================================================================
+   致命的な例外（ErrorBoundary）
+   ★ここに来た人は既に困っている。生の文字列を投げ出さず、原因と
+     次の一手（再試行）だけを落ち着いて見せる。
+   ========================================================================== */
+.fatal {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: var(--sp-8);
+  background: var(--bg);
+}
+.fatal-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+  width: min(560px, 100%);
+  padding: var(--sp-8);
+  box-shadow: var(--ring), var(--shadow-lg);
+}
+.fatal-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+}
+.fatal-icon {
+  display: inline-flex;
+  flex: none;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--err-bg);
+  color: var(--err);
+}
+.fatal-sub {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+}
+.fatal pre {
+  margin: 0;
+  max-height: 40vh;
+  overflow: auto;
+  padding: var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.fatal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-4);
+}

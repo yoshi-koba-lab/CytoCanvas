@@ -1,29 +1,59 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="CytoCanvas">
   <title>CytoCanvas</title>
+  <!--
+    CytoCanvas のマーク。
+    ★「Cyto」＝細胞（中央の円）、「Canvas」＝画布（外周の角丸フレームと、
+      左下に寄せた散布の粒）。2つの語がどちらも絵に出ていること。
+    ★タブは明るい地にも暗い地にも置かれる。地色を持つタイルにして、
+      どちらでも沈まないようにしてある（透過にすると白タブで消える）。
+    ★16/32px 用は別ファイル（にじみ無し・粒大きめ）。ここは中〜大サイズ用。
+  -->
   <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#151b24"/>
+      <stop offset="100%" stop-color="#0b0e13"/>
+    </linearGradient>
+    <radialGradient id="cell" cx="38%" cy="32%" r="72%">
+      <stop offset="0%" stop-color="#93a9bf"/>
+      <stop offset="100%" stop-color="#55687c"/>
+    </radialGradient>
     <radialGradient id="gA" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#3cdc5a" stop-opacity=".85"/>
-      <stop offset="100%" stop-color="#3cdc5a" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#3ddc84" stop-opacity=".9"/>
+      <stop offset="100%" stop-color="#3ddc84" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="gP" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#f0b414" stop-opacity=".85"/>
-      <stop offset="100%" stop-color="#f0b414" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#ffb64d" stop-opacity=".9"/>
+      <stop offset="100%" stop-color="#ffb64d" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="gC" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#eb2d3c" stop-opacity=".85"/>
-      <stop offset="100%" stop-color="#eb2d3c" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#ff6b6b" stop-opacity=".9"/>
+      <stop offset="100%" stop-color="#ff6b6b" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <!-- 濃色のタイル。白いタブ列の中で沈まないように -->
-  <rect x="16" y="16" width="480" height="480" rx="96" fill="#161a1e"/>
+
+  <rect x="16" y="16" width="480" height="480" rx="104" fill="url(#tile)"/>
+  <!-- 画布の枠。内側にわずかに光る縁を置くと、平らなタイルに厚みが出る -->
+  <rect x="16.5" y="16.5" width="479" height="479" rx="103.5"
+        fill="none" stroke="#4da3ff" stroke-opacity=".22" stroke-width="3"/>
+
+  <!-- 散布（プロットの粒）。左下に寄せて「軸の内側」を感じさせる -->
+  <g fill="#4da3ff" fill-opacity=".62">
+    <circle cx="96" cy="424" r="12"/><circle cx="146" cy="446" r="9"/>
+    <circle cx="200" cy="428" r="7"/><circle cx="252" cy="446" r="6"/>
+    <circle cx="86" cy="384" r="7"/><circle cx="300" cy="432" r="5"/>
+  </g>
+
   <!-- 細胞 -->
-  <circle cx="256" cy="256" r="150" fill="#607488"/>
-  <!-- 蛍光のにじみ（Alexa488 / PE / APC）-->
-  <circle cx="256" cy="106" r="110" fill="url(#gA)"/>
-  <circle cx="386" cy="331" r="110" fill="url(#gP)"/>
-  <circle cx="126" cy="331" r="110" fill="url(#gC)"/>
+  <circle cx="268" cy="244" r="132" fill="url(#cell)"/>
+  <circle cx="268" cy="244" r="132" fill="none" stroke="#c2ceda" stroke-opacity=".32" stroke-width="4"/>
+
+  <!-- 蛍光のにじみ -->
+  <circle cx="268" cy="112" r="100" fill="url(#gA)"/>
+  <circle cx="382" cy="312" r="100" fill="url(#gP)"/>
+  <circle cx="154" cy="312" r="100" fill="url(#gC)"/>
+
   <!-- 蛍光そのもの。地色のリングで粒を立たせる -->
-  <circle cx="256" cy="106" r="58" fill="#3cdc5a" stroke="#161a1e" stroke-width="9"/>
-  <circle cx="386" cy="331" r="58" fill="#f0b414" stroke="#161a1e" stroke-width="9"/>
-  <circle cx="126" cy="331" r="58" fill="#eb2d3c" stroke="#161a1e" stroke-width="9"/>
+  <circle cx="268" cy="112" r="52" fill="#3ddc84" stroke="#0b0e13" stroke-width="10"/>
+  <circle cx="382" cy="312" r="52" fill="#ffb64d" stroke="#0b0e13" stroke-width="10"/>
+  <circle cx="154" cy="312" r="52" fill="#ff6b6b" stroke="#0b0e13" stroke-width="10"/>
 </svg>

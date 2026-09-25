@@ -61,7 +61,10 @@ export interface PlotSettings {
   colormap: Colormap;
   /** LUT を逆順にする（配色 14 種 × 反転で実質 28 通り）。 */
   colormapReverse: boolean;
-  /** 密度プロットの背景。データ無しのビンをこの色にする。 */
+  /**
+   * プロットの背景（白 / 黒）。**種別を問わず効く**（密度は空ビンをこの色にし、
+   * 散布・等高線・ヒストグラムは線と点をこの背景用のインクで描く）。
+   */
   background: Background;
   /**
    * ユーザが背景を明示的に触ったか。

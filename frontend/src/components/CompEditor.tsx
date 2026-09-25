@@ -32,6 +32,7 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import api from "../api/client.ts";
+import Icon from "./Icon.tsx";
 import { useCompStore } from "../store/comp.ts";
 import { useGateStore } from "../store/gates.ts";
 import { useSessionStore } from "../store/session.ts";
@@ -127,33 +128,67 @@ export function guessControls(samples: SampleMeta[]): {
 }
 
 // ---------------------------------------------------------------------------
-// 見た目（styles.css は他担当のファイルなので独自分はインラインで持つ）
+// 出所（provenance）の見せ方
+//
+// ★色そのものをここに書かない。CSS クラスだけを返し、実際の色は
+//   styles/comp.css が `--prov` としてトークンから決める。以前はここに
+//   生の 16 進数（#e7eff8 など）が並んでいたので、暗いテーマにすると
+//   セルが白く光って行列が読めなかった。
+// ★色分けは装飾ではなく機能。論文の方法欄で「どのセルを誰が決めたか」を
+//   問われるので、出所は必ず残して見分けられるようにする。
 // ---------------------------------------------------------------------------
-export const PROV_COLOR: Record<Provenance, { bg: string; fg: string; label: string }> = {
-  self: { bg: "#f1f3f5", fg: "#9aa0a6", label: "対角(1.0)" },
-  file: { bg: "#e7eff8", fg: "#1f4e79", label: "ファイル $SPILLOVER" },
-  measured: { bg: "#e6f4ea", fg: "#1e7a3c", label: "単染色の実測" },
-  // ★プロット上のドラッグ補正（CompDragLayer.tsx）で合わせたセルもここに入る。
-  //   「どのセルを手で決めたか」は論文で問われるので、出所は必ず残す。
-  manual: { bg: "#fdf0e2", fg: "#b26a00", label: "手入力（ドラッグ調整を含む）" },
-  // ★実験者が決めていないセル。無補正から行列を作ると非対角は全部 0 の既定値に
-  //   なるので、これを「手入力」にすると本当に手で決めたセルが埋もれる。
-  default: { bg: "#fbfbfc", fg: "#9aa0a6", label: "既定（0）・出所の記録なし" },
-};
-
-/** 未知の出所（古いワークスペース）でも落ちないように包む。 */
-export function provColor(p: string | null | undefined): {
-  bg: string;
-  fg: string;
+export interface ProvMeta {
+  /** styles/comp.css が `--prov` を定義しているクラス名。 */
+  cls: string;
+  /** 凡例・tooltip に出す正式な呼び名。 */
   label: string;
-} {
-  return PROV_COLOR[(p ?? "default") as Provenance] ?? PROV_COLOR.default;
+  /** セル内の候補チップに載せる 1〜2 文字。 */
+  tag: string;
 }
 
-export const ERR = "#b32020";
-export const WARN = "#b26a00";
-export const OKC = "#1e7a3c";
-export const MUTED = "#6b7075";
+export const PROV_META: Record<Provenance, ProvMeta> = {
+  self: { cls: "comp-prov-self", label: "対角（1.0 固定）", tag: "自" },
+  file: { cls: "comp-prov-file", label: "ファイル $SPILLOVER", tag: "F" },
+  measured: { cls: "comp-prov-measured", label: "単染色の実測", tag: "実" },
+  // ★プロット上のドラッグ補正（CompDragLayer.tsx）で合わせたセルもここに入る。
+  manual: { cls: "comp-prov-manual", label: "手入力（ドラッグ調整を含む）", tag: "手" },
+  // ★実験者が決めていないセル。無補正から行列を作ると非対角は全部 0 の既定値に
+  //   なるので、これを「手入力」にすると本当に手で決めたセルが埋もれる。
+  default: { cls: "comp-prov-default", label: "既定（0）・出所の記録なし", tag: "—" },
+};
+
+/** 凡例に並べる順（実験者が知りたい順。構造的な self は最後）。 */
+export const PROV_ORDER: Provenance[] = ["file", "measured", "manual", "default", "self"];
+
+/** 未知の出所（古いワークスペース）でも落ちないように包む。 */
+export function provMeta(p: string | null | undefined): ProvMeta {
+  return PROV_META[(p ?? "default") as Provenance] ?? PROV_META.default;
+}
+
+/**
+ * 残差の採否の目安（§8.2-C16）。★cond ではなく**残差**で決める。
+ * 画面の複数箇所（全幅画面の診断・サイドバー要約）で同じ線を使うので定数にする。
+ */
+export const RESID_RMS_OK = 0.15;
+export const RESID_MAX_OK = 0.35;
+
+/** 指標を .badge / .dot の状態語彙へ落とす（生の色を持ち回らない）。 */
+export type Level = "ok" | "warn" | "err" | "none";
+
+/**
+ * 目安を超えたかを状態語に直す。
+ * ★`over` を引数にしているのは、RMS 超過は**採否に直結（err）**だが
+ *   max 超過は「1ペアだけ悪い」こともあるので warn に留める、という
+ *   もとの判定をそのまま保つため。勝手に揃えると採否の意味が変わる。
+ */
+export function residLevel(
+  v: number | null | undefined,
+  limit: number,
+  over: Level = "err",
+): Level {
+  if (v == null || !Number.isFinite(v)) return "none";
+  return v < limit ? "ok" : over;
+}
 
 export function num(v: number | null | undefined, d = 4): string {
   return v == null || !Number.isFinite(v) ? "—" : v.toFixed(d);
@@ -208,19 +243,9 @@ function defaultProv(n: number, source: CompSource): Provenance[][] {
 
 export function Section(props: { title: string; open?: boolean; children: ReactNode }) {
   return (
-    <details open={props.open ?? true} style={{ borderTop: "1px solid #e2e5e8" }}>
-      <summary
-        style={{
-          cursor: "pointer",
-          padding: "6px 10px",
-          fontWeight: 600,
-          background: "#fafbfc",
-          userSelect: "none",
-        }}
-      >
-        {props.title}
-      </summary>
-      <div style={{ padding: "6px 10px 10px" }}>{props.children}</div>
+    <details className="comp-card" open={props.open ?? true}>
+      <summary>{props.title}</summary>
+      <div className="comp-card-body">{props.children}</div>
     </details>
   );
 }
@@ -963,79 +988,103 @@ export default function CompEditor({ onOpenFull }: CompEditorProps = {}) {
 
   if (!samples.length) {
     return (
-      <div className="placeholder">
-        サンプルを読み込むと補正行列を編集できます（ファイルの $SPILLOVER
-        読み込み・単染色からの再計算・エントリ単位の採用）。
+      <div className="comp-empty">
+        <Icon name="comp" size={22} />
+        <div className="t">補正行列がまだありません</div>
+        <div className="d">
+          サンプルを読み込むと、ファイルの $SPILLOVER
+          読み込み・単染色からの再計算・エントリ単位の採用ができます。
+        </div>
       </div>
     );
   }
 
+  const rmsLevel = residLevel(residRms, RESID_RMS_OK);
+  const maxLevel = residLevel(residMax, RESID_MAX_OK, "warn");
+
   return (
-    <div style={{ fontSize: 12 }}>
-      <div className="panel-actions">
+    <div className="comp-sum">
+      <div className="comp-sum-act">
         <button
+          className="primary"
           onClick={() => onOpenFull?.()}
           disabled={!onOpenFull}
-          style={{
-            fontWeight: 700,
-            background: "#1f4e79",
-            color: "#fff",
-            borderColor: "#1f4e79",
-          }}
           title="12×12 の行列・対照の割り当て・診断・補正前後の比較を全幅で開く"
         >
-          補正画面を開く（全幅）
+          <Icon name="comp" />
+          補正画面を開く
         </button>
         {dirty && (
           <span className="badge warn" title="PUT /api/comp をまだ叩いていない">
-            未適用の編集あり
+            <span className="dot warn" />
+            未適用
           </span>
         )}
       </div>
 
-      <div style={{ padding: "8px 10px", lineHeight: 1.7 }}>
-        <div>
-          状態:{" "}
-          <b style={{ color: applied ? OKC : MUTED }}>
-            {applied ? "補正を適用中" : "無補正（raw）"}
-          </b>
-          {applied && (
-            <span style={{ color: MUTED }}>（comp_key {compKey!.slice(0, 8)}）</span>
-          )}
+      {/* 状態は「文章」ではなく状態オブジェクトで出す（点＋バッジ＋語）。 */}
+      <div className={"comp-sum-state" + (applied ? " on" : "")}>
+        <span className={"dot " + (applied ? "ok" : "")} />
+        <span className="k">{applied ? "補正を適用中" : "無補正（raw）"}</span>
+        {applied && <span className="badge mono">{compKey!.slice(0, 8)}</span>}
+      </div>
+
+      <div className="comp-metrics">
+        <div className="comp-metric">
+          <span className="k">出所</span>
+          <span className="v">
+            {source === "none" ? "—" : source}
+            {channels.length ? (
+              <span className="lim">
+                {matrix.length}×{channels.length}
+              </span>
+            ) : null}
+          </span>
         </div>
-        <div>
-          出所: {source === "none" ? "—" : source}
-          {channels.length ? ` ／ ${matrix.length}×${channels.length}` : ""}
-        </div>
-        {compensationState && (
-          <div style={{ color: compensationState.state === "raw" ? MUTED : WARN }}>
-            データ判定:{" "}
-            {compensationState.state === "raw"
-              ? "未補正のFCS"
-              : compensationState.state === "compensated"
-                ? "★補正済みのFCS（二重補正に注意）"
-                : "不明"}
-          </div>
-        )}
-        <div>
-          残差 RMS{" "}
-          <b style={{ color: residRms == null ? "inherit" : residRms < 0.15 ? OKC : ERR }}>
+        <div className={"comp-metric is-" + rmsLevel}>
+          <span className="k">残差 RMS</span>
+          <span className="v">
             {num(residRms, 3)}
-          </b>{" "}
-          / max{" "}
-          <b style={{ color: residMax == null ? "inherit" : residMax < 0.35 ? OKC : WARN }}>
+            <span className="lim">&lt; {RESID_RMS_OK}</span>
+          </span>
+        </div>
+        <div className={"comp-metric is-" + maxLevel}>
+          <span className="k">残差 max</span>
+          <span className="v">
             {num(residMax, 3)}
+            <span className="lim">&lt; {RESID_MAX_OK}</span>
+          </span>
+        </div>
+      </div>
+
+      {/* QC の件数。0 件でも「0」を見せる（出ていないのか測っていないのかを分ける）。 */}
+      <div className="comp-chiprow">
+        <span className={"badge" + (nErr ? " err" : "")}>
+          {nErr ? <span className="dot err" /> : null}
+          エラー {nErr}
+        </span>
+        <span className={"badge" + (nWarn ? " warn" : "")}>
+          {nWarn ? <span className="dot warn" /> : null}
+          警告 {nWarn}
+        </span>
+      </div>
+
+      {/* ★二重補正は結果を静かに壊すので、ここだけは常に目立たせる。 */}
+      {compensationState && compensationState.state !== "raw" && (
+        <div className="hint comp-flag warn">
+          データ判定:{" "}
+          <b>
+            {compensationState.state === "compensated"
+              ? "補正済みの FCS（二重補正に注意）"
+              : "不明"}
           </b>
         </div>
-        <div>
-          QC: エラー <b style={{ color: nErr ? ERR : "inherit" }}>{nErr}</b> 件 / 警告{" "}
-          <b style={{ color: nWarn ? WARN : "inherit" }}>{nWarn}</b> 件
-        </div>
-        <div className="hint">
-          ★採否は cond ではなく<b>残差</b>で判定する（§8.2-C16）。目安 RMS &lt; 0.15 / max &lt; 0.35。
-          <br />
-          行列の編集・単染色からの再計算・補正前後の比較は<b>全幅の補正画面</b>で行う。
-        </div>
+      )}
+
+      <div className="hint">
+        ★採否は cond ではなく<b>残差</b>で判定する（§8.2-C16）。目安 RMS &lt;{" "}
+        {RESID_RMS_OK} / max &lt; {RESID_MAX_OK}。行列の編集・単染色からの再計算・
+        補正前後の比較は<b>全幅の補正画面</b>で行う。
       </div>
     </div>
   );

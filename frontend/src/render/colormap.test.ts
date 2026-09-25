@@ -19,6 +19,7 @@ import {
   colormapInfo,
   colormapLUT,
   normalizeColormap,
+  plotInk,
   recommendedBackground,
 } from "./colormap.ts";
 import sharedColormaps from "../../../shared/colormaps.json";
@@ -176,5 +177,67 @@ describe("transpose（サーバ配置 -> 画像配置）", () => {
     expect([out[0], out[1], out[2]]).toEqual(colorOf(0.4, "grey"));
     // 画像の左下 (row1,col0) は ix=0, iy=0 -> rank 0.2
     expect([out[2 * 4], out[2 * 4 + 1], out[2 * 4 + 2]]).toEqual(colorOf(0.2, "grey"));
+  });
+});
+
+describe("★線と点のインク（散布・等高線・ヒストグラム・外れ値）", () => {
+  /** "#rrggbb" / "rgba(r, g, b, a)" を背景に重ねた実色。 */
+  const onBackground = (
+    css: string,
+    bg: readonly [number, number, number],
+  ): [number, number, number] => {
+    let rgb: number[];
+    let a = 1;
+    const hex = /^#([0-9a-f]{6})$/i.exec(css);
+    if (hex) {
+      const n = parseInt(hex[1], 16);
+      rgb = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    } else {
+      const m = /^rgba?\(([^)]+)\)$/.exec(css);
+      if (!m) throw new Error(`読めない色: ${css}`);
+      const parts = m[1].split(",").map((v) => Number(v.trim()));
+      rgb = parts.slice(0, 3);
+      a = parts.length > 3 ? parts[3] : 1;
+    }
+    return rgb.map((c, i) => c * a + bg[i] * (1 - a)) as [number, number, number];
+  };
+  /** WCAG 2 の相対輝度。 */
+  const luminance = (rgb: readonly number[]): number => {
+    const [r, g, b] = rgb.map((c) => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a: readonly number[], b: readonly number[]): number => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  it("背景ごとに別のインク・同じ背景には同じ実体（描き直しを起こさない）", () => {
+    expect(plotInk("dark")).not.toBe(plotInk("light"));
+    expect(plotInk("dark")).toBe(plotInk("dark"));
+    expect(plotInk("light")).toBe(plotInk("light"));
+  });
+
+  it("★線と点は背景に対して 4.5:1 以上（黒背景に黒い点を打たない）", () => {
+    // 以前は散布・等高線・ヒストグラムが黒インク決め打ちで、黒背景では消えた
+    for (const bg of ["light", "dark"] as const) {
+      const ink = plotInk(bg);
+      for (const key of ["dot", "contour", "histStroke", "outlier"] as const) {
+        const c = contrast(onBackground(ink[key], BACKGROUND_RGB[bg]), BACKGROUND_RGB[bg]);
+        expect(c, `${bg}.${key} = ${ink[key]}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it("ヒストグラムの塗りは線より背景寄り（面が線を食わない）", () => {
+    for (const bg of ["light", "dark"] as const) {
+      const ink = plotInk(bg);
+      const back = BACKGROUND_RGB[bg];
+      expect(contrast(onBackground(ink.histFill, back), back)).toBeLessThan(
+        contrast(onBackground(ink.histStroke, back), back),
+      );
+    }
   });
 });

@@ -46,7 +46,7 @@ API（`127.0.0.1:8777`）と画面（`http://localhost:5273/`）が立ち上が�
 
 ```bash
 python3 -m pytest backend/tests      # 370 tests
-cd frontend && npm test              # 468 tests
+cd frontend && npm test              # 473 tests
 ```
 
 軸目盛りとページ書き出しの版面は `shared/*.json` に置き、フロントとバックエンドの

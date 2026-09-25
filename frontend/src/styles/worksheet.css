@@ -1,0 +1,528 @@
+/* =============================================================================
+   CytoCanvas — ワークシート（タイルの並び・ツールバー・リサイズ）
+   =============================================================================
+   ★ここは以前 LayoutView.tsx の中の JS テンプレート文字列（`const CSS`）を
+     `<style>{CSS}</style>` で流し込んでいた。stylesheet に戻した理由:
+     テンプレート文字列の中身はエディタにも linter にも minifier にも
+     「ただの文字列」に見えるので、打ち間違い・重複・死んだセレクタが
+     一切検出されない（実際 `var(--panel)` `var(--muted)` という
+     **存在しない変数**を参照したまま気づかれていなかった）。
+
+   ★寸法のうち **TS 側と噛み合っているもの**は勝手に丸めない。以下は
+     トークンではなく実数で固定してあり、変えると計算が崩れる:
+
+     1. `.lay-tile` の枠は **1px のまま**。layout/tileChrome.ts の
+        `tilePlotSide()` が `tileW - 2 - …`、`tileHeightFor()` が `… + 2` と
+        「上下左右 1px ずつ」を前提にプロットの正方形の一辺を出している。
+        選択の強調を border-width で作るとプロットが枠からはみ出す
+        （＝「選択したタイルだけプロットの大きさが変わる」旧不具合の再発）。
+        → 選択リングは **box-shadow** で枠の外へ重ねる。
+     2. `.lay-grid` の `gap` / `padding`（--ws-grid-*）は、
+        store/layout.ts の `DEFAULT_BOX.gap` と、
+        **`tile_w` を持たない古い保存**を開くときの
+        `Math.floor((avail.width - gap*(n-1)) / n)` が見ている値。
+        padding は `measure()` が `clientWidth` から引く量なので、
+        ここを動かすと古い保存のタイル幅が数 px ずれる。
+     3. `.gate-palette-slot` の `min-height` は tileChrome.ts の
+        `GATE_PALETTE_H_COMPACT` と **同じ数字**でなければならない
+        （行の高さの計算が同じ値を足しているので、ずれると切れる）。
+
+   ★段の高さ（`.lay-head` / `.lay-cfg`）は ResizeObserver が実測して
+     行の高さへ反映するが、**初回描画だけ** は tileChrome.ts の
+     `DEFAULT_CHROME`（head 25px / cfg 26px）で組まれる。大きく変えると
+     画面を開いた瞬間に1回跳ねるので、26px 付近に収める
+     （= 素の 26px コントロールではなく --control-h-sm を使う理由）。
+
+   ★暗さの方向: タイルの中で **一番明るいのはプロット**。枠・見出し・
+     セレクトは面（--surface-*）の差だけで階層を作り、濃い 1px 罫線で
+     区切らない（それが「90年代のホームページ」の正体）。
+   ========================================================================== */
+
+.lay-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+
+  /* ★上の 2.（TS と噛み合う実数）。トークンを当てないのは意図。 */
+  --ws-grid-gap: 10px;
+  --ws-grid-pad: 10px;
+}
+
+/* =============================================================================
+   ツールバー
+   ★以前は「自動整列 ON / ＋追加 / 複製 / 削除 / 全タイルのサンプル / 初期化 /
+     配色 / 反転 / 背景 / 解像度 / Export」が**同じ間隔で一列**に並んでいて、
+     どこまでが一組なのかが読めなかった。役割ごとに固めて .sep で切る。
+   ========================================================================== */
+.lay-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  /* 群の中は詰める。群と群の間は .sep（base.css）の margin が開ける。 */
+  gap: var(--sp-2);
+  row-gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-5);
+  /* ★1px の罫線ではなく **面の差**で版面と分ける（--surface-2 の上に
+     --bg の版面が来る）。seam の hairline は --line-faint まで落とす。 */
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-faint);
+  box-shadow: var(--ring);
+  /* ★z-index は付けない。付けると .lay-toolbar が stacking context になり、
+     中の Export メニュー（--z-menu = 80）が自由配置タイル（inline の 30）
+     より後ろへ閉じ込められる。 */
+  position: relative;
+}
+
+/* 役割ごとの一組。 */
+.lay-tb-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+/* ラベル付きのセレクト（「全タイルのサンプル」「解像度」）。
+   ラベル自体は .eyebrow（base.css）で小さく大文字寄せにする。 */
+.lay-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+/* ★ラベルの素は .eyebrow（base.css）だが、あれは英字の小見出し向けで
+   10px + 大文字化。日本語は大文字化が効かないうえ 10px では潰れるので、
+   ここだけ1段上げて字間も詰める。 */
+.lay-field > .eyebrow {
+  font-size: var(--fs-xs);
+  letter-spacing: var(--ls-label);
+  text-transform: none;
+  white-space: nowrap;
+}
+
+/* 2状態の択一（自動整列 / 自由配置）。
+   ★選ばれていない側は面を1段落として「いま効いていない」ことを示す。
+     .on 側の見た目は base.css（--accent-bg）に任せる。
+   ★hover / active をここで**書き直している**のは、この選択子
+     `.lay-arrange > button:not(.on)` が base.css の
+     `button:hover:not(:disabled)` と詳細度が同点で、読み込み順で
+     こちらが勝ってしまうため。書き直さないと「押せそうに見えるのに
+     触っても何も起きない」ボタンになる。 */
+.lay-arrange > button:not(.on) {
+  background: var(--surface-1);
+  color: var(--text-2);
+}
+.lay-arrange > button:not(.on):hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.lay-arrange > button:not(.on):active:not(:disabled) {
+  background: var(--surface-active);
+}
+
+/* 削除は赤くするが、**触れたときだけ**。常時赤いと、画面で一番強い色が
+   データ（配色 LUT）ではなくツールバーになってしまう。 */
+.lay-del:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: var(--err);
+  color: var(--err);
+}
+
+.lay-spacer {
+  flex: 1 1 auto;
+}
+/* ツールバー末尾の案内は base.css の共有クラス .hint をそのまま使う。
+   ★ただし .hint は「欄の下の補足」向けで margin-top を持っている。
+     align-items:center の行の中では、それだけで文字が 4px 下がって
+     他のボタンと base line が合わなくなるので、ここで消す。 */
+.lay-toolbar .hint {
+  margin-top: 0;
+}
+
+/* ---- Export のプルダウン ---------------------------------------------------
+   ★見た目は .menu / .menu-item（base.css）に一本化した。以前はここに
+     独自の枠・影・hover 色（#e7eef6）を持っていて、この1箇所だけ
+     別のアプリのように見えていた。
+   ★閉じる判定が `e.target.closest(".lay-export")` なので、メニューは
+     必ずこの中に置く（body へ portal しない）。 */
+.lay-export {
+  position: relative;
+  display: inline-flex;
+}
+.lay-export > .menu {
+  top: 100%;
+  left: 0;
+  margin-top: var(--sp-1);
+}
+
+/* =============================================================================
+   タイルが1枚も無いとき
+   ★以前は素の1文だった。「何をする画面か」「次に押すものはどれか」を
+     中央で1組にして見せる。
+   ========================================================================== */
+.lay-empty {
+  /* ★版面（.lay-grid）と縦を分け合う。.lay-root.empty 側で版面を
+     たたんであるので、ここが残り全部を取って中央に来る。 */
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-5);
+  padding: var(--sp-9) var(--sp-6);
+  text-align: center;
+}
+.lay-empty-icon {
+  display: grid;
+  place-items: center;
+  /* トークン由来の実寸（24px の2倍）。中の Icon は 22px。 */
+  width: calc(var(--sp-8) * 2);
+  height: calc(var(--sp-8) * 2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-xl);
+  background: var(--surface-2);
+  box-shadow: var(--ring), var(--shadow-sm);
+  color: var(--text-3);
+}
+.lay-empty h3 {
+  color: var(--text);
+  font-size: var(--fs-lg);
+}
+.lay-empty p {
+  max-width: 38ch;
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+}
+
+/* ★タイルが無いときは版面をたたむ。**幅は測れる状態のまま**にしておくこと
+   （display:none にすると clientWidth が 0 になり、起動時の復元が
+   古い保存の cols → タイル幅の逆算に使う実測値を失う）。 */
+.lay-root.empty .lay-grid {
+  flex: 0 0 auto;
+}
+
+/* =============================================================================
+   版面
+   ========================================================================== */
+.lay-grid {
+  /* ★position:relative = 自動整列 OFF へ切り替えるときの採寸の基準。
+     タイルの offsetLeft/offsetTop がこの padding 辺からの値になり、
+     自由配置の absolute（left/top）と同じ原点になるので切替で飛ばない。
+     ★z-index は付けない（Export メニューを閉じ込めないため）。 */
+  position: relative;
+  display: grid;
+  gap: var(--ws-grid-gap);
+  padding: var(--ws-grid-pad);
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  align-content: start;
+  justify-content: start;
+  background: var(--bg);
+}
+
+/* 自由配置: グリッドをやめて版面にする。 */
+.lay-grid.free {
+  display: block;
+}
+
+/* 絶対配置のタイルは高さを作らないので、巻ける範囲を当て板で確保する。 */
+.lay-canvas-pad {
+  pointer-events: none;
+}
+
+/* =============================================================================
+   タイル1枚
+   ★面（.card = base.css）そのもの。枠線ではなく **面 + 影**で浮かせる。
+   ========================================================================== */
+.lay-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  /* ★枠は 1px 固定（冒頭 1.）。色だけを状態で変える。 */
+  border-width: 1px;
+  /* ★transform / translate / scale は**使わない**。
+     - 自由配置のタイルは inline の left/top を直接書き換えて動かしている。
+       同じ要素に translate を足すと、掴んだ点とタイルがずれる。
+     - GateLayer はマウス座標を getBoundingClientRect から逆算して
+       ゲートの頂点を決めるので、1px でもずらすと作図がずれる。
+     - scale は canvas を再ラスタライズせずに拡大するので密度が滲む。
+     → 浮き沈みは **影と枠色だけ**で表す。 */
+  transition:
+    border-color var(--t-fast) var(--ease),
+    box-shadow var(--t-base) var(--ease);
+}
+
+/* ホバーで1段持ち上がる（触れる対象だと分かる程度に留める）。 */
+.lay-tile:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--ring), var(--shadow-md);
+}
+
+/* ★選択は「見間違えない」ことが要件（選択中のタイルの上でだけゲートが
+   引けるので、どれが選択中かを外すと操作を誤る）。旧実装は 1px の枠色 +
+   inset 1px だけで、暗い面の上ではほとんど差が出なかった。
+   枠の**外側**にアクセントのリングを1周回す。border-width は増やさない。 */
+.lay-tile.sel {
+  border-color: var(--accent-dim);
+  box-shadow: var(--ring), var(--ring-accent), var(--shadow-md);
+  /* ★z-index は付けない。リングは 2px で、タイル同士は 10px 離れているので
+     隣に隠れない。付けるとタイルが stacking context になり、中から外へ
+     出る必要のあるもの（GateLayer のパレット等）の扱いが1段増える。
+     自由配置の前後関係は JSX の inline zIndex が持っている。 */
+}
+
+.lay-tile.free {
+  position: absolute;
+}
+
+/* ★掴んでいる1枚（移動・共有リサイズ・単独リサイズの3つとも）。
+   以前は自由配置の移動にしか反応せず、共有リサイズ中は「いま何を
+   動かしているのか」が画面に一切出ていなかった。 */
+.lay-tile.dragging {
+  border-color: var(--accent);
+  box-shadow: var(--ring), var(--ring-accent), var(--shadow-lg);
+  cursor: grabbing;
+}
+
+/* 並べ替えの落とし先。★.sel のリングと重ねたいので outline を使う
+   （box-shadow だと .sel と取り合いになる）。 */
+.lay-tile.drop {
+  outline: 2px dashed var(--accent);
+  outline-offset: calc(var(--sp-1) * -1);
+}
+
+/* ---- 見出しの段 ------------------------------------------------------------ */
+.lay-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  /* ★高さは --control-h-sm のボタン（22px）＋上下 2px で 26px。
+     tileChrome.ts の DEFAULT_CHROME.head（25px）付近に保つ（冒頭参照）。 */
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3);
+  /* 面を1段上げて「帯」に見せる。罫線は引かない。 */
+  background: var(--surface-2);
+  cursor: grab;
+  user-select: none;
+}
+.lay-tile.sel .lay-head {
+  background: var(--surface-3);
+}
+.lay-tile.dragging .lay-head {
+  cursor: grabbing;
+}
+
+/* 掴みしろ。★点の並びは currentColor で描く（色はトークン経由）。
+   常時出すと、タイルが10枚並んだときに点の列だけが目立つので
+   ホバーで出す。帯全体が掴めることは cursor:grab が示している。 */
+.lay-grip {
+  flex: none;
+  /* 4px 刻みで 2列 × 3段。高さを 12px にしてあるのは、14px だと4段目の
+     点が箱の縁で半分に切れるため。 */
+  width: var(--sp-4);
+  height: var(--sp-5);
+  background-image: radial-gradient(currentColor 1px, transparent 1.2px);
+  background-size: 4px 4px;
+  background-position: 1px 2px;
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
+}
+.lay-tile:hover .lay-grip,
+.lay-tile.dragging .lay-grip {
+  opacity: 1;
+}
+
+.lay-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-tight);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 件数。★等幅（--font-mono）で出す。タイルが並んだときに桁が揃わないと
+   母集団の大小が読み取れない。badge にしない理由は、タイル幅 220px では
+   丸枠だけで表題を 1/3 押し出してしまうため。 */
+.lay-sub {
+  flex: none;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-tight);
+  white-space: nowrap;
+}
+
+/* 複製・削除。★常時は最も暗い文字色まで落とし、そのタイルに触れたとき
+   （またはそのタイルを選んだとき）に強める。10枚並んで ✕ が10個
+   同じ濃さで光っているのが「騒がしい」の正体。
+   ★opacity:0 や visibility:hidden では**出さない**。当たり判定が
+     残ったまま見えないボタンが見出しに居ると誤爆する／消えると
+     ドラッグを飲む。濃淡だけで扱う。 */
+/* ★`.lay-head` を前に付けているのは詳細度のため。素の `.lay-act` だけでは
+   base.css の `button.ghost`（要素 + クラス）に負けて、平常時の色が
+   --text-2 のままになる。 */
+.lay-head .lay-act {
+  flex: none;
+  color: var(--text-3);
+}
+.lay-tile:hover .lay-act,
+.lay-tile.sel .lay-act {
+  color: var(--text-2);
+}
+.lay-head .lay-act:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.lay-head .lay-act.del:hover:not(:disabled) {
+  background: var(--err-bg);
+  color: var(--err);
+}
+/* ★base.css の `button.icon svg` が 15px を強く指定しているので、
+   JSX の size={13} だけでは効かない（size は属性、CSS が勝つ）。
+   見出しの帯は 22px しかないので、ここで絵のほうを一段落とす。 */
+.lay-act.icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* ---- 設定の段（サンプル / 母集団 / 種別）------------------------------------
+   ★素のセレクト（base.css: --control-h = 26px / --fs-sm）のままだと、
+     タイル幅 220px に3つ入らず折り返して段が3倍になり、
+     tileChrome.ts が前提にしている cfg = 26px が崩れて
+     プロットが枠から切れる。ここだけ小さい寸法へ落とす。 */
+.lay-cfg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  background: var(--surface-1);
+}
+.lay-cfg select {
+  /* 3つで幅を分け合う。min-width:0 = 長い母集団名でも折り返さず縮む。 */
+  flex: 1 1 30%;
+  min-width: 0;
+  height: var(--control-h-sm);
+  /* 右は自前の caret のぶんだけ空ける（base.css の --sp-7 では狭すぎる）。 */
+  padding: 0 var(--sp-5) 0 var(--sp-3);
+  border-color: var(--line-faint);
+  background-color: var(--surface-2);
+  /* base.css の caret は右 13/9px 前提。狭い幅なので内側へ寄せる。 */
+  background-position:
+    calc(100% - 9px) calc(50% + 1px),
+    calc(100% - 5px) calc(50% + 1px);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+}
+.lay-cfg select:hover:not(:disabled) {
+  border-color: var(--line);
+  color: var(--text);
+}
+
+/* ---- プロット -------------------------------------------------------------- */
+/* ★プロットは行の残り全部を使う。行の高さ自体は JS（tileHeightFor）が
+   「タイル幅から正方形の一辺を出して必要なぶん」を計算して決める。
+   CSS の aspect-ratio に任せると、軸コントロールの段が grid の行に
+   数えられず overflow:hidden で切れた（Chrome で実測）。 */
+.lay-plot {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* ★旧 CSS はここに `.lay-plot .plotview { height:100% }` と
+   `.lay-plot .plot-area { background:#fff }` を持っていた。**両方消した**:
+   前者は plot.css の `.plotview` が同じ値を持つ重複、後者はプロットの面を
+   このファイルから決めてしまうもので、暗いテーマでは白い箱が並んで
+   「データより UI が明るい」状態を作っていた。
+   プロットの器（面・目盛・軸ラベル）は plot.css / gates.css の領分。 */
+
+/* ---- 大きさ変更のつまみ（右下）--------------------------------------------
+   ★旧実装は 16×16 で、斜線のコントラストが約 1.8:1（WCAG 1.4.11 の 3:1 未満、
+     ターゲットも WCAG 2.2 SC 2.5.8 の 24×24 未満）。「そこに掴めるものが
+     ある」と気づけなかった。
+   ★出し入れは **opacity** で行う。visibility:hidden / display:none に
+     するとポインタを受けなくなり、ホバー前から始めるドラッグと
+     .run 配下の計測スクリプト（座標で直接クリックする）が効かなくなる。 */
+.lay-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  width: var(--sp-8);
+  height: var(--sp-8);
+  border-bottom-right-radius: var(--r-lg);
+  color: var(--text-3);
+  cursor: nwse-resize;
+  opacity: 0;
+  transition:
+    opacity var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.lay-tile:hover .lay-resize,
+.lay-tile.sel .lay-resize,
+.lay-tile.dragging .lay-resize {
+  opacity: 1;
+}
+.lay-resize:hover,
+.lay-resize:active,
+.lay-tile.dragging .lay-resize {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+/* 掴める角を「角括弧」で描く。currentColor なので色はトークンから来る。 */
+.lay-resize::after {
+  content: "";
+  position: absolute;
+  right: var(--sp-2);
+  bottom: var(--sp-2);
+  width: var(--sp-5);
+  height: var(--sp-5);
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  border-bottom-right-radius: var(--r-xs);
+}
+
+/* =============================================================================
+   ゲートのツールパレットの段
+   ★旧 CSS はここに `.lay-tile .gate-toolbar …` を **!important 5本**で
+     持っていて、パレットの中の行・ボタン・ラベル・区切りまで詰めていた。
+     **全部消した**。理由は2つ:
+       - ワークシートがゲートの内側の見た目を決めていると、パレットの担当
+         （gates.css / GateLayer.tsx）がタイル用に何かを直すたびに、
+         ここの !important に負けて効かない。
+       - gates.css は既に `.plotview.compact` 変種でタイル用の寸法を持つ
+         （ボタン 18px、モードの語を落とす、角丸を詰める）。二重に要らない。
+     ここに残すのは **段そのものを確保すること**だけ。これはタイルの
+     行の高さの話（= ワークシートの領分）であって、パレットの見た目ではない。
+
+   ★段は **選択していないタイルでも確保する**。
+   パレットは選択中の1枚にしか portal されないので、出た段だけプロットが
+   縮む（実測 47px = 選んだタイルだけプロットが小さい、という旧不具合）。
+   ★この 47px は layout/tileChrome.ts の GATE_PALETTE_H_COMPACT と
+     **同じ数字**でなければならない（tileHeightFor が同じ値を行の高さに
+     足している）。どちらかを変えるときは必ず両方を直す。 */
+.lay-tile .plotview.compact > .gate-palette-slot,
+.lay-tile .plotview.compact > .gate-palette-slot:empty {
+  display: block;
+  box-sizing: border-box;
+  min-height: 47px;
+}
+
+/* =============================================================================
+   PlotView 側の要素（ここには**置かない**）
+   ★旧 CSS は `.plot-tile-title` と `.plot-loading` も抱えていた。どちらも
+     PlotView.tsx が描く要素で、plot.css が
+     `.plotview .plot-tile-title` / `.plotview.compact .plot-loading` として
+     引き取ったので、ここからは消した（styles.css の読み込み順では
+     worksheet.css が plot.css より後なので、残すと向こうの設計を
+     黙って上書きしてしまう）。タイル専用に足したい見た目が出たときも、
+     まず plot.css 側の compact 変種に入るかを確かめる。
+   ========================================================================== */

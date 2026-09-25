@@ -21,11 +21,14 @@
  *     出発点の一覧に戻る（他を選べる）。
  *
  * ★展開はドロップダウンを浮かせずに**その場で開く**（インライン）。
- *   保存ダイアログ（`.modal` は overflow:auto）の中でも切れないため。
+ *   保存ダイアログ（スクロールするのは `.modal-body`）の中でも切れないため。
+ *   ツールバーの中だけは styles/dialogs.css §3 が絶対配置に切り替える。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import api, { APIError } from "../api/client.ts";
 import type { FsEntry, FsRoot } from "../api/types.ts";
+import Icon from "./Icon.tsx";
+import type { IconName } from "./Icon.tsx";
 import {
   ROOT_GROUPS,
   baseOf,
@@ -80,6 +83,26 @@ export function isAbsolutePath(path: string): boolean {
   return p.startsWith("/") || p === "~" || p.startsWith("~/");
 }
 
+/**
+ * 出発点の種類ごとのアイコン。
+ *
+ * ★絵文字（🕘 💾 📁）は使わない。OS とフォントで字面も色も変わるうえ、
+ *   線画アイコンの列に絵文字が1つ混ざると、そこだけ別のアプリに見える。
+ * ☆Icon.tsx に時計（履歴）とドライブの字が無いので、円弧の矢印（＝履歴）と
+ *   ディスク（＝ボリューム）で代用している。専用の字が入ったら差し替える。
+ */
+function rootIcon(kind: string): IconName {
+  if (kind === "recent") return "clock";
+  if (kind === "volume") return "drive";
+  return "folder";
+}
+
+/** 一覧1行のアイコン。 */
+function entryIcon(kind: FsEntry["kind"]): IconName {
+  if (kind === "parent") return "arrow-up";
+  return kind === "dir" ? "folder" : "file";
+}
+
 /** エラーの日本語1行。サーバの `CODE: 本文` は本文だけにする。 */
 function errText(e: unknown): string {
   if (e instanceof APIError) {
@@ -116,6 +139,13 @@ export default function PathPicker(props: PathPickerProps) {
   const [view, setView] = useState<"roots" | "list">("roots");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  /**
+   * 失敗ではない断り書き（いまは「件数が多いので途中まで」だけ）。
+   *
+   * ★err と混ぜない。一覧は**読めている**のに赤い帯が出ると、USB が外れた
+   *   のか権限が無いのか分からなくなる（文言は同じでも色が意味を変える）。
+   */
+  const [notice, setNotice] = useState<string | null>(null);
   const [manual, setManual] = useState(false);
   const [manualText, setManualText] = useState("");
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -156,13 +186,14 @@ export default function PathPicker(props: PathPickerProps) {
       if (!p) return;
       setBusy(true);
       setErr(null);
+      setNotice(null);
       try {
         const res = await api.fs.list(p, exts);
         setEntries(res.entries ?? []);
         setDir(res.path ?? p);
         setView("list");
         if (res.truncated) {
-          setErr(`件数が多いので途中まで表示しています（${(res.entries ?? []).length} 件）。`);
+          setNotice(`件数が多いので途中まで表示しています（${(res.entries ?? []).length} 件）。`);
         }
       } catch (e) {
         // USB が外れた・権限が無い など。他を選べるように出発点へ戻す。
@@ -191,6 +222,7 @@ export default function PathPicker(props: PathPickerProps) {
     setOpen(true);
     setManual(false);
     setErr(null);
+    setNotice(null);
     void loadRoots();
     const start = isSave ? saveDir : startDirFor(value);
     if (start) void go(start);
@@ -294,6 +326,17 @@ export default function PathPicker(props: PathPickerProps) {
     e.kind === "file" ? canPickFile : true,
   );
 
+  /** ボタンの字。保存モードで出しているのは**場所**なので常にフォルダ。 */
+  const fieldIcon: IconName =
+    isSave || !shownValue || !looksLikeFile(shownValue) ? "folder" : "file";
+
+  /**
+   * いま選ばれている行か。★開き直したときに「どれだったか」が分かるように
+   *   印を出すだけ。クリックの意味は変えない。
+   */
+  const selPath = stripTrailingSlash(isSave ? saveDir : value);
+  const isSel = (p: string) => !!selPath && stripTrailingSlash(p) === selPath;
+
   return (
     <div className="pathpicker" ref={boxRef} data-testid={testId}>
       <div className="pp-row">
@@ -305,10 +348,19 @@ export default function PathPicker(props: PathPickerProps) {
           onClick={() => (open ? close() : openPicker())}
           data-testid={testId ? `${testId}-open` : undefined}
         >
-          <span className={shownValue ? "pp-val" : "pp-val pp-empty"}>
-            {shownValue ? shortPath(shownValue) : placeholder}
+          <Icon name={fieldIcon} size={13} />
+          {shownValue ? (
+            /* ★パスは**内側の span ごしに**左を削る（.truncate-left の作法）。
+               素のテキストに掛けると先頭の / が末尾に回って嘘のパスに見える。 */
+            <span className="pp-val truncate-left">
+              <span>{shortPath(shownValue)}</span>
+            </span>
+          ) : (
+            <span className="pp-val pp-empty truncate">{placeholder}</span>
+          )}
+          <span className={open ? "pp-caret on" : "pp-caret"}>
+            <Icon name="chevron-down" size={13} />
           </span>
-          <span className="pp-caret">{open ? "▴" : "▾"}</span>
         </button>
         {isSave && (
           <input
@@ -339,10 +391,11 @@ export default function PathPicker(props: PathPickerProps) {
           <div className="pp-head">
             <button
               type="button"
-              className="pp-mini"
+              className={view === "roots" && !manual ? "pp-mini sm on" : "pp-mini sm"}
               onClick={() => {
                 setView("roots");
                 setErr(null);
+                setNotice(null);
                 void loadRoots();
               }}
               title="出発点の一覧に戻る"
@@ -356,6 +409,7 @@ export default function PathPicker(props: PathPickerProps) {
                       key={c.path}
                       type="button"
                       className="pp-crumb"
+                      title={c.path}
                       onClick={() => void go(c.path)}
                     >
                       {c.label}
@@ -365,7 +419,8 @@ export default function PathPicker(props: PathPickerProps) {
             </div>
             <button
               type="button"
-              className={manual ? "pp-mini on" : "pp-mini"}
+              className={manual ? "pp-mini sm on" : "pp-mini sm"}
+              aria-pressed={manual}
               onClick={() => {
                 setManual((v) => !v);
                 setManualText(value || dir);
@@ -376,28 +431,47 @@ export default function PathPicker(props: PathPickerProps) {
             </button>
           </div>
 
-          {err && <div className="pp-err">{err}</div>}
+          {err && (
+            <div className="pp-err">
+              <Icon name="warning" size={13} />
+              <span>{err}</span>
+            </div>
+          )}
+          {notice && (
+            <div className="pp-note">
+              <Icon name="warning" size={13} />
+              <span>{notice}</span>
+            </div>
+          )}
 
           {manual ? (
+            /* ★手打ちは「別のモードに入った」と見せる（面の色で切る）。
+               既定の操作ではないが、USB のパスを貼る運用を壊さないために残す。 */
             <div className="pp-manual">
-              <input
-                type="text"
-                value={manualText}
-                spellCheck={false}
-                autoFocus
-                placeholder="/Volumes/DATA/experiment_001"
-                data-testid={testId ? `${testId}-manual` : undefined}
-                onChange={(e) => setManualText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    applyManual();
-                  }
-                }}
-              />
-              <button type="button" onClick={applyManual}>
-                使う
-              </button>
+              <span className="eyebrow">パスを直接入力</span>
+              <div className="pp-manual-row">
+                <input
+                  type="text"
+                  value={manualText}
+                  spellCheck={false}
+                  autoFocus
+                  placeholder="/Volumes/DATA/experiment_001"
+                  data-testid={testId ? `${testId}-manual` : undefined}
+                  onChange={(e) => setManualText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      applyManual();
+                    }
+                  }}
+                />
+                <button type="button" className="primary" onClick={applyManual}>
+                  使う
+                </button>
+              </div>
+              <span className="pp-manual-hint">
+                <code>/</code> か <code>~/</code> で始まるフルパス。相対パスは受け付けません。
+              </span>
             </div>
           ) : view === "roots" ? (
             <div className="pp-list">
@@ -413,18 +487,23 @@ export default function PathPicker(props: PathPickerProps) {
                         type="button"
                         className="pp-item"
                         disabled={!r.available}
+                        data-sel={isSel(r.path) ? "true" : undefined}
                         title={
                           r.available ? r.path : `${r.path}（見つかりません）`
                         }
                         onClick={() => void go(r.path)}
                       >
                         <span className="pp-ico">
-                          {r.kind === "recent" ? "🕘" : r.kind === "volume" ? "💾" : "📁"}
+                          <Icon name={rootIcon(r.kind)} size={13} />
                         </span>
-                        <span className="pp-nm">{r.label}</span>
-                        <span className="pp-sub">
-                          {r.available ? r.path : "見つかりません（外れている？）"}
-                        </span>
+                        <span className="pp-nm truncate">{r.label}</span>
+                        <span className="pp-sub truncate">{r.path}</span>
+                        {/* ★押せない理由を**行の中に**出す。一覧から消したり
+                            opacity で潰したりすると、USB を挿し忘れたのか
+                            そもそも無い場所なのか分からない。 */}
+                        {!r.available && (
+                          <span className="badge warn">見つかりません</span>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -436,7 +515,12 @@ export default function PathPicker(props: PathPickerProps) {
             </div>
           ) : (
             <div className="pp-list">
-              {busy && <div className="pp-empty-msg">読み込み中…</div>}
+              {busy && (
+                <div className="pp-empty-msg">
+                  <span className="spinner" />
+                  読み込み中…
+                </div>
+              )}
               {!busy && !visible.length && (
                 <div className="pp-empty-msg">ここには選べるものがありません。</div>
               )}
@@ -445,18 +529,19 @@ export default function PathPicker(props: PathPickerProps) {
                   key={e.path + e.kind}
                   type="button"
                   className="pp-item"
+                  data-sel={e.kind !== "parent" && isSel(e.path) ? "true" : undefined}
                   title={e.path}
                   onClick={() =>
                     e.kind === "file" ? pickFile(e.path) : void go(e.path)
                   }
                 >
                   <span className="pp-ico">
-                    {e.kind === "parent" ? "↩" : e.kind === "dir" ? "📁" : "📄"}
+                    <Icon name={entryIcon(e.kind)} size={13} />
                   </span>
-                  <span className="pp-nm">
+                  <span className="pp-nm truncate">
                     {e.kind === "parent" ? ".. （上へ）" : e.name}
                   </span>
-                  <span className="pp-sub">
+                  <span className="pp-sub truncate">
                     {e.kind === "file"
                       ? `${sizeText(e.size)}${e.mtime ? ` / ${mtimeText(e.mtime)}` : ""}`
                       : ""}
@@ -468,8 +553,9 @@ export default function PathPicker(props: PathPickerProps) {
 
           {!manual && canPickDir && view === "list" && dir && (
             <div className="pp-foot">
-              <span className="pp-foot-path" title={dir}>
-                {shortPath(dir, 44)}
+              {/* いまいるフォルダ。★内側の span ごしに左を削る（.truncate-left）。 */}
+              <span className="pp-foot-path truncate-left" title={dir}>
+                <span>{shortPath(dir, 44)}</span>
               </span>
               <button
                 type="button"

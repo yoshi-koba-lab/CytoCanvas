@@ -4,7 +4,7 @@
  * ★comp_key の不整合警告（§3.1）:
  *   補正行列を変えると analysis space が変わるのでゲートは **正当に動く**。
  *   動くこと自体はバグではないが実験者が気づく必要があるので、
- *   `compKeyMismatches()`（蛍光軸を含むゲートだけを拾う）でバッジを出す。
+ *   `compKeyMismatches()`（蛍光軸を含むゲートだけを拾う）で印を出す。
  *   scatter だけのゲート（P1 = FSC-A×SSC-A、P2 = SSC-W×SSC-H）は対象外。
  *
  * ★`applies_to` がそのサンプルを含まないゲートは counts に現れない。
@@ -12,6 +12,12 @@
  *
  * 作図ツールの選択は GateLayer.tsx の `useGateEditStore` を共有する
  * （プロット上のパレットとここのボタンは同じ状態を指す）。
+ *
+ * ★見た目は styles/panels.css（.gtree / .gt-*）。以前はこのファイルの中の
+ *   テンプレート文字列を <style> で注入していたが、それだと
+ *   (1) `.row` / `.tag` のような汎用名がアプリ全体に漏れ、
+ *   (2) テーマ変数を通らない生の色が混ざる（明るいテーマで破綻する）。
+ *   スタイルシートに置くこと自体が不変条件。
  */
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
@@ -23,6 +29,7 @@ import { useSessionStore, fluorNames } from "../store/session.ts";
 import { useUIStore } from "../store/ui.ts";
 import {
   GATE_COLORS,
+  TOOL_ICON,
   TOOL_LABELS,
   commitGate,
   createGate,
@@ -39,6 +46,7 @@ import {
 import type { GateTool } from "./GateLayer.tsx";
 // ★「有限なら数字・無ければ —」は lib/format.ts が唯一の定義。ここで作り直さない。
 import { DASH, pct } from "../lib/format.ts";
+import Icon from "./Icon.tsx";
 
 export interface GateTreeProps {
   /** 統計を表示する対象サンプル。null なら件数を出さず木だけ描く。 */
@@ -58,50 +66,20 @@ export interface GateTreeProps {
   onShow?: (gateId: string | null) => void;
 }
 
-const CSS = `
-.gtree { padding: 6px 0 14px; font-size: 12px; }
-.gtree .sec { padding: 6px 10px; border-bottom: 1px solid var(--line); }
-.gtree .sec.tight { padding: 4px 10px; }
-.gtree .toolrow { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
-.gtree .toolbtn { padding: 2px 7px; font-size: 11.5px; }
-.gtree .toolbtn.sel { background: var(--accent); color: #fff; border-color: var(--accent); }
-.gtree .warnbox {
-  margin: 6px 10px; padding: 5px 7px; font-size: 11px; line-height: 1.5;
-  background: #fff9ee; border: 1px solid #ecc98a; border-radius: 4px; color: var(--warn);
+/**
+ * 深さぶんの縦ガイド。★padding を掛け算するだけでは親子が読み取れない。
+ * ★深さ 0（ルート）でも空の箱を置く。箱の後ろの gap が全行で同じになり、
+ *   ガイドの線が親のツイスティの中心を通る（panels.css の .gt-rail::before）。
+ */
+function indent(depth: number): ReactNode {
+  return (
+    <span className="gt-indent">
+      {Array.from({ length: depth }, (_, i) => (
+        <span key={i} className="gt-rail" />
+      ))}
+    </span>
+  );
 }
-.gtree .rows { }
-.gtree .row {
-  display: flex; align-items: center; gap: 5px;
-  padding: 3px 8px 3px 4px; border-bottom: 1px solid #f1f3f5;
-  cursor: pointer; white-space: nowrap;
-}
-.gtree .row:hover { background: #f2f6fa; }
-.gtree .row.sel { background: #e6eef6; box-shadow: inset 3px 0 0 var(--accent); }
-.gtree .row.shown { font-weight: 600; }
-.gtree .row.na { color: #9aa0a6; }
-.gtree .row.drop { background: #dff0e0; box-shadow: inset 0 -2px 0 #1e7a3c; }
-.gtree .tw { width: 12px; text-align: center; color: var(--muted); flex: none; font-size: 9px; }
-.gtree .sw { width: 9px; height: 9px; border-radius: 2px; flex: none; border: 1px solid rgba(0,0,0,.2); }
-.gtree .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.gtree .nm input { width: 100%; font: inherit; }
-.gtree .num { font-variant-numeric: tabular-nums; color: #333; flex: none; }
-.gtree .pct { font-variant-numeric: tabular-nums; color: var(--muted); flex: none; width: 54px; text-align: right; }
-.gtree .tag {
-  font-size: 9.5px; padding: 0 4px; border-radius: 7px; border: 1px solid var(--line);
-  color: var(--muted); flex: none;
-}
-.gtree .tag.warn { background: #fff4e0; border-color: #ecc98a; color: var(--warn); }
-.gtree .tag.bool { background: #eef2f6; border-color: #c3d0dc; color: var(--accent); }
-.gtree .detail { padding: 8px 10px; border-top: 1px solid var(--line); background: #fafbfc; }
-.gtree .detail .r { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
-.gtree .detail label { color: var(--muted); width: 46px; flex: none; }
-.gtree .detail input[type="text"] { flex: 1; }
-.gtree .swatches { display: flex; gap: 3px; }
-.gtree .swatches button { width: 15px; height: 15px; padding: 0; border-radius: 3px; }
-.gtree .boolpick { max-height: 132px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; padding: 3px 5px; }
-.gtree .boolpick label { display: flex; align-items: center; gap: 5px; padding: 1px 0; }
-.gtree .muted { color: var(--muted); font-size: 11px; }
-`;
 
 export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) {
   const gates = useGateStore((s) => s.gates);
@@ -286,7 +264,7 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
     const na = !appliesHere(g);
     const warn = mismatchedIds.has(g.id);
     const cls = [
-      "row",
+      "gt-row",
       g.id === selectedGateId ? "sel" : "",
       g.id === plotGateId ? "shown" : "",
       na ? "na" : "",
@@ -299,12 +277,9 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
       <div
         key={g.id}
         className={cls}
-        style={{ paddingLeft: 4 + depth * 13 }}
-        title={
-          warn
-            ? `このゲートは comp_key=${(g.comp_key ?? "").slice(0, 8)} のときに引かれています（現在 ${(compKey ?? "").slice(0, 8)}）。補正行列が変わると analysis space が変わるためゲートは正当に動きます。引き直すか、元の行列に戻してください。`
-            : `${g.type} / ${(g.channels ?? []).join(" × ") || DASH}`
-        }
+        // ★深い段では名前が省略記号で切れる（Q1〜Q4 が「Q1 CD1…」に揃う）。
+        //   ツールチップの1行目に必ず全名を出す。
+        title={`${g.name}\n${g.type} / ${(g.channels ?? []).join(" × ") || DASH}`}
         draggable={renaming !== g.id}
         onDragStart={(e) => {
           setDragId(g.id);
@@ -332,17 +307,23 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
         }}
         onClick={() => pick(g.id)}
       >
+        {indent(depth)}
         <span
-          className="tw"
+          className={`gt-twist${kids.length && !isCollapsed ? " open" : ""}`}
           onClick={(e) => {
             e.stopPropagation();
             if (kids.length) toggleCollapse(g.id);
           }}
         >
-          {kids.length ? (isCollapsed ? "▶" : "▼") : ""}
+          {kids.length > 0 && <Icon name="chevron-right" size={11} />}
         </span>
-        <span className="sw" style={{ background: gateColorOf(g, gates) }} />
-        <span className="nm" onDoubleClick={() => startRename(g)}>
+        {/* ★色はゲートの同一性（プロットの輪郭と対応）。色そのものはゲートの
+            データなので、トークンではなく gateColorOf が返す値を使う。 */}
+        <span
+          className="gt-swatch"
+          style={{ background: gateColorOf(g, gates) }}
+        />
+        <span className="gt-name" onDoubleClick={() => startRename(g)}>
           {renaming === g.id ? (
             <input
               autoFocus
@@ -361,19 +342,62 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
             g.name
           )}
         </span>
-        {g.type === "boolean" && <span className="tag bool">{(g.op ?? "and").toUpperCase()}</span>}
-        {warn && <span className="tag warn">補正前</span>}
+        {g.type === "boolean" && (
+          <span className="badge accent">{(g.op ?? "and").toUpperCase()}</span>
+        )}
+        {/* ★不整合は「点 + ツールチップ」。行ごとに「補正前」と書くと、
+            19行の木では文字だけで幅が尽きて件数が押し出される。 */}
+        {warn && (
+          <span
+            className="dot warn"
+            title={`このゲートは comp_key=${(g.comp_key ?? "").slice(0, 8)} のときに引かれています（現在 ${(compKey ?? "").slice(0, 8)}）。補正行列が変わると analysis space が変わるためゲートは正当に動きます。引き直すか、元の行列に戻してください。`}
+          />
+        )}
         {na ? (
-          <span className="tag">未適用</span>
+          <span className="badge" title="このサンプルには適用されていません">
+            未適用
+          </span>
         ) : (
           <>
-            <span className="num">{c ? c.n.toLocaleString() : DASH}</span>
-            <span className="pct">{pct(c?.pct_parent)}</span>
-            <span className="pct" title="%total">
+            <span className="gt-n">{c ? c.n.toLocaleString() : DASH}</span>
+            <span className="gt-pct" title="%parent">
+              {pct(c?.pct_parent)}
+            </span>
+            <span className="gt-pct total" title="%total">
               {pct(c?.pct_total)}
             </span>
           </>
         )}
+        {/* ★ホバーでだけ出す。常設すると 340px では件数か %parent が
+            押し出される。重なるのは %total だけ（走り読みで見るのは件数と
+            %parent なので、そちらは隠さない）。 */}
+        <span className="gt-actions">
+          {onShow && (
+            <button
+              className="icon sm ghost"
+              aria-label="この母集団を表示"
+              title="この母集団を表示"
+              onClick={(e) => {
+                e.stopPropagation();
+                onShow(g.id);
+              }}
+            >
+              <Icon name="eye" size={12} />
+            </button>
+          )}
+          <button
+            className="icon sm ghost gt-del"
+            aria-label="削除"
+            title="削除（子ゲートも一緒に消えます）"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              void doDelete(g);
+            }}
+          >
+            <Icon name="trash" size={12} />
+          </button>
+        </span>
       </div>,
     ];
 
@@ -385,33 +409,54 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
 
   const selected = gates.find((g) => g.id === selectedGateId) ?? null;
   const geomGates = gates.filter((g) => g.type !== "boolean");
+  const shownName = plotGateId
+    ? (gates.find((g) => g.id === plotGateId)?.name ?? plotGateId)
+    : "全イベント";
 
   return (
     <div className="gtree">
-      <style>{CSS}</style>
+      <div className="panel-actions">
+        <div className="pnl-title">
+          <Icon name="gate" size={14} className="faint" />
+          <span className="eyebrow">ゲート</span>
+          <span className="badge">{gates.length}</span>
+        </div>
+        <span className="pnl-spacer" />
+        {busy && <span className="spinner" aria-label="計算中" />}
+        <button
+          className="icon sm ghost"
+          aria-label="件数を再計算"
+          title="全サンプルの件数と %parent を取り直す"
+          onClick={() => void refreshGateCounts()}
+          disabled={busy || !gates.length}
+        >
+          <Icon name="reset" size={13} />
+        </button>
+      </div>
 
       {/* ------------------------------------------------------- 作図ツール */}
-      <div className="sec">
-        <div className="toolrow">
+      <div className="pnl-sec">
+        <div className="gt-tools">
           {(Object.keys(TOOL_LABELS) as GateTool[]).map((t) => (
             <button
               key={t}
-              className={`toolbtn ${tool === t ? "sel" : ""}`}
+              className="sm"
+              aria-pressed={tool === t}
               onClick={() => setTool(t)}
               title={`${TOOL_LABELS[t]}ゲートを描く`}
             >
+              {/* ★プロット上の道具パレット（GateLayer）と **同じ絵** を出す。
+                  同じ道具が場所によって違う見た目だと、別の道具に見える。 */}
+              <Icon name={TOOL_ICON[t]} size={14} />
               {TOOL_LABELS[t]}
             </button>
           ))}
         </div>
-        <div className="hint" style={{ marginTop: 4 }}>
-          新しいゲートの親は「いま表示している母集団」
-          {plotGateId
-            ? `（${gates.find((g) => g.id === plotGateId)?.name ?? plotGateId}）`
-            : "（全イベント）"}
-          になります。
+        <div className="hint">
+          新しいゲートの親は、いま表示している母集団{" "}
+          <span className="badge accent">{shownName}</span> になります。
         </div>
-        <div className="toolrow" style={{ marginTop: 5 }}>
+        <div className="pnl-row sub">
           <label className="chk">
             <input
               type="checkbox"
@@ -420,31 +465,45 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
             />
             全ゲートを描く
           </label>
-          <span style={{ flex: 1 }} />
-          <button onClick={() => void refreshGateCounts()} disabled={busy || !gates.length}>
-            再計算
-          </button>
         </div>
       </div>
 
       {/* ------------------------------------------- comp_key 不一致の警告 */}
       {mismatched.length > 0 && (
-        <div className="warnbox">
-          ⚠ {mismatched.length} 個のゲートは<b>補正前の設定で引かれています</b>。
-          補正行列を変えると analysis space が変わるため、これらのゲートは正当に動きます（§3.1）。
-          位置を確認して引き直すか、元の行列に戻してください。
-          <div style={{ marginTop: 3 }}>
-            {mismatched.map((g) => g.name).join(" / ")}
+        <div className="pnl-card warn">
+          <Icon name="warning" size={14} className="pnl-card-icon" />
+          <div className="pnl-card-body">
+            <strong>
+              {mismatched.length} 個のゲートが補正前の設定で引かれています
+            </strong>
+            位置を確認して引き直すか、元の行列に戻してください。
+            <details>
+              <summary>
+                <Icon name="chevron-right" size={11} />
+                対象のゲートと理由
+              </summary>
+              <div>
+                {mismatched.map((g) => g.name).join(" / ")}
+                <br />
+                補正行列を変えると analysis space
+                が変わるため、これらのゲートは正当に動きます（§3.1）。
+              </div>
+            </details>
           </div>
         </div>
       )}
 
       {/* --------------------------------------------------------- ツリー */}
-      <div className="rows">
+      <div className="gt-rows">
         <div
-          className={`row ${plotGateId === null ? "shown" : ""} ${
-            selectedGateId === null ? "sel" : ""
-          } ${dropId === "__root__" ? "drop" : ""}`}
+          className={[
+            "gt-row",
+            plotGateId === null ? "shown" : "",
+            selectedGateId === null ? "sel" : "",
+            dropId === "__root__" ? "drop" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
           onClick={() => pick(null)}
           onDragOver={(e) => {
             if (!dragId) return;
@@ -461,47 +520,73 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
           }}
           title="全イベント（ルート）。ここにドロップすると親を外します。"
         >
-          <span className="tw" />
-          <span className="sw" style={{ background: "#9aa0a6" }} />
-          <span className="nm">全イベント</span>
-          <span className="num">{rootCount !== null ? rootCount.toLocaleString() : DASH}</span>
-          <span className="pct">100.00%</span>
-          <span className="pct">100.00%</span>
+          {indent(0)}
+          <span className="gt-twist" />
+          {/* ルートは FCS そのもの。ゲート色を持たないので面の色で置く。 */}
+          <span
+            className="gt-swatch"
+            style={{ background: "var(--text-3)" }}
+          />
+          <span className="gt-name">全イベント</span>
+          <span className="gt-n">
+            {rootCount !== null ? rootCount.toLocaleString() : DASH}
+          </span>
+          <span className="gt-pct">100.00%</span>
+          <span className="gt-pct total">100.00%</span>
         </div>
         {(childrenMap.get("__root__") ?? []).map((g) => renderRow(g, 1))}
         {!gates.length && (
           <div className="placeholder">
-            ゲートがありません。上のツールでプロット上に描くか、
-            「.Experiment 取込」から P1 / P2 を読み込んでください。
+            <Icon name="gate" size={28} />
+            <span>
+              ゲートがありません。上のツールでプロット上に描くか、
+              「.Experiment 取込」から P1 / P2 を読み込んでください。
+            </span>
           </div>
         )}
       </div>
 
       {/* ------------------------------------------------- ブール演算ゲート */}
-      <div className="sec tight" style={{ borderTop: "1px solid var(--line)" }}>
-        <button onClick={() => setBoolOpen((v) => !v)} disabled={geomGates.length < 1}>
-          {boolOpen ? "▼" : "▶"} ブール演算ゲート
+      <div className="pnl-sec tight">
+        <button
+          className="sm ghost"
+          aria-pressed={boolOpen}
+          onClick={() => setBoolOpen((v) => !v)}
+          disabled={geomGates.length < 1}
+        >
+          <Icon
+            name="chevron-right"
+            size={11}
+            className={`gt-caret${boolOpen ? " open" : ""}`}
+          />
+          ブール演算ゲート
         </button>
         {boolOpen && (
-          <div style={{ marginTop: 6 }}>
-            <div className="toolrow" style={{ marginBottom: 5 }}>
+          <div className="gt-boolbody">
+            <div className="pnl-row">
               {(["and", "or", "not"] as const).map((op) => (
                 <button
                   key={op}
-                  className={`toolbtn ${boolOp === op ? "sel" : ""}`}
+                  className="sm"
+                  aria-pressed={boolOp === op}
                   onClick={() => setBoolOp(op)}
                 >
                   {op.toUpperCase()}
                 </button>
               ))}
-              <span style={{ flex: 1 }} />
-              <button onClick={() => void makeBoolean()} disabled={busy || !boolPicked.size}>
+              <span className="pnl-spacer" />
+              <button
+                className="sm primary"
+                onClick={() => void makeBoolean()}
+                disabled={busy || !boolPicked.size}
+              >
+                <Icon name="add" size={12} />
                 作成
               </button>
             </div>
-            <div className="boolpick">
+            <div className="gt-boolpick">
               {gates.map((g) => (
-                <label key={g.id}>
+                <label key={g.id} className="gt-boolrow chk">
                   <input
                     type="checkbox"
                     checked={boolPicked.has(g.id)}
@@ -514,9 +599,10 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
                       })
                     }
                   />
-                  <span style={{ flex: 1 }}>{g.name}</span>
+                  <span>{g.name}</span>
                   <button
-                    className="linklike"
+                    className="sm"
+                    aria-pressed={boolNeg.has(g.id)}
                     title="この項を否定する（!g5）"
                     onClick={(e) => {
                       e.preventDefault();
@@ -528,12 +614,12 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
                       });
                     }}
                   >
-                    {boolNeg.has(g.id) ? "NOT" : "—"}
+                    NOT
                   </button>
                 </label>
               ))}
             </div>
-            <div className="muted" style={{ marginTop: 4 }}>
+            <div className="hint">
               AND / OR は2つ以上、NOT は1つ選びます。親は選んだゲートの共通の親になります。
             </div>
           </div>
@@ -542,9 +628,9 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
 
       {/* ----------------------------------------------------- 選択中の詳細 */}
       {selected && (
-        <div className="detail">
-          <div className="r">
-            <label>名前</label>
+        <div className="gt-detail">
+          <div className="gt-detail-row">
+            <span className="eyebrow">名前</span>
             <input
               type="text"
               value={renaming === selected.id ? draftName : selected.name}
@@ -558,9 +644,9 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
               }}
             />
           </div>
-          <div className="r">
-            <label>種別</label>
-            <span className="muted">
+          <div className="gt-detail-row">
+            <span className="eyebrow">種別</span>
+            <span className="muted mono truncate">
               {selected.type}
               {selected.channels?.length ? ` / ${selected.channels.join(" × ")}` : ""}
               {selected.type === "boolean" && selected.operands
@@ -568,27 +654,24 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
                 : ""}
             </span>
           </div>
-          <div className="r">
-            <label>色</label>
-            <div className="swatches">
+          <div className="gt-detail-row">
+            <span className="eyebrow">色</span>
+            <div className="gt-swatches">
               {GATE_COLORS.map((col) => (
                 <button
                   key={col}
-                  style={{
-                    background: col,
-                    border:
-                      gateColorOf(selected, gates) === col
-                        ? "2px solid #1c1f22"
-                        : "1px solid rgba(0,0,0,.2)",
-                  }}
+                  // ★選択は aria-pressed で示す（枠を太らせると色そのものが
+                  //   縮んで、どの色を選んだのか分かりにくくなる）。
+                  aria-pressed={gateColorOf(selected, gates) === col}
+                  style={{ background: col }}
                   title={col}
                   onClick={() => void commitGate({ ...selected, color: col }, false)}
                 />
               ))}
             </div>
           </div>
-          <div className="r">
-            <label>親</label>
+          <div className="gt-detail-row">
+            <span className="eyebrow">親</span>
             <select
               value={selected.parent ?? ""}
               onChange={(e) => void reparent(selected.id, e.target.value || null)}
@@ -605,26 +688,36 @@ export default function GateTree({ sampleId, onSelect, onShow }: GateTreeProps) 
                 ))}
             </select>
           </div>
-          <div className="r">
+          <div className="gt-detail-row">
             {/* ★「表示」は選択とは別の操作（onShow）。木のクリックで表示が
                 動くと、ワークシートでは画面に出ている母集団と「新しいゲートの
                 親」がずれる（GateLayer は display ストアの plot.gateId を親にする）。 */}
             <button
+              className="sm primary"
               disabled={!onShow}
               title="ワークシートでは、選択中のタイルにこの母集団を表示します"
               onClick={() => onShow?.(selected.id)}
             >
+              <Icon name="eye" size={12} />
               この母集団を表示
             </button>
-            <span style={{ flex: 1 }} />
-            <button onClick={() => void doDelete(selected)} disabled={busy}>
+            <span className="pnl-spacer" />
+            <button
+              className="sm danger"
+              onClick={() => void doDelete(selected)}
+              disabled={busy}
+            >
+              <Icon name="trash" size={12} />
               削除
             </button>
           </div>
           {mismatchedIds.has(selected.id) && (
-            <div className="muted" style={{ color: "var(--warn)" }}>
-              引いたとき: {(selected.comp_key ?? "").slice(0, 8)} / 現在:{" "}
-              {(compKey ?? "").slice(0, 8)}
+            <div className="gt-detail-row">
+              <span className="dot warn" />
+              <span className="gt-warnline mono truncate">
+                引いたとき {(selected.comp_key ?? "").slice(0, 8)} / 現在{" "}
+                {(compKey ?? "").slice(0, 8)}
+              </span>
             </div>
           )}
         </div>

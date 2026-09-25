@@ -23,7 +23,7 @@
  */
 import COLORMAP_DATA from "../../../shared/colormaps.json";
 
-/** 密度プロットの背景（データ無しのビンの色）。 */
+/** プロットの背景（密度のデータ無しのビンの色。散布・等高線・ヒストグラムにも効く）。 */
 export type Background = "light" | "dark";
 
 /** 配色 id。★union は JSON から導出する（ハードコードしない）。 */
@@ -101,6 +101,60 @@ export function backgroundCss(bg: Background): string {
 /** 背景の上に載せる文字・線の色（ゲート名のハロー等）。 */
 export function backgroundInk(bg: Background): string {
   return bg === "dark" ? "#f2f2f2" : "#141414";
+}
+
+/**
+ * データそのものを描く線と点の色（散布・等高線・ヒストグラム・外れ値）。
+ *
+ * ★背景（白 / 黒）は**プロットの種別を問わず**効く。インクを背景ごとに
+ *   持たないと、黒背景の散布図が黒い点で描かれて何も見えなくなる
+ *   （以前はそれを避けるために、黒を密度プロットにしか効かせていなかった）。
+ * ★UI テーマのトークン（--text など）から取ってはいけない。プロットの背景は
+ *   テーマとは別のユーザー設定なので、暗い UI ＋ 白背景のプロットで
+ *   白い点が白地に消える。
+ * ★黒背景の色は白背景の色の**明度だけを反転**したもの（等高線とヒストグラムは
+ *   同じ青の系統のまま明るくする）。背景を切り替えても「どの線が何か」が
+ *   変わって見えないようにするため。
+ * ★外れ値の不透明度（0.72 / 0.78）は、点が密な領域で塊にならないための値。
+ *   サーバ（backend/core/binning.py の outlier_color）も背景の明るさで
+ *   同じ向きに反転する。
+ */
+export interface PlotInk {
+  /** 散布（ドット）プロットの点。 */
+  dot: string;
+  /** 等高線。 */
+  contour: string;
+  /** ヒストグラムの塗り。 */
+  histFill: string;
+  /** ヒストグラムの外形線。 */
+  histStroke: string;
+  /** 密度プロットに重ねる外れ値の点。 */
+  outlier: string;
+}
+
+const PLOT_INK: Record<Background, Readonly<PlotInk>> = {
+  light: Object.freeze({
+    dot: "#1b1b1b",
+    contour: "#1f4e79",
+    histFill: "rgba(31, 78, 121, 0.35)",
+    histStroke: "#1f4e79",
+    outlier: "rgba(30, 30, 30, 0.72)",
+  }),
+  dark: Object.freeze({
+    dot: "#e4e4e4",
+    contour: "#8dbbe8",
+    histFill: "rgba(141, 187, 232, 0.35)",
+    histStroke: "#8dbbe8",
+    outlier: "rgba(238, 238, 238, 0.78)",
+  }),
+};
+
+/**
+ * 背景に合わせたインク。★同じ背景には**同じオブジェクト**を返す
+ * （描画 effect の依存に入れても、背景が変わらない限り描き直しを起こさない）。
+ */
+export function plotInk(bg: Background): Readonly<PlotInk> {
+  return PLOT_INK[bg === "dark" ? "dark" : "light"];
 }
 
 const LUT_SIZE = 256;

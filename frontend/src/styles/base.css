@@ -1,0 +1,740 @@
+/* =============================================================================
+   CytoCanvas — 素の要素とプリミティブ
+   =============================================================================
+   ★ここは **素の HTML 要素**（button / input / select …）を直接整える層。
+     アプリ側は基本的にクラスを足さなくても見た目が揃う。
+     クラスが要るのは「見た目の役割が既定と違う」ときだけ（.btn-primary など）。
+   ★トークン（styles/tokens.css）以外の色・寸法をここに書かない。
+   ========================================================================== */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-md);
+  line-height: var(--lh-normal);
+  /* macOS で細字が滲むのを止める。小さい文字が多い画面ほど効く。 */
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  /* 数字を等幅・ゼロにスラッシュ。件数や座標が桁で揺れない。 */
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: var(--accent-bg);
+  color: var(--text);
+}
+
+/* ---- スクロールバー ---------------------------------------------------------
+   既定のスクロールバーは明るい灰色で、暗い面の上だと異物になる。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: var(--r-full);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+  background-clip: content-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* ---- 見出し ---------------------------------------------------------------- */
+h1, h2, h3, h4 {
+  margin: 0;
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-tight);
+  letter-spacing: -0.01em;
+}
+h1 { font-size: var(--fs-xl); }
+h2 { font-size: var(--fs-lg); }
+h3 { font-size: var(--fs-md); }
+h4 { font-size: var(--fs-sm); }
+
+p { margin: 0 0 var(--sp-4); }
+p:last-child { margin-bottom: 0; }
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover { text-decoration: underline; }
+
+code, kbd, pre {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  line-height: 1.5;
+}
+
+hr {
+  height: 1px;
+  margin: var(--sp-5) 0;
+  border: 0;
+  background: var(--line);
+}
+
+/* =============================================================================
+   フォーカス
+   ★キーボード操作のときだけリングを出す（マウスでクリックするたびに
+     光ると鬱陶しいが、キーボード利用者には無いと困る）。
+   ========================================================================== */
+:focus { outline: none; }
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+/* =============================================================================
+   ボタン
+   ========================================================================== */
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  height: var(--control-h);
+  padding: 0 var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  box-shadow: var(--ring);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease),
+    translate var(--t-fast) var(--ease);
+}
+button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+/* 押した瞬間に 1px 沈む。触った手応えがあるかないかで印象が変わる。
+   ★transform ではなく **個別プロパティの translate** を使う。transform だと
+     Y 軸の回転ボタン（.axis-rot90 > * の rotate(-90deg)）を丸ごと上書きし、
+     押した瞬間に回転が外れて跳ねる。translate は transform と**合成**される。 */
+button:active:not(:disabled) {
+  background: var(--surface-active);
+  translate: 0 1px;
+}
+button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* 主ボタン。画面に1つか2つまで。 */
+button.primary,
+button[data-variant="primary"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: var(--fw-semi);
+}
+button.primary:hover:not(:disabled),
+button[data-variant="primary"]:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+/* 押している状態（トグル）。 */
+button.on,
+button[aria-pressed="true"] {
+  background: var(--accent-bg);
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* 枠なし。ツールバーの詰まった場所で使う。 */
+button.ghost,
+button[data-variant="ghost"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-2);
+}
+button.ghost:hover:not(:disabled),
+button[data-variant="ghost"]:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* 破壊的操作。 */
+button.danger,
+button[data-variant="danger"] {
+  color: var(--err);
+  border-color: var(--line);
+}
+button.danger:hover:not(:disabled),
+button[data-variant="danger"]:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: var(--err);
+}
+
+/* アイコンだけの正方ボタン。 */
+button.icon {
+  width: var(--control-h);
+  padding: 0;
+}
+button.icon svg { width: 15px; height: 15px; }
+
+button.sm { height: var(--control-h-sm); padding: 0 var(--sp-3); font-size: var(--fs-xs); }
+button.sm.icon { width: var(--control-h-sm); }
+button.lg { height: 32px; padding: 0 var(--sp-6); font-size: var(--fs-md); }
+
+/* ボタンを隙間なく連結する（配色・背景など択一の並び）。 */
+.btn-group {
+  display: inline-flex;
+}
+.btn-group > button {
+  border-radius: 0;
+  margin-left: -1px;
+}
+.btn-group > button:first-child {
+  border-radius: var(--r-sm) 0 0 var(--r-sm);
+  margin-left: 0;
+}
+.btn-group > button:last-child {
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+}
+.btn-group > button:hover:not(:disabled),
+.btn-group > button.on {
+  /* 重なった境界線の上に乗せる */
+  position: relative;
+  z-index: 1;
+}
+
+/* =============================================================================
+   入力欄 / セレクト
+   ========================================================================== */
+input[type="text"],
+input[type="number"],
+input[type="search"],
+textarea,
+select {
+  height: var(--control-h);
+  padding: 0 var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  transition:
+    border-color var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease);
+}
+textarea {
+  height: auto;
+  padding: var(--sp-3) var(--sp-4);
+  line-height: var(--lh-normal);
+  resize: vertical;
+}
+input:hover:not(:disabled),
+select:hover:not(:disabled),
+textarea:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  background: var(--surface-1);
+}
+input:disabled,
+select:disabled,
+textarea:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-3);
+}
+
+/* 数値欄は右揃え＋等幅。桁が揃わないと大小が読み取れない。 */
+input[type="number"] {
+  /* ★既定幅。これが無いと幅を指定していない数値欄が UA 既定（~150px）に膨らむ。 */
+  width: 68px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  text-align: right;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* 既定の矢印を消して、自前の caret を描く（OS ごとの差をなくす）。 */
+select {
+  padding-right: var(--sp-7);
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position:
+    calc(100% - 13px) calc(50% + 1px),
+    calc(100% - 9px) calc(50% + 1px);
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+  color: var(--text);
+}
+select:disabled { color: var(--text-3); }
+option {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* =============================================================================
+   チェックボックス / ラジオ
+   ★ネイティブのままだと OS の青がテーマから浮く。見た目だけ作り直し、
+     当たり判定と操作はネイティブのまま使う（a11y を壊さない）。
+   ========================================================================== */
+input[type="checkbox"],
+input[type="radio"] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-xs);
+  background: var(--surface-1);
+  cursor: pointer;
+  transition:
+    background var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease);
+}
+input[type="radio"] { border-radius: var(--r-full); }
+input[type="checkbox"]:hover:not(:disabled),
+input[type="radio"]:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+input[type="checkbox"]:checked,
+input[type="radio"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type="checkbox"]:checked::after {
+  content: "";
+  display: block;
+  width: 3.5px;
+  height: 7px;
+  margin: 0.5px 0 0 4px;
+  border: solid var(--accent-fg);
+  border-width: 0 2px 2px 0;
+  transform: rotate(43deg);
+}
+input[type="radio"]:checked::after {
+  content: "";
+  display: block;
+  width: 5px;
+  height: 5px;
+  margin: 3.5px;
+  border-radius: var(--r-full);
+  background: var(--accent-fg);
+}
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ラベルと並べる。ラベル全体が当たり判定になる。 */
+label.chk,
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  user-select: none;
+}
+label.chk:hover,
+.chk:hover { color: var(--text); }
+
+/* =============================================================================
+   面（カード・パネル）
+   ========================================================================== */
+.card {
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-1);
+  box-shadow: var(--ring), var(--shadow-sm);
+}
+
+/* 小さい見出し。すべて大文字＋字間で「ラベルである」と分からせる。 */
+.eyebrow {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semi);
+  letter-spacing: var(--ls-caps);
+  text-transform: uppercase;
+}
+
+.muted { color: var(--text-2); }
+.faint { color: var(--text-3); }
+.mono { font-family: var(--font-mono); }
+
+/* 区切り。縦のツールバー内で使う。 */
+.sep,
+.lay-sep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 var(--sp-3);
+  background: var(--line);
+}
+
+/* =============================================================================
+   バッジ / タグ
+   ========================================================================== */
+.badge,
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: var(--control-h-xs);
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  letter-spacing: var(--ls-label);
+  white-space: nowrap;
+}
+.badge.accent { background: var(--accent-bg); border-color: var(--accent-dim); color: var(--accent); }
+.badge.ok     { background: var(--ok-bg);     border-color: transparent; color: var(--ok); }
+.badge.warn   { background: var(--warn-bg);   border-color: transparent; color: var(--warn); }
+.badge.err    { background: var(--err-bg);    border-color: transparent; color: var(--err); }
+
+/* 状態の点。文字を足さずに状態を示す。 */
+.dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--text-3);
+}
+.dot.ok   { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+.dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
+.dot.err  { background: var(--err); box-shadow: 0 0 0 3px var(--err-bg); }
+.dot.live { background: var(--ok); animation: pulse 2.4s var(--ease) infinite; }
+
+@keyframes pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--ok-bg); }
+  50%      { box-shadow: 0 0 0 4px transparent; }
+}
+
+/* =============================================================================
+   タブ
+   ========================================================================== */
+.tabs {
+  display: inline-flex;
+  gap: var(--sp-1);
+  padding: 3px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.tabs > button {
+  height: 24px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-2);
+}
+.tabs > button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.tabs > button:active:not(:disabled) { translate: none; }
+.tabs > button.on,
+.tabs > button[aria-selected="true"] {
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-weight: var(--fw-semi);
+}
+
+/* =============================================================================
+   メニュー（ドロップダウン）
+   ★閉じ方は Esc とキャプチャ段の外側 mousedown。見た目もここに統一する。
+   ========================================================================== */
+.menu {
+  position: absolute;
+  z-index: var(--z-menu);
+  min-width: 150px;
+  padding: var(--sp-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-lg);
+  animation: menu-in var(--t-fast) var(--ease);
+}
+/* ★translate/scale の個別プロパティで動かす。transform で書くと、
+     transform で位置決めしているメニューが出現中だけ別の場所に飛ぶ。 */
+@keyframes menu-in {
+  from { opacity: 0; translate: 0 -4px; scale: 0.98; }
+  to   { opacity: 1; translate: none; scale: none; }
+}
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  width: 100%;
+  height: 26px;
+  padding: 0 var(--sp-4);
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  text-align: left;
+  justify-content: flex-start;
+}
+.menu-item:hover:not(:disabled) {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.menu-item:active:not(:disabled) { translate: none; }
+.menu-sep {
+  height: 1px;
+  margin: var(--sp-2) 0;
+  background: var(--line);
+}
+
+/* =============================================================================
+   表
+   ========================================================================== */
+table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--fs-sm);
+}
+th {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semi);
+  letter-spacing: var(--ls-caps);
+  text-transform: uppercase;
+  text-align: left;
+  white-space: nowrap;
+}
+td {
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line-faint);
+  color: var(--text);
+}
+/* 数値の列は等幅・右揃え。 */
+td.num, th.num { font-family: var(--font-mono); text-align: right; }
+tbody tr { transition: background var(--t-fast) var(--ease); }
+tbody tr:hover { background: var(--surface-hover); }
+
+/* =============================================================================
+   読み込み中
+   ========================================================================== */
+.spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--accent);
+  border-radius: var(--r-full);
+  animation: spin 620ms linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* 内容が来るまでの骨組み。真っ白の箱より待ち時間が短く感じる。 */
+.skeleton {
+  border-radius: var(--r-sm);
+  background: linear-gradient(
+    90deg,
+    var(--surface-2) 25%,
+    var(--surface-3) 37%,
+    var(--surface-2) 63%
+  );
+  background-size: 400% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+@keyframes shimmer {
+  from { background-position: 100% 0; }
+  to   { background-position: 0 0; }
+}
+
+/* =============================================================================
+   アプリの地
+   ★真っ平らな1色だと「箱」に見える。ごく弱い放射グラデーションを1枚敷くと、
+     同じ色数のまま奥行きが出る（明るいテーマでは効き過ぎるので弱める）。
+   ========================================================================== */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(1200px 600px at 18% -10%, rgba(77, 163, 255, 0.055), transparent 60%),
+    radial-gradient(900px 500px at 100% 0%, rgba(61, 220, 132, 0.032), transparent 55%);
+}
+:root[data-theme="light"] body::before {
+  background:
+    radial-gradient(1200px 600px at 18% -10%, rgba(31, 111, 235, 0.05), transparent 60%),
+    radial-gradient(900px 500px at 100% 0%, rgba(26, 127, 75, 0.028), transparent 55%);
+}
+
+/* 省略記号で切る共通クラス。パスやチャネル名で多用する。 */
+.truncate {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+/* パスは **左** を削る（末尾のファイル名を残す）。 */
+.truncate-left {
+  direction: rtl;
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.truncate-left > * { direction: ltr; unicode-bidi: bidi-override; }
+.truncate-left::before,
+.truncate-left::after {
+  /* ★LRM（U+200E）で文字列を挟む。無いと先頭の "/" が右端へ回り込む
+       （direction:rtl の段落で、端の中立文字が RTL に解決されるため）。 */
+  content: "\200E";
+}
+
+
+/* =============================================================================
+   領域をまたいで使う小物
+   ★ここにあるのは **複数の領域が同じ意味で使う** クラスだけ。
+     （旧 CSS では右パネルの節に書かれていたため、領域別に分けたときに
+      持ち主がいなくなった。10 近いコンポーネントが使っている。）
+   ========================================================================== */
+
+/* 中身がまだ無いときの一文（「サンプル未選択」「ゲートがありません」など）。 */
+.placeholder {
+  padding: var(--sp-6);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  text-align: center;
+}
+
+/* 欄の下の補足。 */
+.hint {
+  margin-top: var(--sp-2);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+}
+
+/* パネル上端の操作列。 */
+.panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+  border-bottom: 1px solid var(--line-faint);
+}
+
+/* 文章中のリンク風ボタン。 */
+button.linklike {
+  height: auto;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: var(--fw-normal);
+}
+button.linklike:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+
+/* 密な数値表（チャネル表・統計表・補正の候補表）。
+   ★素の table より詰める。19 チャネル×数列を1画面に収めるための密度で、
+     ここを base の table（6px 8px）のままにすると 12×12 の行列が横に溢れる。
+   ★数値列は右揃え・等幅。1列目（名前）だけ左揃え。 */
+.chtable {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--fs-xs);
+}
+.chtable th {
+  padding: var(--sp-2) var(--sp-3);
+}
+.chtable td {
+  padding: var(--sp-2) var(--sp-3);
+  font-family: var(--font-mono);
+  text-align: right;
+  white-space: nowrap;
+}
+.chtable td:first-child,
+.chtable th:first-child {
+  font-family: var(--font-sans);
+  text-align: left;
+}
+.chtable .stain {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+}

@@ -829,29 +829,22 @@ export default function CompDragLayer(props: CompDragLayerProps) {
    * ★縦ドラッグでは **水平**（画素は上からの y）、横ドラッグでは **垂直**
    *   （medianLinePx は「軸に沿った位置」を返すので、X 軸では
    *   `py` がそのまま左からの x になる ― 変換は下端 = 0 で同じ向き）。
+   * ★色と太さは styles/comp.css（トークン由来）が持つ。ここは**位置だけ**。
+   *   線を2本引くのは縁取りのため: プロットの描画背景は黒にも白にもなるので、
+   *   背景色そのもので下敷きを1本引かないと、どちらかで必ず沈む。
    */
-  const refLine = (p: number, stroke: string, swidth: number, dash?: string) =>
-    dir === "y" ? (
-      <line
-        x1={0}
-        x2={width}
-        y1={p}
-        y2={p}
-        stroke={stroke}
-        strokeWidth={swidth}
-        strokeDasharray={dash}
-      />
-    ) : (
-      <line
-        y1={0}
-        y2={height}
-        x1={width - p}
-        x2={width - p}
-        stroke={stroke}
-        strokeWidth={swidth}
-        strokeDasharray={dash}
-      />
+  const refLine = (p: number, cls: "neg" | "pos") => {
+    const geom =
+      dir === "y"
+        ? { x1: 0, x2: width, y1: p, y2: p }
+        : { x1: width - p, x2: width - p, y1: 0, y2: height };
+    return (
+      <>
+        <line className="comp-ref-halo" {...geom} />
+        <line className={"comp-ref " + cls} {...geom} />
+      </>
     );
+  };
   /** 基準線に添える**数値だけ**のラベル（説明語は出さない）。 */
   const refLabel = (p: number, v: number, cls: string) =>
     dir === "y" ? (
@@ -880,11 +873,30 @@ export default function CompDragLayer(props: CompDragLayerProps) {
     <div
       ref={rootRef}
       className={
-        "comp-drag-layer" + (blocked ? " blocked" : dir === "x" ? " ew" : " ns")
+        "comp-drag-layer" +
+        (blocked ? " blocked" : dir === "x" ? " ew" : " ns") +
+        // 掴んでいる間は領域の淡い塗りを止める（プレビューを濁らせるだけ）。
+        (showPreview ? " dragging" : "") +
+        (settling ? " settling" : "")
       }
-      // ★「待ち」はカーソルの形で示す（インライン指定なので class より強い）。
-      //   説明の文字はプロットに出さない（要望）ので、形と後述の点だけで伝える。
-      style={{ left, top, width, height, cursor: settling ? "progress" : undefined }}
+      /*
+        ★ここに残すインライン値は**プロット枠の実測寸法**（PlotView の
+          offX/offY/plotW/plotH）と、**プロットの描画背景**だけ。
+        - 寸法は毎フレーム変わり得るのでスタイルシートには置けない。
+        - --comp-plot-bg は UI テーマではなく display ストアのユーザー設定
+          （論文figを白背景で出すための設定）。トークンでは決められないので、
+          render/colormap.ts の backgroundCss() を唯一の出所として渡す。
+          canvas の下敷きと、線・文字の縁取りが同じ色である必要がある。
+      */
+      style={
+        {
+          left,
+          top,
+          width,
+          height,
+          "--comp-plot-bg": backgroundCss(plot.background),
+        } as React.CSSProperties
+      }
       title={
         settling
           ? "補正を反映した元データを取り直しています（届いたらそのまま合わせられます）"
@@ -896,17 +908,13 @@ export default function CompDragLayer(props: CompDragLayerProps) {
       onContextMenu={(e) => e.preventDefault()}
     >
       {/*
-        ★背景色を必ず敷く。ランク 0（データ無し）のビンは透明なので、
-          敷かないと**下にある古いプロット**が透けて二重に見える
+        ★背景色は CSS（--comp-plot-bg）が必ず敷く。ランク 0（データ無し）のビンは
+          透明なので、敷かないと**下にある古いプロット**が透けて二重に見える
           （実測: シアー前の斜めのバンドが preview に重なって残った）。
       */}
       <canvas
         ref={canvasRef}
-        className="comp-drag-canvas"
-        style={{
-          display: showPreview ? "block" : "none",
-          background: backgroundCss(plot.background),
-        }}
+        className={"comp-drag-canvas" + (showPreview ? " on" : "")}
       />
       <svg
         className="comp-drag-svg"
@@ -917,32 +925,24 @@ export default function CompDragLayer(props: CompDragLayerProps) {
         {/*
           ★左下 → 右上の対角破線。ここが2つの領域の境目。
             控えめ（細い・薄い）にしてデータを隠さない。
+          ★効かない組み合わせでは**引かない**。引くと「ここで向きが変わる＝
+            ドラッグできる」と誤って伝わる（枠と面が赤いだけでは弱い）。
         */}
-        <line className="comp-drag-diag" x1={0} y1={height} x2={width} y2={0} />
-        {/*
-          ★元データが追いついていない印。**文字は出さない**（要望）ので、隅で
-            点滅する小さな点ひとつだけにする。この点が出ている間に掴んだ操作は
-            保留になり、消えた瞬間からそのまま合わせられる。
-        */}
-        {settling && (
-          <circle cx={width - 7} cy={7} r={3.2} fill="#b3462f">
-            <animate
-              attributeName="opacity"
-              values="0.9;0.15;0.9"
-              dur="1.1s"
-              repeatCount="indefinite"
-            />
-          </circle>
+        {!blocked && (
+          <>
+            <line className="comp-drag-diag-halo" x1={0} y1={height} x2={width} y2={0} />
+            <line className="comp-drag-diag" x1={0} y1={height} x2={width} y2={0} />
+          </>
         )}
         {negLine && !negLine.off && (
           <>
-            {refLine(negLine.py, "#1f4e79", 1.6)}
+            {refLine(negLine.py, "neg")}
             {refLabel(negLine.py, negV, "neg")}
           </>
         )}
         {posLine && !posLine.off && (
           <>
-            {refLine(posLine.py, "#b3462f", 1.4, "5 4")}
+            {refLine(posLine.py, "pos")}
             {refLabel(posLine.py, posV, "pos")}
           </>
         )}
@@ -979,6 +979,16 @@ export default function CompDragLayer(props: CompDragLayerProps) {
           );
         })}
       </svg>
+
+      {/*
+        ★元データが追いついていない印。**文字は出さない**（要望）ので、隅で
+          息をする小さな点ひとつだけにする。この点が出ている間に掴んだ操作は
+          保留になり、消えた瞬間からそのまま合わせられる。
+        ★SVG の <animate> から DOM + CSS へ移した。動きを減らす設定
+          （prefers-reduced-motion）を <animate> は尊重しないので、
+          点滅を止められなかった。CSS なら --t-slow が 0ms になって静止する。
+      */}
+      {settling && <span className="comp-drag-busy" />}
 
       {/*
         ★残してよい文字は**これだけ**（要望）。いま動かしている係数の値を

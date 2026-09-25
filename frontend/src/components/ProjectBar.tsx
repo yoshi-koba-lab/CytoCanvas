@@ -26,6 +26,7 @@
  */
 import { useState } from "react";
 import api, { APIError, downloadBlob } from "../api/client.ts";
+import Icon from "./Icon.tsx";
 import PathPicker from "./PathPicker.tsx";
 import SaveDialog from "./SaveDialog.tsx";
 import { formatFileSize, normalizeWsPath } from "../store/workspaceSave.ts";
@@ -551,83 +552,156 @@ export default function ProjectBar() {
   };
 
   const disabled = busy !== null;
+  /** 畳んでいる間も出しておく「いま開いているワークシート」。 */
+  const wsName = wsPath.trim() ? baseName(wsPath) : "";
 
   return (
-    <div className="panel-actions" style={{ borderBottom: "1px solid var(--line)" }}>
-      <button onClick={() => setOpen((v) => !v)} title="取込・保存・書き出し">
-        {open ? "▾ プロジェクト" : "▸ プロジェクト"}
-      </button>
+    /* ★.panel-actions は他のツールバーと共有のクラス。並び・面・余白は
+       styles/dialogs.css §3 の .panel-actions.pjb が持つ（複合セレクタなので
+       shell.css 側が .panel-actions を触っても崩れない）。 */
+    <div className="panel-actions pjb">
+      <div className="pjb-bar">
+        <button
+          className="ghost pjb-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          title="取込・保存・書き出し"
+        >
+          <Icon name="chevron-right" size={13} />
+          プロジェクト
+        </button>
 
-      {!open && (
-        <span style={{ fontSize: 11, color: "var(--muted)" }}>
-          .Experiment 取込 / ワークシート保存・読込 / 書き出し
-        </span>
-      )}
+        {/* ★畳んでいても**状態**は消さない。機能名の羅列（取込／保存／書き出し）
+            だけだと、どのワークシートを開いているのか分からない。 */}
+        <div className="pjb-summary">
+          <span className="eyebrow">ワークシート</span>
+          {wsName ? (
+            <span className="pjb-ws mono truncate" title={wsPath}>
+              {wsName}
+            </span>
+          ) : (
+            <span className="pjb-ws none">未選択</span>
+          )}
+          <span className="badge" title="読み込み済みサンプル数">
+            {samples.length} サンプル
+          </span>
+          <span className="badge" title="登録済みゲート数">
+            {gates.length} ゲート
+          </span>
+        </div>
+      </div>
 
       {open && (
-        <>
-          <span style={{ fontSize: 11, color: "var(--muted)" }}>.Experiment</span>
-          <input
-            type="text"
-            value={expPath}
-            spellCheck={false}
-            style={{ flex: "1 1 260px", minWidth: 180 }}
-            placeholder={DEFAULT_EXPERIMENT}
-            onChange={(e) => setExpPath(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void importExperiment();
-            }}
-          />
-          <button onClick={() => void importExperiment()} disabled={disabled}>
-            {busy === "import" ? "取込中…" : "ゲートを取り込む"}
-          </button>
+        <div className="pjb-body">
+          <div className="pjb-group pjb-wide" role="group" aria-label=".Experiment の取込">
+            <span className="eyebrow pjb-label">
+              <Icon name="folder" size={13} />
+              .Experiment
+            </span>
+            <input
+              type="text"
+              className="pjb-exp"
+              value={expPath}
+              spellCheck={false}
+              placeholder={DEFAULT_EXPERIMENT}
+              aria-label=".Experiment のパス"
+              onChange={(e) => setExpPath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void importExperiment();
+              }}
+            />
+            <button onClick={() => void importExperiment()} disabled={disabled}>
+              {busy === "import" ? (
+                <>
+                  <span className="spinner" />
+                  取込中…
+                </>
+              ) : (
+                <>
+                  <Icon name="gate" size={13} />
+                  ゲートを取り込む
+                </>
+              )}
+            </button>
+          </div>
 
-          <span style={{ width: 1, height: 18, background: "var(--line)" }} />
+          <div className="pjb-group pjb-wide" role="group" aria-label="ワークシート">
+            <span
+              className="eyebrow pjb-label"
+              title="ゲート・補正・表示変換・ページ配置をまとめた 1 本の JSON（*.fcsws.json）"
+            >
+              <Icon name="worksheet" size={13} />
+              ワークシート
+            </span>
+            {/* ★読込するワークシートもピッカーで選ぶ（手打ちはピッカーの中に残す）。
+                保存モーダルの既定値にもなるので、値は wsPath 1本で共有する。 */}
+            <PathPicker
+              mode="file"
+              exts={[".facsws", ".json"]}
+              value={wsPath}
+              onChange={setWsPath}
+              disabled={disabled}
+              placeholder="ワークシートを選ぶ（.facsws / .fcsws.json）"
+              testId="ws-path"
+            />
+            <button
+              onClick={() => setSaveOpen(true)}
+              disabled={disabled}
+              title="保存の前に、FCSデータを埋め込むかどうかを確認します"
+            >
+              {busy === "save" ? (
+                <>
+                  <span className="spinner" />
+                  保存中…
+                </>
+              ) : (
+                <>
+                  <Icon name="save" size={13} />
+                  保存…
+                </>
+              )}
+            </button>
+            <button onClick={() => void loadWorkspace()} disabled={disabled}>
+              {busy === "load" ? (
+                <>
+                  <span className="spinner" />
+                  読込中…
+                </>
+              ) : (
+                <>
+                  <Icon name="open" size={13} />
+                  読込
+                </>
+              )}
+            </button>
+          </div>
 
-          <span
-            style={{ fontSize: 11, color: "var(--muted)" }}
-            title="ゲート・補正・表示変換・ページ配置をまとめた 1 本の JSON（*.fcsws.json）"
-          >
-            ワークシート
-          </span>
-          {/* ★読込するワークシートもピッカーで選ぶ（手打ちはピッカーの中に残す）。
-              保存モーダルの既定値にもなるので、値は wsPath 1本で共有する。 */}
-          <PathPicker
-            mode="file"
-            exts={[".facsws", ".json"]}
-            value={wsPath}
-            onChange={setWsPath}
-            disabled={disabled}
-            placeholder="ワークシートを選ぶ（.facsws / .fcsws.json）"
-            testId="ws-path"
-          />
-          <button
-            onClick={() => setSaveOpen(true)}
-            disabled={disabled}
-            title="保存の前に、FCSデータを埋め込むかどうかを確認します"
-          >
-            {busy === "save" ? "保存中…" : "保存…"}
-          </button>
-          <button onClick={() => void loadWorkspace()} disabled={disabled}>
-            {busy === "load" ? "読込中…" : "読込"}
-          </button>
-
-          <span style={{ width: 1, height: 18, background: "var(--line)" }} />
-
-          <span style={{ fontSize: 11, color: "var(--muted)" }}>書き出し</span>
-          <button onClick={() => void exportPng()} disabled={disabled || !activeSampleId}>
-            PNG
-          </button>
-          <button onClick={() => void exportCsv()} disabled={disabled || !activeSampleId}>
-            CSV
-          </button>
-          <button onClick={() => void exportFcs()} disabled={disabled || !activeSampleId}>
-            FCS
-          </button>
-          <span style={{ fontSize: 11, color: "var(--muted)" }}>
-            {plot.gateId ? "現在のゲート内のみ" : "全イベント"}
-          </span>
-        </>
+          <div className="pjb-group" role="group" aria-label="書き出し">
+            <span className="eyebrow pjb-label">
+              <Icon name="export" size={13} />
+              書き出し
+            </span>
+            {/* 同じ対象を3つの形式で出すだけなので、1つの連結ボタンにまとめる。 */}
+            <div className="btn-group">
+              <button onClick={() => void exportPng()} disabled={disabled || !activeSampleId}>
+                {busy === "png" && <span className="spinner" />}
+                PNG
+              </button>
+              <button onClick={() => void exportCsv()} disabled={disabled || !activeSampleId}>
+                {busy === "csv" && <span className="spinner" />}
+                CSV
+              </button>
+              <button onClick={() => void exportFcs()} disabled={disabled || !activeSampleId}>
+                {busy === "fcs" && <span className="spinner" />}
+                FCS
+              </button>
+            </div>
+            {/* ★書き出す範囲は毎回変わるので、ボタンの隣に必ず出す。 */}
+            <span className={plot.gateId ? "badge accent" : "badge"}>
+              {plot.gateId ? "現在のゲート内のみ" : "全イベント"}
+            </span>
+          </div>
+        </div>
       )}
 
       {/* ★保存モーダル。パネルを畳んでいても開ける（保存中は Esc でも閉じない）。 */}

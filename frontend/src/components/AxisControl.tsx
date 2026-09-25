@@ -835,7 +835,10 @@ export function AxisRangeRow(props: AxisRangeRowProps) {
         ) : null}
       </span>
 
-      <span className="axis-mode-group">
+      {/* ★連結の角丸・境界の重なり・押下色は base.css の .btn-group / .on が
+          持つ。ここで自前の border-radius / 塗りを書くと、同じ二択なのに
+          ツールバーの他のセグメントと見た目が揃わなくなる。 */}
+      <span className="btn-group axis-mode-group">
         {modeBtn(
           "fixed",
           "固定",

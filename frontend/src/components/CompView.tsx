@@ -11,13 +11,22 @@
  *     - 行/列のハイライト、値の大きさの可視化（★>1 を異常扱いしない。§2-A）
  *     - 診断（cond / det / ノイズ増幅 / 残差 / 警告）に**なぜ問題か**を日本語1行で添える
  *     - **補正前 / 補正後の散布図**を並べて、行列をいじった結果をその場で確認する
+ *
+ * ★見た目の規則（2026-09 の改装）
+ *   - 色・影・所要時間は **styles/comp.css のトークン由来クラス**だけが持つ。
+ *     このファイルに 16 進数を書かない（以前は #e2e5e8 / #1f4e79 / #6b3fa0 が
+ *     直書きされていて、暗いテーマにすると行列が白飛びして読めなかった）。
+ *   - 出所（provenance）はセル全面の塗りではなく **左端 2px の帯**で示す。
+ *     全面を塗ると「値の大きさ」の濃淡と喧嘩して、どちらも読めなくなる。
+ *   - 値の大きさは `--comp-mag`（0..1 の**データ**）を CSS に渡し、
+ *     アクセント1色の濃度で表す。★>1 も正当（§2-A）なので赤にしない。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import api, { APIError } from "../api/client.ts";
 import type { DisplaySpec, GridResponse, Provenance, Tick } from "../api/types.ts";
 import { decodeRank } from "../render/decode.ts";
-import { rankGridToImageData } from "../render/colormap.ts";
-import { fitCanvas } from "../render/canvas.ts";
+import { backgroundCss, rankGridToImageData } from "../render/colormap.ts";
+import { drawGrid, fitCanvas } from "../render/canvas.ts";
 import {
   defaultSpecFor,
   fallbackDisplayRange,
@@ -26,31 +35,25 @@ import {
 import { useLabelStore } from "../store/labels.ts";
 import { useSessionStore } from "../store/session.ts";
 import { useUIStore } from "../store/ui.ts";
+import Icon from "./Icon.tsx";
 import {
-  ERR,
-  MUTED,
-  OKC,
-  PROV_COLOR,
-  WARN,
-  provColor,
+  PROV_ORDER,
+  RESID_MAX_OK,
+  RESID_RMS_OK,
   cellText,
   num,
+  provMeta,
+  residLevel,
   sampleLabel,
   sampleTube,
   useCompWorkspace,
 } from "./CompEditor.tsx";
-import type { CompWorkspace } from "./CompEditor.tsx";
+import type { CompWorkspace, Level } from "./CompEditor.tsx";
 
 export interface CompViewProps {
   /** 「閉じる」で単一プロットに戻る。 */
   onClose?: () => void;
 }
-
-const LINE = "#e2e5e8";
-const PANEL = "#fafbfc";
-const ACCENT = "#1f4e79";
-/** 非対角が 1 を超えるセル。★異常ではない（§2-A）ので赤ではなくこの色で「大きい」とだけ示す。 */
-const BIG = "#6b3fa0";
 
 /** 検出器名の短縮表示（末尾の -A を落とす）。★色素名そのものは変えない。 */
 function chShort(name: string): string {
@@ -172,39 +175,64 @@ export default function CompView({ onClose }: CompViewProps = {}) {
     return { label: r.label, meas: pick(r.measured), merged: pick(r.merged) };
   }, [runs, work.channels, n]);
 
+  const applied = !!compKey && compKey !== "raw";
+  const nErr = w.qc?.errors?.length ?? 0;
+
   if (!w.samples.length) {
     return (
-      <div className="placeholder" style={{ padding: 24 }}>
-        サンプルを読み込むと補正行列を編集できます（ファイルの $SPILLOVER
-        読み込み・単染色からの再計算・エントリ単位の採用）。
+      <div className="comp-view">
+        <div className="comp-empty">
+          <Icon name="comp" size={22} />
+          <div className="t">サンプルが読み込まれていません</div>
+          <div className="d">
+            サンプルを読み込むと補正行列を編集できます（ファイルの $SPILLOVER
+            読み込み・単染色からの再計算・エントリ単位の採用）。
+          </div>
+        </div>
       </div>
     );
   }
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        minHeight: 0,
-        minWidth: 0,
-        fontSize: 12,
-      }}
-    >
+    <div className="comp-view">
       {/* ============================================================ 上: 操作 */}
-      <div
-        className="panel-actions"
-        style={{ borderBottom: `1px solid ${LINE}`, background: PANEL }}
-      >
-        <b style={{ fontSize: 13 }}>補正（スピルオーバー行列）</b>
+      <div className="panel-actions comp-bar">
+        <div className="comp-bar-id">
+          <div className="comp-bar-title">
+            <Icon name="comp" />
+            補正（スピルオーバー行列）
+          </div>
+          <div className="comp-bar-meta">
+            {/* comp_key は「いまデータに何が掛かっているか」の唯一の正本。常に出す。 */}
+            <span className={"badge" + (applied ? " accent" : "")} title="適用中の comp_key">
+              <span className={"dot" + (applied ? " ok" : "")} />
+              {applied ? compKey!.slice(0, 8) : "raw（無補正）"}
+            </span>
+            <span className="badge" title="編集中の行列の出所">
+              {work.source === "none" ? "—" : work.source}
+            </span>
+            {n ? (
+              <span className="badge mono" title="行列の大きさ">
+                {n}×{n}
+              </span>
+            ) : null}
+            {nErr ? (
+              <span className="badge err" title="QC エラー。この行列は採用できない">
+                <span className="dot err" />
+                QC エラー {nErr}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <span className="sep" />
+
         <select
           value={w.params.base_sample_id ?? ""}
           onChange={(e) =>
             w.setParams((p) => ({ ...p, base_sample_id: e.target.value || null }))
           }
           title="★ファイルごとに $SPILLOVER が違う（検出器ゲイン差。罠 C6）。土台にするファイルを選ぶ"
-          style={{ maxWidth: 200 }}
         >
           {w.spillSamples.length === 0 && <option value="">（$SPILLOVER なし）</option>}
           {w.spillSamples.map((s) => (
@@ -218,21 +246,28 @@ export default function CompView({ onClose }: CompViewProps = {}) {
           disabled={!w.params.base_sample_id || busy != null}
           title="選択したファイルの $SPILLOVER をそのまま編集用に読み込む"
         >
+          <Icon name="file" />
           $SPILLOVER 読込
         </button>
-        <button onClick={() => void w.runEstimate()} disabled={busy != null}>
-          {busy === "estimate" ? "計算中…" : "単染色から再計算"}
-        </button>
         <button
+          onClick={() => void w.runEstimate()}
+          disabled={busy != null}
+          title="割り当てた単染色の対照から行列を測り直す"
+        >
+          {busy === "estimate" ? <span className="spinner" /> : <Icon name="reset" />}
+          単染色から再計算
+        </button>
+
+        <span className="sep" />
+
+        <button
+          className={dirty ? "primary" : undefined}
           onClick={() => void w.applyMatrix()}
           disabled={busy != null || !n}
-          style={
-            dirty
-              ? { fontWeight: 700, background: ACCENT, color: "#fff", borderColor: ACCENT }
-              : undefined
-          }
+          title="PUT /api/comp。comp_key が変わり、ゲートの件数を数え直す"
         >
-          {busy === "apply" ? "適用中…" : "適用"}
+          {busy === "apply" ? <span className="spinner" /> : <Icon name="check" />}
+          適用
         </button>
         <button
           onClick={() => void w.runResiduals()}
@@ -243,82 +278,82 @@ export default function CompView({ onClose }: CompViewProps = {}) {
               : "全ペアを測る（自家蛍光が混ざるので行列間の比較には向かない）"
           }
         >
-          {busy === "resid" ? "測定中…" : "残差を測る"}
+          {busy === "resid" ? <span className="spinner" /> : <Icon name="stats" />}
+          残差を測る
         </button>
-        <button onClick={() => void w.clearComp()} disabled={busy != null}>
+        <button
+          className="danger"
+          onClick={() => void w.clearComp()}
+          disabled={busy != null}
+          title="comp_key を raw に戻す"
+        >
           無補正に戻す
         </button>
-        {dirty && (
-          <span className="badge warn" title="PUT /api/comp をまだ叩いていない">
-            未適用の編集あり
-          </span>
+
+        <span className="comp-bar-spacer" />
+
+        {/* 表示の切替。チェックボックスより「計器の押しボタン」に見える。 */}
+        <div className="btn-group">
+          <button
+            aria-pressed={showCand}
+            onClick={() => setShowCand((v) => !v)}
+            title="セルの下にファイル値・実測値を並べる（§2-E）"
+          >
+            セル内候補
+          </button>
+          <button
+            aria-pressed={showPlots}
+            onClick={() => setShowPlots((v) => !v)}
+            title="補正前 / 補正後の散布図を下段に出す"
+          >
+            補正前後
+          </button>
+        </div>
+        {onClose && (
+          <button className="icon ghost" onClick={onClose} aria-label="補正画面を閉じる" title="閉じる">
+            <Icon name="close" />
+          </button>
         )}
-        <span style={{ flex: 1 }} />
-        <label className="chk" title="セルの下にファイル値・実測値を並べる（§2-E）">
-          <input
-            type="checkbox"
-            checked={showCand}
-            onChange={(e) => setShowCand(e.target.checked)}
-          />
-          セル内に候補
-        </label>
-        <label className="chk">
-          <input
-            type="checkbox"
-            checked={showPlots}
-            onChange={(e) => setShowPlots(e.target.checked)}
-          />
-          補正前後の比較
-        </label>
-        {onClose && <button onClick={onClose}>閉じる</button>}
       </div>
 
       {/* ====================================================== 中段: 3カラム */}
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          display: "grid",
-          gridTemplateColumns: "250px minmax(0, 1fr) 290px",
-        }}
-      >
+      <div className="comp-body">
         {/* ------------------------------------------------ 左: 対照の割り当て */}
-        <aside
-          style={{
-            borderRight: `1px solid ${LINE}`,
-            overflow: "auto",
-            minHeight: 0,
-            background: "#fff",
-          }}
-        >
+        <aside className="comp-rail left">
           <ControlsPanel w={w} />
         </aside>
 
         {/* ------------------------------------------------------ 中央: 行列 */}
-        <section
-          style={{
-            overflow: "auto",
-            minHeight: 0,
-            minWidth: 0,
-            padding: "8px 10px 12px",
-          }}
-        >
-          <div style={{ color: MUTED, marginBottom: 4, fontSize: 11, lineHeight: 1.45 }}>
-            向き: <b>行 = 送り出す色素の主検出器 / 列 = 受ける検出器</b>
-            、対角 1.0、補正は <code>TRUE = OBS @ inv(S)</code>
-            {" ／ comp_key: "}
-            <b>{!compKey || compKey === "raw" ? "raw（無補正）" : compKey.slice(0, 8)}</b>
-            {" ／ 編集中の出所: "}
-            {work.source === "none" ? "—" : work.source}
-            {runAligned ? ` ／ 実測: ${runAligned.label}` : ""}
-          </div>
-
+        <section className="comp-main">
           {!n ? (
-            <div className="hint">
-              行列がありません。「$SPILLOVER 読込」か「単染色から再計算」で作ってください。
+            <div className="comp-empty">
+              <Icon name="comp" size={22} />
+              <div className="t">行列がありません</div>
+              <div className="d">
+                ファイルが記録している $SPILLOVER を土台にするか、割り当てた単染色の
+                対照から測り直して作ります。★既定はファイルを土台に**エントリ単位**で
+                上書きする運用（§8.2-C18）。
+              </div>
+              <div className="acts">
+                <button
+                  className="primary"
+                  onClick={() =>
+                    w.params.base_sample_id && w.loadFile(w.params.base_sample_id)
+                  }
+                  disabled={!w.params.base_sample_id || busy != null}
+                >
+                  <Icon name="file" />
+                  $SPILLOVER 読込
+                </button>
+                <button onClick={() => void w.runEstimate()} disabled={busy != null}>
+                  {busy === "estimate" ? <span className="spinner" /> : <Icon name="reset" />}
+                  単染色から再計算
+                </button>
+              </div>
             </div>
           ) : (
             <>
+              <AxisLegend runLabel={runAligned?.label ?? null} />
               <Legend showCand={showCand} hasFile={!!fileMatrix} hasMeas={!!runAligned} />
               <ManualNote w={w} />
               <MatrixTable
@@ -327,14 +362,9 @@ export default function CompView({ onClose }: CompViewProps = {}) {
                 runAligned={runAligned}
                 hover={hover}
                 setHover={setHover}
+                hasErr={nErr > 0}
               />
-              <div className="hint" style={{ marginTop: 5 }}>
-                セルをクリックすると下に全候補（対照ごとの実測値・SNR・ゲート安定性まで）が出る。
-                対角は 1.0 固定。★<b>非対角が 1 を超えても異常ではない</b>（§2-A。
-                PerCP-Cy5.5 → BV711 = 2.86 は実測された正当な値）。★上書きは
-                <b>エントリ単位</b>で行う（§8.2-C17。行ごと置換すると、単染色で測れなかった
-                だけの実在する漏れ込み（file の APC → BV711 = 0.2646 など）が消える）。
-              </div>
+              <MatrixHelp />
               {sel && sel.i !== sel.j && <CandidatePanel w={w} />}
               <BulkAdopt w={w} />
               <NotesBox w={w} />
@@ -343,25 +373,91 @@ export default function CompView({ onClose }: CompViewProps = {}) {
         </section>
 
         {/* ---------------------------------------------------- 右: 診断 */}
-        <aside
-          style={{
-            borderLeft: `1px solid ${LINE}`,
-            overflow: "auto",
-            minHeight: 0,
-            background: PANEL,
-          }}
-        >
+        <aside className="comp-rail right">
           <Diagnostics w={w} />
         </aside>
       </div>
 
-      {/* ================================================ 下: 補正前 / 補正後 */}
-      {showPlots && (
-        <div style={{ borderTop: `1px solid ${LINE}`, background: "#fff" }}>
-          <BeforeAfter w={w} />
+      {/* ============================== 未適用の編集（固定のアクションバー） */}
+      {dirty && (
+        <div className="comp-dirtybar">
+          <div className="body">
+            <div className="head">
+              <span className="dot warn" />
+              未適用の編集があります
+            </div>
+            <div className="sub">
+              PUT /api/comp をまだ叩いていないので、プロット・ゲートの件数はまだ古い行列のまま。
+              適用すると comp_key が変わり、マスクを破棄してゲートを数え直します。
+            </div>
+          </div>
+          <button
+            className="primary lg"
+            onClick={() => void w.applyMatrix()}
+            disabled={busy != null || !n}
+          >
+            {busy === "apply" ? <span className="spinner" /> : <Icon name="check" />}
+            適用
+          </button>
         </div>
       )}
+
+      {/* ================================================ 下: 補正前 / 補正後 */}
+      {showPlots && <BeforeAfter w={w} />}
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 向きの明示（★間違えると行列が転置されて全チャネルが壊れる）
+// ---------------------------------------------------------------------------
+function AxisLegend({ runLabel }: { runLabel: string | null }) {
+  return (
+    <div className="comp-axis-legend">
+      <span className="comp-axis-dir">
+        <span className="eyebrow">行</span>
+        <b>送り出す色素の主検出器</b>
+      </span>
+      <span className="comp-axis-dir">
+        <span className="eyebrow">列</span>
+        <b>受ける検出器</b>
+      </span>
+      <span className="comp-axis-dir">
+        対角 1.0 ／ <code>TRUE = OBS @ inv(S)</code>
+      </span>
+      {runLabel && (
+        <span className="comp-axis-dir">
+          <span className="eyebrow">実測</span>
+          {runLabel}
+        </span>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 行列の下の注意書き
+// ★1行目（採否に直結する事実）だけ常に見せ、残りは畳む。壁になった文章は読まれない。
+// ---------------------------------------------------------------------------
+function MatrixHelp() {
+  return (
+    <details className="comp-card">
+      <summary>行列の読み方・上書きの規則</summary>
+      <div className="comp-card-body">
+        <div className="hint">
+          セルをクリックすると下に全候補（対照ごとの実測値・SNR・ゲート安定性まで）が出る。
+          対角は 1.0 固定。
+        </div>
+        <div className="hint comp-flag">
+          ★<b>非対角が 1 を超えても異常ではない</b>（§2-A）。PerCP-Cy5.5 → BV711 = 2.86
+          は実測された正当な値で、1超を弾く実装は正しい行列を捨てる。
+        </div>
+        <div className="hint comp-flag">
+          ★上書きは<b>エントリ単位</b>で行う（§8.2-C17）。行ごと置換すると、単染色で
+          測れなかっただけの実在する漏れ込み（file の APC → BV711 = 0.2646 など）が消える。
+        </div>
+      </div>
+    </details>
   );
 }
 
@@ -388,24 +484,17 @@ function ManualNote({ w }: { w: CompWorkspace }) {
   if (!manual.length) return null;
   return (
     <div
-      style={{
-        margin: "0 0 5px",
-        padding: "3px 7px",
-        fontSize: 11,
-        lineHeight: 1.5,
-        color: PROV_COLOR.manual.fg,
-        background: PROV_COLOR.manual.bg,
-        border: `1px solid ${PROV_COLOR.manual.fg}55`,
-        borderRadius: 4,
-      }}
+      className="comp-manual-note"
       title="プロット上のドラッグ補正（補正モード）で合わせたセルもここに入る"
     >
-      手入力のエントリ <b>{manual.length}</b> 個:{" "}
-      {manual
-        .slice(0, 8)
-        .map((m) => `${short(m.from)}→${short(m.to)} ${m.v.toFixed(3)}`)
-        .join(" / ")}
-      {manual.length > 8 ? ` ほか ${manual.length - 8} 個` : ""}
+      <span className="badge warn">手入力 {manual.length}</span>
+      <span className="list truncate">
+        {manual
+          .slice(0, 8)
+          .map((m) => `${short(m.from)}→${short(m.to)} ${m.v.toFixed(3)}`)
+          .join("  /  ")}
+        {manual.length > 8 ? `  ほか ${manual.length - 8} 個` : ""}
+      </span>
     </div>
   );
 }
@@ -423,31 +512,30 @@ function Legend({
   hasMeas: boolean;
 }) {
   return (
-    <div style={{ display: "flex", flexWrap: "wrap", gap: "3px 12px", marginBottom: 5 }}>
-      {(Object.keys(PROV_COLOR) as Provenance[]).map((p) => (
-        <span key={p} style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-          <span
-            style={{
-              width: 10,
-              height: 10,
-              background: provColor(p).bg,
-              border: `1px solid ${provColor(p).fg}`,
-              display: "inline-block",
-            }}
-          />
-          <span style={{ color: MUTED }}>{provColor(p).label}</span>
-        </span>
-      ))}
+    <div className="comp-legend">
+      {PROV_ORDER.map((p) => {
+        const m = provMeta(p);
+        return (
+          <span key={p} className={"comp-legend-item " + m.cls}>
+            <span className="comp-legend-swatch" />
+            {m.label}
+          </span>
+        );
+      })}
+      <span className="comp-legend-item">
+        <span className="comp-legend-ramp" />
+        値が大きい（&gt;1 も正当）
+      </span>
       {showCand && (
-        <span style={{ color: MUTED }}>
-          セル下段: <b style={{ color: PROV_COLOR.file.fg }}>F</b>=
-          {hasFile ? "ファイル値" : "ファイル値（未読込）"} /{" "}
-          <b style={{ color: PROV_COLOR.measured.fg }}>実</b>=
+        <span className="comp-legend-item">
+          セル下段:
+          <b className={"src " + provMeta("file").cls}>F</b>
+          {hasFile ? "ファイル値" : "ファイル値（未読込）"} /
+          <b className={"src " + provMeta("measured").cls}>実</b>
           {hasMeas ? "単染色の実測値" : "単染色の実測値（未計算）"}
           （クリックで採用）
         </span>
       )}
-      <span style={{ color: BIG }}>■ 太いバー = 値が大きい（&gt;1 も正当）</span>
     </div>
   );
 }
@@ -461,12 +549,14 @@ function MatrixTable({
   runAligned,
   hover,
   setHover,
+  hasErr,
 }: {
   w: CompWorkspace;
   showCand: boolean;
   runAligned: { label: string; meas: (number | null)[][]; merged: (number | null)[][] } | null;
   hover: { i: number; j: number } | null;
   setHover: (h: { i: number; j: number } | null) => void;
+  hasErr: boolean;
 }) {
   const { work, sel, setSel, edit, setEdit, setEntry, fileMatrix } = w;
   const cols = work.channels.length;
@@ -474,57 +564,31 @@ function MatrixTable({
   const lab = useMatrixLabeler();
 
   return (
-    <div style={{ overflow: "auto", border: `1px solid ${LINE}`, borderRadius: 3 }}>
+    <div className={"comp-matrix" + (hasErr ? " has-err" : "")}>
       <table
-        style={{
-          borderCollapse: "collapse",
-          tableLayout: "fixed",
-          width: "100%",
-          minWidth: 88 + cols * (showCand ? 52 : 44),
-          fontSize: 11,
-        }}
+        className={"comp-mx" + (showCand ? " with-cand" : "")}
+        /* ★列数は CSS が「最低幅」を計算するのに使うデータ（色ではない）。 */
+        style={{ "--comp-cols": cols } as React.CSSProperties}
       >
         <colgroup>
-          <col style={{ width: 88 }} />
+          <col className="comp-mx-headcol" />
           {work.channels.map((c) => (
             <col key={c} />
           ))}
         </colgroup>
         <thead>
           <tr>
-            <th
-              style={{
-                position: "sticky",
-                left: 0,
-                top: 0,
-                zIndex: 3,
-                background: PANEL,
-                border: `1px solid ${LINE}`,
-                padding: "3px 4px",
-                fontSize: 9,
-                color: MUTED,
-              }}
-              title="行 = 送り出す色素 / 列 = 受ける検出器"
-            >
-              送り手＼受け手
+            <th className="comp-mx-corner" title="行 = 送り出す色素 / 列 = 受ける検出器">
+              <span className="comp-mx-corner-in">
+                <span className="row">行 送り手</span>
+                <span className="col">列 受け手</span>
+              </span>
             </th>
             {work.channels.map((c, j) => (
               <th
                 key={c}
+                className={hi?.j === j ? "cross" : undefined}
                 title={`受け手（検出器）: ${lab.full(c)}`}
-                style={{
-                  position: "sticky",
-                  top: 0,
-                  zIndex: 2,
-                  background: hi?.j === j ? "#dce8f4" : PANEL,
-                  border: `1px solid ${LINE}`,
-                  padding: "3px 2px",
-                  fontWeight: hi?.j === j ? 700 : 500,
-                  fontSize: 10,
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
               >
                 {lab.short(c)}
               </th>
@@ -535,21 +599,8 @@ function MatrixTable({
           {work.channels.map((rc, i) => (
             <tr key={rc}>
               <th
+                className={hi?.i === i ? "cross" : undefined}
                 title={`送り手（色素の主検出器）: ${lab.full(rc)}`}
-                style={{
-                  position: "sticky",
-                  left: 0,
-                  zIndex: 1,
-                  background: hi?.i === i ? "#dce8f4" : PANEL,
-                  border: `1px solid ${LINE}`,
-                  padding: "2px 5px",
-                  textAlign: "left",
-                  fontWeight: hi?.i === i ? 700 : 500,
-                  fontSize: 10,
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
               >
                 {lab.short(rc)}
               </th>
@@ -561,25 +612,46 @@ function MatrixTable({
                 const inCross = !!hi && (hi.i === i || hi.j === j) && !isSel;
                 const mag = Math.min(Math.abs(v), 1);
                 const over = Math.abs(v) > 1;
+                // ★負の非対角は物理的にありえない（過剰補正）。ここだけは異常として出す。
+                const negative = i !== j && v < 0;
                 const fv = i === j ? null : (fileMatrix?.[i]?.[j] ?? null);
                 const mv = i === j ? null : (runAligned?.meas[i]?.[j] ?? null);
+                const cls = [
+                  "comp-cell",
+                  provMeta(p).cls,
+                  i === j ? "diag" : "",
+                  isSel ? "sel" : "",
+                  inCross ? "cross" : "",
+                  over ? "over" : "",
+                  negative ? "neg" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 return (
                   <td
                     key={cc}
+                    className={cls}
                     onMouseEnter={() => setHover({ i, j })}
                     onMouseLeave={() => setHover(null)}
-                    style={{
-                      border: isSel
-                        ? `2px solid ${ACCENT}`
-                        : inCross
-                          ? "1px solid #b9cde0"
-                          : `1px solid ${LINE}`,
-                      padding: 0,
-                      background: provColor(p).bg,
-                      verticalAlign: "top",
-                    }}
+                    /*
+                      ★0..1 の**データ**で、色ではない（濃淡は CSS が決める）。
+                        非対角は 0〜0.5 に集中するので、線形のまま濃度に掛けると
+                        全部ほぼ透明になり「大きい漏れ込みが目に飛び込む」目的を
+                        果たさない。√ で知覚的に効く分布へ寄せる。
+                    */
+                    style={{ "--comp-heat": over ? 1 : Math.sqrt(mag) } as React.CSSProperties}
                   >
                     <input
+                      className={
+                        "comp-cell-in " +
+                        (negative
+                          ? "negv"
+                          : over
+                            ? "over"
+                            : Math.abs(v) >= 0.1
+                              ? "strong"
+                              : "small")
+                      }
                       value={isEdit ? edit!.text : cellText(v)}
                       readOnly={i === j}
                       onFocus={() => {
@@ -599,44 +671,10 @@ function MatrixTable({
                         if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                         if (e.key === "Escape") setEdit(null);
                       }}
-                      title={`${work.channels[i]} → ${work.channels[j]} = ${v}（${provColor(p).label}）`}
-                      style={{
-                        width: "100%",
-                        border: "none",
-                        background: "transparent",
-                        textAlign: "right",
-                        padding: "1px 3px",
-                        font: "inherit",
-                        lineHeight: 1.2,
-                        color: over ? BIG : provColor(p).fg,
-                        fontWeight: i === j ? 400 : Math.abs(v) >= 0.1 ? 700 : 400,
-                        cursor: i === j ? "default" : "text",
-                      }}
+                      title={`${work.channels[i]} → ${work.channels[j]} = ${v}（${provMeta(p).label}）`}
                     />
-                    {/* 値の大きさ（★>1 は異常ではないので色を変えるだけ） */}
-                    {i !== j && (
-                      <div style={{ height: 2, background: "transparent" }}>
-                        <div
-                          style={{
-                            height: 2,
-                            width: `${(over ? 1 : mag) * 100}%`,
-                            background: over ? BIG : provColor(p).fg,
-                            opacity: over ? 0.9 : 0.55,
-                          }}
-                        />
-                      </div>
-                    )}
                     {showCand && i !== j && (
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: 2,
-                          padding: "0 2px 1px",
-                          justifyContent: "flex-end",
-                          minHeight: 12,
-                          overflow: "hidden",
-                        }}
-                      >
+                      <div className="comp-chips">
                         <ValueChip
                           tag="F"
                           value={fv}
@@ -666,7 +704,15 @@ function MatrixTable({
   );
 }
 
-/** セル内の候補チップ。現在値と同じなら✓、違えばクリックで採用（§2-E）。 */
+/**
+ * セル内の候補チップ（§2-E: 同じエントリに複数の説がある）。
+ *
+ * ★**いま採用している値と違うときだけ**描く。以前は「無い」を `F—`、
+ *   「採用中」を `✓F` として常に出していたので、144セル×2個の印が並んで
+ *   肝心の行列（値と漏れ込みの大きさ）が完全に埋もれた。
+ *   いま採用している出所は**セル左端の帯**が既に言っているので重複でもある。
+ * ★ここに出ているチップは常に「押せば値が変わる」もの。押せない印は出さない。
+ */
 function ValueChip({
   tag,
   value,
@@ -682,44 +728,21 @@ function ValueChip({
   onAdopt: (v: number) => void;
   hint: string;
 }) {
-  if (value == null || !Number.isFinite(value)) {
-    return <span style={{ fontSize: 9, color: "#c9ced3" }}>{tag}—</span>;
-  }
-  const same = Math.abs(value - cur) < 1e-9;
+  if (value == null || !Number.isFinite(value)) return null;
+  // 現在値と同じ候補は「選べる別案」ではないので出さない。
+  if (Math.abs(value - cur) < 1e-9) return null;
   return (
     <button
-      onClick={() => !same && onAdopt(value)}
-      disabled={same}
-      title={`${hint} = ${value}${same ? "（現在採用中）" : "（クリックで採用）"}`}
-      style={{
-        fontSize: 9,
-        lineHeight: 1,
-        padding: "0 2px",
-        border: same ? "1px solid transparent" : `1px solid ${provColor(prov).fg}`,
-        borderRadius: 2,
-        background: same ? "transparent" : "#fff",
-        color: provColor(prov).fg,
-        opacity: same ? 0.55 : 1,
-        cursor: same ? "default" : "pointer",
-        whiteSpace: "nowrap",
-        // 幅が足りないときは「採用中」の印から先に縮める（採れる候補の値を残す）
-        flex: same ? "0 3 auto" : "0 1 auto",
-        minWidth: 0,
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-      }}
+      className={"comp-chip " + provMeta(prov).cls}
+      onClick={() => onAdopt(value)}
+      title={`${hint} = ${value}（クリックで採用）`}
     >
-      {/* 採用中の候補は「✓F」のように出所だけ示す（数値はセル本体に出ているので
-          重ねて出すと 12 列が入らなくなる）。採っていない側は値まで出して1クリックで選べる。 */}
-      {same
-        ? `✓${tag}`
-        : `${tag}${
-            value === 0
-              ? "0"
-              : Math.abs(value) < 0.0005
-                ? value.toExponential(0)
-                : value.toFixed(3)
-          }`}
+      {tag}
+      {value === 0
+        ? "0"
+        : Math.abs(value) < 0.0005
+          ? value.toExponential(0)
+          : value.toFixed(3)}
     </button>
   );
 }
@@ -732,52 +755,56 @@ function CandidatePanel({ w }: { w: CompWorkspace }) {
   const lab = useMatrixLabeler();
   if (!sel) return null;
   const cur = work.matrix[sel.i]?.[sel.j] ?? 0;
+  const curProv = provMeta(work.prov[sel.i]?.[sel.j]);
   return (
-    <div
-      style={{
-        marginTop: 8,
-        border: `1px solid ${LINE}`,
-        borderRadius: 3,
-        background: "#fff",
-      }}
-    >
-      <div style={{ padding: "5px 8px", background: PANEL, fontWeight: 600 }}>
-        エントリ: {lab.full(work.channels[sel.i])} → {lab.full(work.channels[sel.j])}
-        <span style={{ fontWeight: 400, color: MUTED }}>
-          {" "}
-          ／ 現在値 <b>{num(cur)}</b>（{provColor(work.prov[sel.i]?.[sel.j]).label}）
+    <div className="comp-card">
+      <div className="comp-card-head">
+        <span className="eyebrow">エントリ</span>
+        <span className="pair">
+          {lab.full(work.channels[sel.i])}
+          <span className="arrow">→</span>
+          {lab.full(work.channels[sel.j])}
+        </span>
+        <span className="comp-bar-spacer" />
+        <span className={"badge " + curProv.cls} title={curProv.label}>
+          {curProv.label}
+        </span>
+        <span className="badge mono" title="現在値">
+          {num(cur)}
         </span>
       </div>
-      <div style={{ padding: "4px 8px 8px" }}>
-        <table className="chtable">
+      <div className="comp-card-body">
+        <table className="chtable comp-table">
           <thead>
             <tr>
               <th>出所</th>
-              <th>値</th>
-              <th>差</th>
+              <th className="num">値</th>
+              <th className="num">差</th>
               <th>採用</th>
             </tr>
           </thead>
           <tbody>
             {candidates.map((c) => {
               const same = c.value != null && Math.abs(c.value - cur) < 1e-9;
+              const d = c.value == null ? null : c.value - cur;
               return (
-                <tr key={c.key} style={same ? { background: "#f2f7ff" } : undefined}>
-                  <td style={{ textAlign: "left" }}>
-                    <span style={{ color: provColor(c.prov).fg }}>{c.source}</span>
-                    {same && <b style={{ color: ACCENT }}> ← 採用中</b>}
-                    {c.note && (
-                      <div className="hint" style={{ margin: 0 }}>
-                        {c.note}
-                      </div>
-                    )}
+                <tr key={c.key} className={same ? "current" : undefined}>
+                  <td className={provMeta(c.prov).cls}>
+                    <span className="src">{c.source}</span>
+                    {same && <span className="badge accent"> 採用中</span>}
+                    {c.note && <div className="sub">{c.note}</div>}
                   </td>
-                  <td>{num(c.value)}</td>
-                  <td style={{ color: MUTED }}>
-                    {c.value == null ? "—" : (c.value - cur >= 0 ? "+" : "") + num(c.value - cur, 3)}
+                  <td className="num">{num(c.value)}</td>
+                  <td
+                    className={
+                      "num delta" + (d == null ? "" : d >= 0 ? " up" : " down")
+                    }
+                  >
+                    {d == null ? "—" : (d >= 0 ? "+" : "") + num(d, 3)}
                   </td>
                   <td>
                     <button
+                      className="sm"
                       disabled={c.value == null || !Number.isFinite(c.value) || same}
                       onClick={() => c.value != null && setEntry(sel.i, sel.j, c.value, c.prov)}
                     >
@@ -789,15 +816,15 @@ function CandidatePanel({ w }: { w: CompWorkspace }) {
             })}
             {candidates.length === 0 && (
               <tr>
-                <td colSpan={4} style={{ color: MUTED, textAlign: "left" }}>
+                <td className="empty" colSpan={4}>
                   候補がありません（ファイルを読み込むか、単染色から再計算してください）。
                 </td>
               </tr>
             )}
           </tbody>
         </table>
-        <div style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 6 }}>
-          <span>手入力</span>
+        <div className="comp-manual-row">
+          <span className="eyebrow">手入力</span>
           <input
             key={`${sel.i}-${sel.j}-${cur}`}
             type="number"
@@ -818,9 +845,10 @@ function CandidatePanel({ w }: { w: CompWorkspace }) {
               // 残すと「0 になった」ように見える（key は cur なので再描画されない）。
               else e.target.value = String(cur);
             }}
-            style={{ width: 90 }}
           />
-          <span className="hint">Enter で確定</span>
+          <span className="hint">
+            <kbd>Enter</kbd> で確定（出所は「手入力」になる）
+          </span>
         </div>
       </div>
     </div>
@@ -833,139 +861,155 @@ function CandidatePanel({ w }: { w: CompWorkspace }) {
 function ControlsPanel({ w }: { w: CompWorkspace }) {
   const { visibleSamples, assign, unstained, setAssign, setUnstained, params, setParams } = w;
   const lab = useMatrixLabeler();
+  // 「再計算できる状態か」を先に言う。0本のまま押すと警告だけが出て終わる。
+  const nAssigned = useMemo(
+    () => Object.values(assign).filter(Boolean).length,
+    [assign],
+  );
   return (
     <div>
-      <div style={{ padding: "6px 8px", fontWeight: 600, background: PANEL }}>
-        単染色・未染色の割り当て
+      <div className="comp-rail-head">
+        <span className="eyebrow">単染色・未染色の割り当て</span>
+        <span className="comp-bar-spacer" />
+        <span className={"badge" + (nAssigned ? " accent" : " warn")}>
+          {nAssigned ? `${nAssigned} 本` : "未割当"}
+        </span>
       </div>
-      <div style={{ padding: "4px 8px" }}>
-        <div className="hint" style={{ marginTop: 0, marginBottom: 4 }}>
-          tube 名から推定済み。手で直せる。★CD3 APC-Fire750 の主検出器は
-          <b> APC-Cy7-A</b>（APC-R700 ではない。§1.3）。
+      <div className="comp-rail-body">
+        {nAssigned === 0 ? (
+          <div className="hint comp-flag warn">
+            単染色の対照が1本も割り当てられていません。このままでは
+            <b>「単染色から再計算」も「残差を測る」も動きません</b>。
+            tube 名から当てられなかった場合は下の表で手で選びます。
+          </div>
+        ) : (
+          <div className="hint">
+            tube 名から推定済み。手で直せる。★CD3 APC-Fire750 の主検出器は
+            <b> APC-Cy7-A</b>（APC-R700 ではない。§1.3）。
+          </div>
+        )}
+        {/* ★2列の表ではなくカード。280px の中に名前とセレクトを横に並べると
+            どちらも切れて、どのチューブに何を割り当てたのか読めなくなる。 */}
+        <div className="comp-assign">
+          {visibleSamples.map((s) => {
+            const isUnst = unstained === s.sample_id;
+            const role = isUnst ? "__unstained__" : (assign[s.sample_id] ?? "");
+            return (
+              <div
+                key={s.sample_id}
+                className={
+                  "comp-assign-row" + (isUnst ? " unst" : role ? " on" : "")
+                }
+              >
+                <div className="comp-assign-name" title={s.path}>
+                  <span className="nm truncate">{sampleLabel(s)}</span>
+                  {s.duplicate_of && <span className="badge warn">重複</span>}
+                </div>
+                <select
+                  value={role}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === "__unstained__") {
+                      setUnstained(s.sample_id);
+                      setAssign((a) => ({ ...a, [s.sample_id]: "" }));
+                    } else {
+                      if (unstained === s.sample_id) setUnstained(null);
+                      setAssign((a) => ({ ...a, [s.sample_id]: v }));
+                    }
+                  }}
+                >
+                  <option value="">（使わない）</option>
+                  <option value="__unstained__">未染色コントロール</option>
+                  {s.channels
+                    .filter((c) => c.is_fluor)
+                    .map((c) => (
+                      <option key={c.name} value={c.name}>
+                        単染色: {lab.full(c.name, s.sample_id)}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            );
+          })}
         </div>
-        <table className="chtable">
-          <thead>
-            <tr>
-              <th>サンプル</th>
-              <th>役割 / 主検出器</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleSamples.map((s) => (
-              <tr key={s.sample_id}>
-                <td title={s.path} style={{ maxWidth: 92, overflow: "hidden" }}>
-                  {sampleLabel(s)}
-                  {s.duplicate_of && (
-                    <span className="badge dup" style={{ marginLeft: 3 }}>
-                      重複
-                    </span>
-                  )}
-                </td>
-                <td style={{ textAlign: "left" }}>
-                  <select
-                    style={{ maxWidth: 130 }}
-                    value={unstained === s.sample_id ? "__unstained__" : (assign[s.sample_id] ?? "")}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      if (v === "__unstained__") {
-                        setUnstained(s.sample_id);
-                        setAssign((a) => ({ ...a, [s.sample_id]: "" }));
-                      } else {
-                        if (unstained === s.sample_id) setUnstained(null);
-                        setAssign((a) => ({ ...a, [s.sample_id]: v }));
-                      }
-                    }}
-                  >
-                    <option value="">（使わない）</option>
-                    <option value="__unstained__">未染色コントロール</option>
-                    {s.channels
-                      .filter((c) => c.is_fluor)
-                      .map((c) => (
-                        <option key={c.name} value={c.name}>
-                          単染色: {lab.full(c.name, s.sample_id)}
-                        </option>
-                      ))}
-                  </select>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
       </div>
 
-      <div style={{ padding: "6px 8px", fontWeight: 600, background: PANEL }}>推定パラメータ</div>
-      <div
-        style={{
-          padding: "6px 8px",
-          display: "flex",
-          flexDirection: "column",
-          gap: 4,
-        }}
-      >
-        <label className="chk" title="自家蛍光を合わせたゲートで測る（既定）">
-          method
-          <select
-            value={params.method}
-            onChange={(e) =>
-              setParams((p) => ({ ...p, method: e.target.value as "af_matched" | "classical" }))
-            }
-          >
-            <option value="af_matched">af_matched</option>
-            <option value="classical">classical</option>
-          </select>
-        </label>
-        <label className="chk" title="regress = 陰性ベースラインを引いた原点通過回帰（残差が良い）">
-          行の測り方
-          <select
-            value={params.row_estimator}
-            onChange={(e) =>
-              setParams((p) => ({
-                ...p,
-                row_estimator: e.target.value as "regress" | "median_shift",
-              }))
-            }
-          >
-            <option value="regress">regress</option>
-            <option value="median_shift">median_shift</option>
-          </select>
-        </label>
-        <label className="chk" title="これ未満の SNR のエントリは採用しない">
-          SNR≥
-          <input
-            type="number"
-            step={0.5}
-            min={0}
-            value={params.snr_min}
-            style={{ width: 56 }}
-            onChange={(e) => setParams((p) => ({ ...p, snr_min: Number(e.target.value) }))}
-          />
-        </label>
-        <label className="chk" title="未染色比がこれ未満の対照は行を測定しない（罠 C10）">
-          輝度比≥
-          <input
-            type="number"
-            step={1}
-            min={0}
-            value={params.brightness_min}
-            style={{ width: 56 }}
-            onChange={(e) => setParams((p) => ({ ...p, brightness_min: Number(e.target.value) }))}
-          />
-        </label>
-        <label className="chk" title="★既定はファイルを土台にエントリ単位で上書き（§8.2-C18）">
-          土台
-          <select
-            value={params.merge_with}
-            onChange={(e) =>
-              setParams((p) => ({
-                ...p,
-                merge_with: e.target.value as "file_spillover" | "none",
-              }))
-            }
-          >
-            <option value="file_spillover">ファイル $SPILLOVER</option>
-            <option value="none">単位行列（非推奨）</option>
-          </select>
-        </label>
+      <div className="comp-rail-head">
+        <span className="eyebrow">推定パラメータ</span>
+      </div>
+      <div className="comp-rail-body">
+        <div className="comp-fields">
+          <label title="自家蛍光を合わせたゲートで測る（既定）">method</label>
+          <span className="val">
+            <select
+              value={params.method}
+              onChange={(e) =>
+                setParams((p) => ({ ...p, method: e.target.value as "af_matched" | "classical" }))
+              }
+            >
+              <option value="af_matched">af_matched</option>
+              <option value="classical">classical</option>
+            </select>
+          </span>
+
+          <label title="regress = 陰性ベースラインを引いた原点通過回帰（残差が良い）">
+            行の測り方
+          </label>
+          <span className="val">
+            <select
+              value={params.row_estimator}
+              onChange={(e) =>
+                setParams((p) => ({
+                  ...p,
+                  row_estimator: e.target.value as "regress" | "median_shift",
+                }))
+              }
+            >
+              <option value="regress">regress</option>
+              <option value="median_shift">median_shift</option>
+            </select>
+          </span>
+
+          <label title="これ未満の SNR のエントリは採用しない">SNR ≥</label>
+          <span className="val">
+            <input
+              type="number"
+              step={0.5}
+              min={0}
+              value={params.snr_min}
+              onChange={(e) => setParams((p) => ({ ...p, snr_min: Number(e.target.value) }))}
+            />
+          </span>
+
+          <label title="未染色比がこれ未満の対照は行を測定しない（罠 C10）">輝度比 ≥</label>
+          <span className="val">
+            <input
+              type="number"
+              step={1}
+              min={0}
+              value={params.brightness_min}
+              onChange={(e) =>
+                setParams((p) => ({ ...p, brightness_min: Number(e.target.value) }))
+              }
+            />
+          </span>
+
+          <label title="★既定はファイルを土台にエントリ単位で上書き（§8.2-C18）">土台</label>
+          <span className="val">
+            <select
+              value={params.merge_with}
+              onChange={(e) =>
+                setParams((p) => ({
+                  ...p,
+                  merge_with: e.target.value as "file_spillover" | "none",
+                }))
+              }
+            >
+              <option value="file_spillover">ファイル $SPILLOVER</option>
+              <option value="none">単位行列（非推奨）</option>
+            </select>
+          </span>
+        </div>
         <div className="hint">
           ★ファイルごとに $SPILLOVER が違う（All.fcs だけ PE-Cy7 の行/列が1%違う。罠 C6）。
           土台にするファイルは上のツールバーで選ぶ。
@@ -981,57 +1025,68 @@ function PerControl({ w }: { w: CompWorkspace }) {
   const lab = useMatrixLabeler();
   return (
     <>
-      <div style={{ padding: "6px 8px", fontWeight: 600, background: PANEL }}>
-        再計算の内訳（対照ごと）
+      <div className="comp-rail-head">
+        <span className="eyebrow">再計算の内訳（対照ごと）</span>
       </div>
-      <div style={{ padding: "4px 8px 10px" }}>
-        {w.runs.map((r) => (
-          <div key={r.id} style={{ marginBottom: 8 }}>
-            <div style={{ fontWeight: 600 }}>{r.label}</div>
-            <div className="hint" style={{ marginTop: 2 }}>
-              残差 RMS {num(r.qc?.residual_rms)} / max {num(r.qc?.residual_max)} ／ cond₂{" "}
-              {num(r.qc?.cond_2, 2)} ／ 実測で上書き{" "}
-              {r.provenance.flat().filter((p) => p === "measured").length} エントリ
-            </div>
-            <table className="chtable">
-              <thead>
-                <tr>
-                  <th>対照</th>
-                  <th>主検出器</th>
-                  <th>未染色比</th>
-                </tr>
-              </thead>
-              <tbody>
-                {r.perControl.map((pc) => (
-                  <tr
-                    key={`${r.id}:${pc.sample_id}:${pc.primary_channel}`}
-                    title={`${pc.reason ?? ""}｜採用エントリ: ${
-                      Object.entries(pc.accepted ?? {})
-                        .filter(([, v]) => v)
-                        .map(([k]) => lab.short(k))
-                        .join(", ") || "—"
-                    }`}
-                  >
-                    <td style={{ maxWidth: 90, overflow: "hidden" }}>
-                      {sampleTube(w.samples, pc.sample_id)}
-                    </td>
-                    <td title={lab.full(pc.primary_channel, pc.sample_id)}>
-                      {lab.short(pc.primary_channel, pc.sample_id)}
-                    </td>
-                    <td
-                      style={{
-                        color: pc.usable === false ? ERR : "inherit",
-                        fontWeight: pc.usable === false ? 700 : 400,
-                      }}
-                    >
-                      ×{num(pc.brightness_ratio, 1)}
-                    </td>
+      <div className="comp-rail-body">
+        {w.runs.map((r) => {
+          const rms = residLevel(r.qc?.residual_rms, RESID_RMS_OK);
+          const mx = residLevel(r.qc?.residual_max, RESID_MAX_OK, "warn");
+          const nMeas = r.provenance.flat().filter((p) => p === "measured").length;
+          return (
+            <div key={r.id} className="comp-run">
+              <div className="comp-run-title">{r.label}</div>
+              <div className="comp-chiprow">
+                <span className={"badge" + (rms === "none" ? "" : " " + rms)}>
+                  RMS {num(r.qc?.residual_rms, 3)}
+                </span>
+                <span className={"badge" + (mx === "none" ? "" : " " + mx)}>
+                  max {num(r.qc?.residual_max, 3)}
+                </span>
+                <span className="badge" title="数値的な解きにくさ。採否の基準ではない">
+                  cond₂ {num(r.qc?.cond_2, 2)}
+                </span>
+                <span className={"badge" + (nMeas ? " " + provMeta("measured").cls : "")}>
+                  実測 {nMeas}
+                </span>
+              </div>
+              <table className="chtable comp-table">
+                <thead>
+                  <tr>
+                    <th>対照</th>
+                    <th>主検出器</th>
+                    <th className="num">未染色比</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ))}
+                </thead>
+                <tbody>
+                  {r.perControl.map((pc) => (
+                    <tr
+                      key={`${r.id}:${pc.sample_id}:${pc.primary_channel}`}
+                      title={`${pc.reason ?? ""}｜採用エントリ: ${
+                        Object.entries(pc.accepted ?? {})
+                          .filter(([, v]) => v)
+                          .map(([k]) => lab.short(k))
+                          .join(", ") || "—"
+                      }`}
+                    >
+                      <td>
+                        <span className="truncate">{sampleTube(w.samples, pc.sample_id)}</span>
+                      </td>
+                      <td title={lab.full(pc.primary_channel, pc.sample_id)}>
+                        {lab.short(pc.primary_channel, pc.sample_id)}
+                      </td>
+                      {/* ★輝度不足の対照は行を測定していない（罠 C10）。見分けが要る。 */}
+                      <td className={"num" + (pc.usable === false ? " sev-err" : "")}>
+                        {pc.usable === false && <span className="dot err" />}×
+                        {num(pc.brightness_ratio, 1)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })}
       </div>
     </>
   );
@@ -1044,16 +1099,14 @@ function BulkAdopt({ w }: { w: CompWorkspace }) {
   const { fileMatrix, baseSample, runs, adoptWhole, n } = w;
   if (!n || (!fileMatrix && runs.length === 0)) return null;
   return (
-    <details style={{ marginTop: 8, border: `1px solid ${LINE}`, borderRadius: 3 }}>
-      <summary style={{ cursor: "pointer", padding: "5px 8px", background: PANEL }}>
-        まとめて採用（行単位ではなく全エントリ）
-      </summary>
-      <div style={{ padding: "6px 8px" }}>
-        <div className="hint" style={{ marginTop: 0, marginBottom: 4 }}>
+    <details className="comp-card">
+      <summary>まとめて採用（行単位ではなく全エントリ）</summary>
+      <div className="comp-card-body">
+        <div className="hint comp-flag">
           ★行単位の置換は禁止（§8.2-C17）。ここは「全エントリを一括で置き換える」操作で、
           置き換えたあとに個別のセルを実測値に差し替えていく使い方をする。
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div className="comp-stack">
           {fileMatrix && (
             <button
               onClick={() =>
@@ -1065,7 +1118,8 @@ function BulkAdopt({ w }: { w: CompWorkspace }) {
                 )
               }
             >
-              ファイル $SPILLOVER を全エントリ採用（{baseSample ? sampleLabel(baseSample) : "—"}）
+              <span>ファイル $SPILLOVER を全エントリ採用</span>
+              <span className="badge">{baseSample ? sampleLabel(baseSample) : "—"}</span>
             </button>
           )}
           {runs.map((r) => (
@@ -1081,7 +1135,14 @@ function BulkAdopt({ w }: { w: CompWorkspace }) {
               }
               title={`残差 RMS ${num(r.qc?.residual_rms)} / max ${num(r.qc?.residual_max)}`}
             >
-              推奨値を全エントリ採用（{r.label}｜残差 RMS {num(r.qc?.residual_rms, 3)}）
+              <span>推奨値を全エントリ採用（{r.label}）</span>
+              <span
+                className={
+                  "badge " + residLevel(r.qc?.residual_rms, RESID_RMS_OK).replace("none", "")
+                }
+              >
+                RMS {num(r.qc?.residual_rms, 3)}
+              </span>
             </button>
           ))}
         </div>
@@ -1092,16 +1153,14 @@ function BulkAdopt({ w }: { w: CompWorkspace }) {
 
 function NotesBox({ w }: { w: CompWorkspace }) {
   return (
-    <details style={{ marginTop: 8, border: `1px solid ${LINE}`, borderRadius: 3 }}>
-      <summary style={{ cursor: "pointer", padding: "5px 8px", background: PANEL }}>
-        メモ（ワークシートに保存される）
-      </summary>
-      <div style={{ padding: "6px 8px" }}>
+    <details className="comp-card">
+      <summary>メモ（ワークシートに保存される）</summary>
+      <div className="comp-card-body">
         <textarea
+          className="comp-notes-area"
           value={w.work.notes}
           onChange={(e) => w.setNotes(e.target.value)}
           rows={3}
-          style={{ width: "100%", font: "inherit", padding: 4 }}
           placeholder="例: file $SPILLOVER の A488 行が恒等だったため実測 0.574 で上書き。PerCP 行は実測が 0.69-0.79 倍。"
         />
       </div>
@@ -1111,6 +1170,9 @@ function NotesBox({ w }: { w: CompWorkspace }) {
 
 // ---------------------------------------------------------------------------
 // 右: 診断
+//
+// ★「この行列を使ってよいか」を最初の一画面で言い切る。以前は数値と件数が
+//   並ぶだけで、エラーが出ていても気づかずに次の作業へ進めた。
 // ---------------------------------------------------------------------------
 function Diagnostics({ w }: { w: CompWorkspace }) {
   const { qc, cond2, det, noiseGain, residRms, residMax, residNote, measuredResid, compKey } = w;
@@ -1123,130 +1185,177 @@ function Diagnostics({ w }: { w: CompWorkspace }) {
   const errors = qc?.errors ?? [];
   const warnings = qc?.warnings ?? [];
 
+  const rmsLevel = residLevel(residRms, RESID_RMS_OK);
+  const maxLevel = residLevel(residMax, RESID_MAX_OK, "warn");
+
+  // ★採否の裁定（§8.2-C16）: cond ではなく**残差**。エラーは無条件で不合格。
+  const verdict: { level: Level; head: string; sub: string } = errors.length
+    ? {
+        level: "err",
+        head: `QC エラー ${errors.length} 件`,
+        sub: "この行列は採用できない。下の指摘を直してから適用する。",
+      }
+    : rmsLevel === "err"
+      ? {
+          level: "err",
+          head: "残差が目安を超えている",
+          sub: `RMS ${num(residRms, 3)} ≥ ${RESID_RMS_OK}。採否はこの数字で決める。`,
+        }
+      : warnings.length || maxLevel === "warn"
+        ? {
+            level: "warn",
+            head: warnings.length ? `警告 ${warnings.length} 件` : "残差 max が目安を超えている",
+            sub: "致命的ではないが、指摘の中身を見てから採否を決める。",
+          }
+        : rmsLevel === "ok"
+          ? {
+              level: "ok",
+              head: "残差は目安の内側",
+              sub: `RMS ${num(residRms, 3)} / max ${num(residMax, 3)}。この行列は採用できる。`,
+            }
+          : {
+              level: "none",
+              head: "残差は未測定",
+              sub: applied
+                ? "「残差を測る」を押すと、適用中の行列で実測する。"
+                : "まだ補正を適用していない（comp_key = raw）。",
+            };
+
   return (
-    <div style={{ padding: "8px 10px", lineHeight: 1.6 }}>
-      <div style={{ fontWeight: 600, marginBottom: 4 }}>診断</div>
-
-      <Metric
-        label="残差 RMS"
-        value={num(residRms)}
-        color={residRms == null ? undefined : residRms < 0.15 ? OKC : ERR}
-        note="採否はこれで決める。目安 < 0.15"
-      />
-      <Metric
-        label="残差 max"
-        value={num(residMax)}
-        color={residMax == null ? undefined : residMax < 0.35 ? OKC : WARN}
-        note="目安 < 0.35"
-      />
-      <div className="hint" style={{ marginTop: 0 }}>
-        {residNote}
+    <div>
+      <div className="comp-rail-head">
+        <span className="eyebrow">診断</span>
+        <span className="comp-bar-spacer" />
+        <span className={"badge" + (applied ? " accent" : "")}>
+          {applied ? "適用中" : "無補正"}
+        </span>
       </div>
-      {measuredResid && (
-        <div className="hint">
-          測定 {measuredResid.n ?? measuredResid.entries.length} ペア: 生 RMS{" "}
-          {num(measuredResid.rms_raw)} / max {num(measuredResid.max_raw)} → 補正後 RMS{" "}
-          {num(measuredResid.rms_comp)} / max {num(measuredResid.max_comp)}
+
+      {/* 採否の裁定。★不合格は見落とせないように面ごと色を変える。 */}
+      <div className={"comp-verdict " + verdict.level}>
+        <span
+          className={
+            "dot" + (verdict.level === "none" ? "" : " " + verdict.level)
+          }
+        />
+        <div className="body">
+          <div className="head">{verdict.head}</div>
+          <div className="sub">{verdict.sub}</div>
         </div>
-      )}
-      <div
-        className="hint"
-        style={{ marginTop: 4, paddingTop: 4, borderTop: `1px solid ${LINE}` }}
-      >
-        ★採否は cond ではなく<b>残差</b>で判定する（§8.2-C16）。cond が最良だった行列が
-        残差ではファイル行列より悪かった実例がある。
       </div>
 
-      <div style={{ marginTop: 8 }}>
-        <Metric label="cond₂" value={num(cond2, 2)} note="数値的な解きにくさ。採否の基準ではない" />
-        <Metric label="det" value={num(det, 4)} note="0 に近いと特異（解けない）" />
+      <div className="comp-rail-body">
+        <div className="comp-metrics">
+          <div className={"comp-metric is-" + rmsLevel} title="採否はこれで決める">
+            <span className="k">残差 RMS</span>
+            <span className="v">
+              {num(residRms, 3)}
+              <span className="lim">&lt; {RESID_RMS_OK}</span>
+            </span>
+          </div>
+          <div className={"comp-metric is-" + maxLevel}>
+            <span className="k">残差 max</span>
+            <span className="v">
+              {num(residMax, 3)}
+              <span className="lim">&lt; {RESID_MAX_OK}</span>
+            </span>
+          </div>
+        </div>
+        <div className="hint">{residNote}</div>
+        {measuredResid && (
+          <div className="hint">
+            測定 {measuredResid.n ?? measuredResid.entries.length} ペア: 生 RMS{" "}
+            {num(measuredResid.rms_raw)} / max {num(measuredResid.max_raw)} → 補正後 RMS{" "}
+            {num(measuredResid.rms_comp)} / max {num(measuredResid.max_comp)}
+          </div>
+        )}
+        <div className="hint comp-flag">
+          ★採否は cond ではなく<b>残差</b>で判定する（§8.2-C16）。cond が最良だった行列が
+          残差ではファイル行列より悪かった実例がある。
+        </div>
+
+        <div className="comp-metrics">
+          <div className="comp-metric aux" title="数値的な解きにくさ。採否の基準ではない">
+            <span className="k">cond₂</span>
+            <span className="v">{num(cond2, 2)}</span>
+          </div>
+          <div className="comp-metric aux" title="0 に近いと特異（解けない）">
+            <span className="k">det</span>
+            <span className="v">{num(det, 4)}</span>
+          </div>
+        </div>
       </div>
 
       {noise.length > 0 && (
-        <details open style={{ marginTop: 6 }}>
-          <summary style={{ cursor: "pointer", fontWeight: 600 }}>
-            ノイズ増幅率（検出器ごと）
-          </summary>
-          <table className="chtable" style={{ marginTop: 3 }}>
-            <tbody>
-              {noise.map(([ch, g]) => (
-                <tr key={ch} title={lab.full(ch)}>
-                  <td style={{ textAlign: "left" }}>{lab.short(ch)}</td>
-                  <td style={{ color: g > 3 ? ERR : g > 2 ? WARN : "inherit", fontWeight: g > 2 ? 700 : 400 }}>
-                    {g.toFixed(2)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <div className="hint">
-            補正で分散が何倍に広がるか。大きい検出器は補正後に分布が横へ広がる。
+        <details className="comp-card" open>
+          <summary>ノイズ増幅率（検出器ごと）</summary>
+          <div className="comp-card-body">
+            <table className="chtable comp-table">
+              <tbody>
+                {noise.map(([ch, g]) => (
+                  <tr key={ch} title={lab.full(ch)}>
+                    <td>
+                      <span className="truncate">{lab.short(ch)}</span>
+                    </td>
+                    {/* 3倍超は補正後の分布が目に見えて広がる。段階で示す。 */}
+                    <td className={"num" + (g > 3 ? " sev-err" : g > 2 ? " sev-warn" : "")}>
+                      {g.toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="hint">
+              補正で分散が何倍に広がるか。大きい検出器は補正後に分布が横へ広がる。
+            </div>
           </div>
         </details>
       )}
 
-      <div style={{ marginTop: 8, fontWeight: 600 }}>
-        警告 <span style={{ color: warnings.length ? WARN : MUTED }}>{warnings.length}</span> 件
-        {" / "}エラー <span style={{ color: errors.length ? ERR : MUTED }}>{errors.length}</span> 件
+      <div className="comp-rail-head">
+        <span className="eyebrow">QC の指摘</span>
+        <span className="comp-bar-spacer" />
+        <span className={"badge" + (errors.length ? " err" : "")}>
+          {errors.length ? <span className="dot err" /> : null}
+          エラー {errors.length}
+        </span>
+        <span className={"badge" + (warnings.length ? " warn" : "")}>
+          {warnings.length ? <span className="dot warn" /> : null}
+          警告 {warnings.length}
+        </span>
       </div>
-      {errors.map((e, i) => (
-        <Issue
-          key={`e${i}`}
-          kind="error"
-          code={e.code}
-          ch={e.ch ? lab.short(e.ch) : e.ch}
-          detail={e.detail}
-        />
-      ))}
-      {warnings.map((v, i) => (
-        <Issue
-          key={`w${i}`}
-          kind="warn"
-          code={v.code}
-          ch={v.ch ? lab.short(v.ch) : v.ch}
-          detail={v.detail}
-        />
-      ))}
-      {!errors.length && !warnings.length && (
-        <div className="hint" style={{ marginTop: 2 }}>
-          {applied
-            ? "適用中の行列に QC の指摘はありません。"
-            : "まだ補正を適用していません（comp_key = raw）。"}
+      <div className="comp-rail-body">
+        {errors.map((e, i) => (
+          <Issue
+            key={`e${i}`}
+            kind="err"
+            code={e.code}
+            ch={e.ch ? lab.short(e.ch) : e.ch}
+            detail={e.detail}
+          />
+        ))}
+        {warnings.map((v, i) => (
+          <Issue
+            key={`w${i}`}
+            kind="warn"
+            code={v.code}
+            ch={v.ch ? lab.short(v.ch) : v.ch}
+            detail={v.detail}
+          />
+        ))}
+        {!errors.length && !warnings.length && (
+          <div className="hint">
+            {applied
+              ? "適用中の行列に QC の指摘はありません。"
+              : "まだ補正を適用していません（comp_key = raw）。"}
+          </div>
+        )}
+
+        <div className="hint comp-flag">
+          ★<b>非対角が 1 を超えていても異常ではない</b>（§2-A）。PerCP-Cy5.5 → BV711 = 2.86
+          は実測された正当な値で、1超を弾く実装は正しい行列を捨てる。
         </div>
-      )}
-
-      <div
-        style={{
-          marginTop: 10,
-          padding: "5px 7px",
-          border: `1px solid ${LINE}`,
-          borderRadius: 3,
-          background: "#fff",
-          color: MUTED,
-        }}
-      >
-        ★<b>非対角が 1 を超えていても異常ではない</b>（§2-A）。PerCP-Cy5.5 → BV711 = 2.86
-        は実測された正当な値で、1超を弾く実装は正しい行列を捨てる。
       </div>
-    </div>
-  );
-}
-
-function Metric({
-  label,
-  value,
-  color,
-  note,
-}: {
-  label: string;
-  value: string;
-  color?: string;
-  note?: string;
-}) {
-  return (
-    <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
-      <span title={note}>{label}</span>
-      <b style={{ color }}>{value}</b>
     </div>
   );
 }
@@ -1257,25 +1366,20 @@ function Issue({
   ch,
   detail,
 }: {
-  kind: "error" | "warn";
+  kind: "err" | "warn";
   code: string;
   ch?: string | null;
   detail?: string;
 }) {
-  const c = kind === "error" ? ERR : WARN;
   return (
-    <div
-      style={{
-        marginTop: 4,
-        paddingLeft: 6,
-        borderLeft: `3px solid ${c}`,
-      }}
-    >
-      <div style={{ color: c, fontWeight: 600 }}>
-        {code} {ch ?? ""}
+    <div className={"comp-issue " + kind}>
+      <div className="comp-issue-head">
+        <span className={"dot " + kind} />
+        <span className="comp-issue-code">{code}</span>
+        {ch ? <span className="badge">{ch}</span> : null}
       </div>
-      {detail && <div style={{ color: MUTED }}>{detail}</div>}
-      <div style={{ color: MUTED }}>→ {whyOf(code)}</div>
+      {detail && <div className="comp-issue-detail">{detail}</div>}
+      <div className="comp-issue-why">{whyOf(code)}</div>
     </div>
   );
 }
@@ -1288,7 +1392,7 @@ function Issue({
 //   （未適用の編集はサーバに無いので「適用」を押すまで右には出ない。明示する）
 // ---------------------------------------------------------------------------
 function BeforeAfter({ w }: { w: CompWorkspace }) {
-  const { work, sel, compKey, dirty, assign, busy } = w;
+  const { work, sel, compKey, dirty, assign } = w;
   const samples = useSessionStore((s) => s.samples);
   const activeSampleId = useSessionStore((s) => s.activeSampleId);
   const specs = useDisplayStore((s) => s.specs);
@@ -1335,9 +1439,9 @@ function BeforeAfter({ w }: { w: CompWorkspace }) {
   const applied = !!compKey && compKey !== "raw";
 
   return (
-    <div style={{ padding: "6px 10px 8px" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <b>補正前 / 補正後</b>
+    <div className="comp-ba">
+      <div className="comp-ba-bar">
+        <span className="eyebrow">補正前 / 補正後</span>
         <label className="chk" title="行列のセルを選ぶと、その色素→検出器の組み合わせに切り替える">
           <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
           選択セルに追従
@@ -1381,23 +1485,12 @@ function BeforeAfter({ w }: { w: CompWorkspace }) {
             ))}
           </select>
         </label>
-        {dirty && (
-          <>
-            <span className="badge warn">
-              未適用の編集は右に出ない
-            </span>
-            <button
-              onClick={() => void w.applyMatrix()}
-              disabled={busy != null}
-              style={{ fontWeight: 700, background: ACCENT, color: "#fff", borderColor: ACCENT }}
-            >
-              適用して反映
-            </button>
-          </>
-        )}
+        {/* ★適用ボタンはここに重ねない。下端の固定バーが常に出ているので、
+            同じ操作が2箇所にあるとどちらが効いたのか分からなくなる。 */}
+        {dirty && <span className="badge warn">未適用の編集は右に出ない</span>}
       </div>
 
-      <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
+      <div className="comp-ba-row">
         <MiniPlot
           title="補正前（raw）"
           sampleId={sid}
@@ -1421,16 +1514,19 @@ function BeforeAfter({ w }: { w: CompWorkspace }) {
           compKey={compKey}
           placeholder={applied ? undefined : "「適用」を押すと補正後がここに出る"}
         />
-        <div style={{ color: MUTED, flex: 1, minWidth: 0, lineHeight: 1.6 }}>
-          左右で軸レンジを揃えてある（自動レンジだと補正前後で軸が動いて比較にならない）。
-          <br />
-          行列のセルを選ぶと <b>X = 送り手の色素</b> / <b>Y = 受け手の検出器</b> に切り替わり、
-          その色素の単染色対照があればそれを表示する。
-          <br />
-          補正が正しければ、右では陽性集団が <b>Y 方向に持ち上がらず水平</b>になる。
-          斜めに残っていれば補正不足、下へ折れていれば過剰補正。
-          <br />
-          ★数値での採否は目視ではなく<b>残差</b>で決める（§8.2-C16）。「残差を測る」を押す。
+        <div className="comp-ba-why">
+          <div className="hint">
+            左右で軸レンジを揃えてある（自動レンジだと補正前後で軸が動いて比較にならない）。
+            行列のセルを選ぶと <b>X = 送り手の色素</b> / <b>Y = 受け手の検出器</b>
+            に切り替わり、その色素の単染色対照があればそれを表示する。
+          </div>
+          <div className="hint">
+            補正が正しければ、右では陽性集団が <b>Y 方向に持ち上がらず水平</b>になる。
+            斜めに残っていれば補正不足、下へ折れていれば過剰補正。
+          </div>
+          <div className="hint comp-flag">
+            ★数値での採否は目視ではなく<b>残差</b>で決める（§8.2-C16）。「残差を測る」を押す。
+          </div>
         </div>
       </div>
     </div>
@@ -1456,6 +1552,23 @@ const ML = 42;
 const MB = 26;
 const MT = 6;
 const MR = 6;
+/** データ領域（版面の内側）。canvas はここと **同じ大きさ**にする。 */
+const IW = PW - ML - MR;
+const IH = PH - MT - MB;
+
+/**
+ * 寸法を CSS へ渡す。
+ * ★数字は JS 側を正本にする（fitCanvas と versus 版面の位置合わせが同じ値を
+ *   見ないとビンが滲む）。CSS に同じ数字を書き写すと必ず片方だけ直される。
+ */
+const MINI_VARS = {
+  "--mini-w": `${PW}px`,
+  "--mini-h": `${PH}px`,
+  "--mini-l": `${ML}px`,
+  "--mini-t": `${MT}px`,
+  "--mini-iw": `${IW}px`,
+  "--mini-ih": `${IH}px`,
+} as React.CSSProperties;
 
 /** comp_key を明示して1枚だけ描く小さい密度プロット（before/after 比較用）。 */
 function MiniPlot(props: MiniPlotProps) {
@@ -1532,93 +1645,99 @@ function MiniPlot(props: MiniPlotProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sampleId, x, y, compKey, xsKey, ysKey, xrKey, yrKey, pushError]);
 
+  /**
+   * canvas は**密度の絵だけ**を描く。
+   * ★版面の枠と目盛は SVG に移した。canvas に描くとテーマのトークンが使えず
+   *   生の灰色（#d9dcdf / #6b7075）を焼き込むことになり、暗いテーマで浮く。
+   */
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = fitCanvas(canvas, PW, PH);
+    const ctx = fitCanvas(canvas, IW, IH);
     if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, PW, PH);
-    const pw = PW - ML - MR;
-    const ph = PH - MT - MB;
-
-    // 版面
-    ctx.strokeStyle = "#d9dcdf";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(ML + 0.5, MT + 0.5, pw - 1, ph - 1);
-    if (!data) return;
-
+    if (!data) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
     const img = rankGridToImageData(data.rank, data.bins, cmap, { reverse, background });
-    const off = document.createElement("canvas");
-    off.width = data.bins;
-    off.height = data.bins;
-    const octx = off.getContext("2d");
-    if (!octx) return;
-    octx.putImageData(img, 0, 0);
-    const prev = ctx.imageSmoothingEnabled;
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(off, 0, 0, data.bins, data.bins, ML, MT, pw, ph);
-    ctx.imageSmoothingEnabled = prev;
-    ctx.strokeRect(ML + 0.5, MT + 0.5, pw - 1, ph - 1);
-
-    // 目盛（サーバが display space の pos で返す）
-    ctx.fillStyle = "#6b7075";
-    ctx.strokeStyle = "#9aa0a6";
-    ctx.font = "9px system-ui, sans-serif";
-    const [xlo, xhi] = data.xr;
-    const [ylo, yhi] = data.yr;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "top";
-    for (const t of data.ticks?.x ?? []) {
-      const px = ML + ((t.pos - xlo) / (xhi - xlo)) * pw;
-      if (px < ML - 1 || px > ML + pw + 1) continue;
-      ctx.beginPath();
-      ctx.moveTo(px, MT + ph);
-      ctx.lineTo(px, MT + ph + 3);
-      ctx.stroke();
-      ctx.fillText(t.label, px, MT + ph + 4);
-    }
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
-    for (const t of data.ticks?.y ?? []) {
-      const py = MT + ph - ((t.pos - ylo) / (yhi - ylo)) * ph;
-      if (py < MT - 1 || py > MT + ph + 1) continue;
-      ctx.beginPath();
-      ctx.moveTo(ML - 3, py);
-      ctx.lineTo(ML, py);
-      ctx.stroke();
-      ctx.fillText(t.label, ML - 4, py);
-    }
+    drawGrid(ctx, img, []);
   }, [data, cmap, reverse, background]);
 
+  // 目盛（サーバが display space の pos で返す）。
+  const xTicks = useMemo(() => {
+    if (!data) return [];
+    const [lo, hi] = data.xr;
+    if (hi === lo) return [];
+    return (data.ticks?.x ?? [])
+      .map((t) => ({ label: t.label, px: ML + ((t.pos - lo) / (hi - lo)) * IW }))
+      .filter((t) => t.px >= ML - 1 && t.px <= ML + IW + 1);
+  }, [data]);
+  const yTicks = useMemo(() => {
+    if (!data) return [];
+    const [lo, hi] = data.yr;
+    if (hi === lo) return [];
+    return (data.ticks?.y ?? [])
+      .map((t) => ({ label: t.label, py: MT + IH - ((t.pos - lo) / (hi - lo)) * IH }))
+      .filter((t) => t.py >= MT - 1 && t.py <= MT + IH + 1);
+  }, [data]);
+
+  const showOver = loading || !!err || !!placeholder || !data;
+
   return (
-    <div style={{ width: PW }}>
-      <div style={{ fontWeight: 600, fontSize: 11 }}>{title}</div>
-      <div style={{ position: "relative", width: PW, height: PH }}>
-        <canvas ref={canvasRef} style={{ width: PW, height: PH, display: "block" }} />
-        {(loading || err || placeholder || (!data && !loading)) && (
-          <div
-            style={{
-              position: "absolute",
-              inset: 0,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              pointerEvents: "none",
-              color: err ? ERR : MUTED,
-              fontSize: 11,
-              textAlign: "center",
-              padding: 8,
-            }}
-          >
-            {err ?? (loading ? "読み込み中…" : (placeholder ?? (!data ? "—" : "")))}
+    <div className="comp-mini" style={MINI_VARS}>
+      <div className="comp-mini-head">
+        <span className="eyebrow">{title}</span>
+      </div>
+      <div className="comp-mini-canvas">
+        {/* ★描くものがあるときは背景を白でも必ず塗る（PlotView と同じ理由）。
+            密度の空ビンは透明で描くので、塗らないと下のカードの色が透けて
+            「背景: 白」が効かない。
+            ★まだ描くものが無い（案内文・エラーを出す）間は塗らない。
+            案内文の色はカードの面に合わせてあるので、白地に載ると読みにくい。 */}
+        <canvas
+          ref={canvasRef}
+          className="comp-mini-cv"
+          style={data ? { background: backgroundCss(background) } : undefined}
+        />
+        <svg className="comp-mini-ax" width={PW} height={PH} aria-hidden="true">
+          <rect className="frame" x={ML + 0.5} y={MT + 0.5} width={IW - 1} height={IH - 1} />
+          {xTicks.map((t) => (
+            <g key={`x${t.label}`}>
+              <line className="tick" x1={t.px} y1={MT + IH} x2={t.px} y2={MT + IH + 3} />
+              <text className="ticklbl" x={t.px} y={MT + IH + 5} textAnchor="middle" dominantBaseline="hanging">
+                {t.label}
+              </text>
+            </g>
+          ))}
+          {yTicks.map((t) => (
+            <g key={`y${t.label}`}>
+              <line className="tick" x1={ML - 3} y1={t.py} x2={ML} y2={t.py} />
+              <text className="ticklbl" x={ML - 5} y={t.py} textAnchor="end" dominantBaseline="middle">
+                {t.label}
+              </text>
+            </g>
+          ))}
+        </svg>
+        {showOver && (
+          <div className="comp-mini-over">
+            {err ? (
+              <span className="badge err">
+                <span className="dot err" />
+                {err}
+              </span>
+            ) : loading ? (
+              <span className="spinner" />
+            ) : (
+              (placeholder ?? "—")
+            )}
           </div>
         )}
       </div>
-      <div style={{ fontSize: 10, color: MUTED }} title={`X ${x ?? "—"} / Y ${y ?? "—"}`}>
-        X {x ? label(x, sampleId) : "—"} / Y {y ? label(y, sampleId) : "—"}
-        {data ? ` ／ ${data.nEvents.toLocaleString()} events` : ""}
+      <div className="comp-mini-foot" title={`X ${x ?? "—"} / Y ${y ?? "—"}`}>
+        <span className="truncate">
+          X {x ? label(x, sampleId) : "—"} / Y {y ? label(y, sampleId) : "—"}
+        </span>
+        {data ? <span className="ev">{data.nEvents.toLocaleString()} ev</span> : null}
       </div>
     </div>
   );

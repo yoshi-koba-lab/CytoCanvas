@@ -24,6 +24,9 @@ import {
   useHistoryBytes,
   useHistoryStore,
 } from "./store/history.ts";
+import { useThemeStore } from "./store/theme.ts";
+import Icon from "./components/Icon.tsx";
+import type { IconName } from "./components/Icon.tsx";
 import SampleList from "./components/SampleList.tsx";
 import PlotView from "./components/PlotView.tsx";
 import LayoutView from "./components/LayoutView.tsx";
@@ -51,6 +54,53 @@ type CenterView = "single" | "layout" | "comp";
 
 /** 起動時の中央ビュー。★ワークシートを最初から mount するかの判断にも使う。 */
 const INITIAL_VIEW: CenterView = "layout";
+
+/**
+ * 中央ビューの切替（セグメント）。
+ * ★title の文言は採寸スクリプト（.run/）が要素を探す手掛かりにもなっている。
+ *   ラベル（textContent）と合わせて**文言を変えない**。
+ */
+const VIEWS: { id: CenterView; label: string; icon: IconName; title: string }[] = [
+  {
+    id: "layout",
+    label: "ワークシート",
+    icon: "worksheet",
+    title: "2次元プロットを1ページに並べて gating strategy を表示する（ワークシート）",
+  },
+  { id: "single", label: "単一プロット", icon: "plot", title: "1枚のプロットだけを大きく表示する" },
+  {
+    id: "comp",
+    label: "補正",
+    icon: "comp",
+    title: "12×12 のスピルオーバー行列・対照の割り当て・診断・補正前後の比較を全幅で開く",
+  },
+];
+
+/**
+ * 左右ペインの幅（px）と、畳んだときに残すレールの幅。
+ * ★340px は「12×12 の行列が入らない幅」として各所のコメントが前提にしている
+ *   実寸（CompEditor が全幅表示へ逃げる根拠）。見た目の都合で動かさない。
+ */
+const PANE_L = 260;
+const PANE_R = 340;
+const PANE_RAIL = 22;
+
+/**
+ * 製品のマーク（favicon と同じ絵の小型版）。
+ * ★色は CSS（styles/shell.css）側でトークンから当てる。ここに fill を
+ *   書くと、明暗テーマを切り替えたときにマークだけ取り残される。
+ */
+function BrandMark() {
+  return (
+    <svg className="brand-mark" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <rect className="bm-tile" x="0.6" y="0.6" width="14.8" height="14.8" rx="4.4" />
+      <circle className="bm-cell" cx="8" cy="7.5" r="4.3" />
+      <circle className="bm-dot bm-a" cx="8" cy="3.7" r="1.8" />
+      <circle className="bm-dot bm-p" cx="11.3" cy="9.7" r="1.8" />
+      <circle className="bm-dot bm-c" cx="4.7" cy="9.7" r="1.8" />
+    </svg>
+  );
+}
 
 export default function App() {
   const [centerView, setCenterViewState] = useState<CenterView>(INITIAL_VIEW);
@@ -83,6 +133,10 @@ export default function App() {
   const push = useUIStore((s) => s.push);
   const panelTab = useUIStore((s) => s.panelTab);
   const setPanelTab = useUIStore((s) => s.setPanelTab);
+  /* ★暗いのが既定（密度プロットは暗い背景で最も読める）。index.html が
+     React より先に data-theme を当てているので、ここは同期して切替えるだけ。 */
+  const theme = useThemeStore((s) => s.theme);
+  const toggleTheme = useThemeStore((s) => s.toggle);
 
   const refresh = useSessionStore((s) => s.refresh);
   const loadMemory = useSessionStore((s) => s.loadMemory);
@@ -287,49 +341,40 @@ export default function App() {
   return (
     <div className="app">
       <header className="topbar">
-        <div className="title">CytoCanvas</div>
-        <div className={`status ${backendOnline === false ? "off" : backendOnline ? "on" : ""}`}>
-          {backendOnline === null
-            ? "接続確認中…"
-            : backendOnline
-              ? "バックエンド接続中"
-              : "バックエンド未接続"}
+        <div className="brand" title="CytoCanvas — FACS 解析">
+          <BrandMark />
+          <div className="brand-text">
+            <span className="brand-name">CytoCanvas</span>
+            <span className="brand-sub eyebrow">FACS 解析</span>
+          </div>
         </div>
-        <button onClick={() => void reconnect()}>再接続</button>
-        <div className="sep" />
-        <div className="viewswitch" style={{ display: "flex", gap: 2 }}>
-          {(
-            [
-              { id: "layout", label: "ワークシート" },
-              { id: "single", label: "単一プロット" },
-              { id: "comp", label: "補正" },
-            ] as { id: CenterView; label: string }[]
-          ).map((v) => (
+
+        {/* ★`.tabs`（base.css）の見た目を借りたセグメント。ボタンに `tab` クラスは
+            付けない —— 右パネルのタブを `.tabs .tab` で探しているスクリプトが、
+            ラベルの重なる「補正」でこちらを拾ってしまう。 */}
+        <div className="viewswitch tabs">
+          {VIEWS.map((v) => (
             <button
               key={v.id}
+              className={centerView === v.id ? "on" : ""}
+              aria-pressed={centerView === v.id}
               onClick={() => showView(v.id)}
-              title={
-                v.id === "layout"
-                  ? "2次元プロットを1ページに並べて gating strategy を表示する（ワークシート）"
-                  : v.id === "comp"
-                    ? "12×12 のスピルオーバー行列・対照の割り当て・診断・補正前後の比較を全幅で開く"
-                    : "1枚のプロットだけを大きく表示する"
-              }
-              style={{
-                border: "1px solid " + (centerView === v.id ? "#1f4e79" : "#d9dcdf"),
-                background: centerView === v.id ? "#1f4e79" : "#fff",
-                color: centerView === v.id ? "#fff" : "#1c1f22",
-              }}
+              title={v.title}
             >
+              <Icon name={v.icon} size={14} />
               {v.label}
             </button>
           ))}
         </div>
-        <div className="sep" />
+
         {/* ★統合 Undo/Redo。サーバ側（ゲート・補正・ターゲット名）とワークシートの
-            2本の履歴を、ユーザには1つの「戻す」に見せる。 */}
-        <div className="histctl" style={{ display: "flex", gap: 2, alignItems: "center" }}>
+            2本の履歴を、ユーザには1つの「戻す」に見せる。
+            ★title は「戻す…」で始める。採寸スクリプトはこの文言で要素を掴み、
+            積まれた操作のラベルまで読んでいる（.run/tile_resize_check）。 */}
+        <div className="histctl">
           <button
+            className="icon ghost"
+            aria-label="戻す"
             disabled={!nextUndo || historyBusy}
             onClick={() => void historyUndo()}
             title={
@@ -338,9 +383,11 @@ export default function App() {
                 : `戻せる操作がありません${historyNote}`
             }
           >
-            ↶
+            <Icon name="undo" />
           </button>
           <button
+            className="icon ghost"
+            aria-label="進む"
             disabled={!nextRedo || historyBusy}
             onClick={() => void historyRedo()}
             title={
@@ -349,10 +396,48 @@ export default function App() {
                 : `やり直せる操作がありません${historyNote}`
             }
           >
-            ↷
+            <Icon name="redo" />
           </button>
+        </div>
+
+        {/* 読むだけの計器。★彩度を持たせるのは注意が要る状態だけ
+            （未接続・未補正）。数値は等幅で、桁が揺れないようにする。 */}
+        <div className="topbar-status">
+          <span className={`conn ${backendOnline === false ? "off" : ""}`}>
+            <span
+              className="conn-state"
+              role="status"
+              title={
+                backendOnline === null
+                  ? "バックエンド (127.0.0.1:8777) への接続を確認中"
+                  : backendOnline
+                    ? "バックエンド (127.0.0.1:8777) に接続中"
+                    : "バックエンド (127.0.0.1:8777) に接続できていません"
+              }
+            >
+              {/* ★脈打つ点のほうが「バックエンド接続中」の6文字より速く読める。 */}
+              <span
+                className={
+                  backendOnline === null ? "dot" : backendOnline ? "dot live" : "dot err"
+                }
+              />
+              {backendOnline === null ? "確認中" : backendOnline ? "接続" : "未接続"}
+            </span>
+            {/* ★未接続のときだけ文字を出す。繋がっているときに「再接続」の
+                4文字が常駐すると、平常時ほど画面が騒がしくなる。 */}
+            <button
+              className={backendOnline === false ? "sm" : "icon sm ghost"}
+              aria-label="再接続"
+              onClick={() => void reconnect()}
+              title="再接続 — バックエンドへの接続を確かめ直す"
+            >
+              <Icon name="reset" size={12} />
+              {backendOnline === false ? "再接続" : null}
+            </button>
+          </span>
+
           <span
-            className="meta"
+            className="stat"
             title={
               "履歴が保持しているメモリ量（ゲート・補正行列・ターゲット名・ワークシートの" +
               "ドキュメント状態だけ）。イベントデータは履歴に入らないので、" +
@@ -362,27 +447,70 @@ export default function App() {
               `操作をログから追い出してしまい、二度と戻せなくなる。`
             }
           >
-            履歴 {historyDepth}/{HISTORY_LOG_LIMIT}・{formatBytes(historyBytes)}
+            <span className="eyebrow">履歴</span>
+            <span className="val">
+              {historyDepth}/{HISTORY_LOG_LIMIT}
+            </span>
+            <span className="val faint">{formatBytes(historyBytes)}</span>
           </span>
-        </div>
-        <div className="sep" />
-        <div className="meta">
-          補正: {compSource === "none" ? "なし" : compSource}
-          {compKey ? `（${compKey.slice(0, 8)}）` : ""}
-        </div>
-        {compensationState && (
-          <div
-            className={`meta ${compensationState.state === "raw" ? "warn" : ""}`}
-            title={compensationState.evidence}
+
+          <span className="stat" title="いま適用している補正行列の出所">
+            <span className="eyebrow">補正</span>
+            <span className="val">
+              {compSource === "none" ? "なし" : compSource}
+              {compKey ? `（${compKey.slice(0, 8)}）` : ""}
+            </span>
+          </span>
+
+          {/* ★データそのものが補正済みかどうか。見落とすと解析結果が間違うので、
+              ここは1つだけ色を許す。 */}
+          {compensationState && (
+            <span
+              className={`badge ${
+                compensationState.state === "raw"
+                  ? "warn"
+                  : compensationState.state === "compensated"
+                    ? "ok"
+                    : ""
+              }`}
+              title={compensationState.evidence}
+            >
+              {compensationState.state === "raw"
+                ? "未補正"
+                : compensationState.state === "compensated"
+                  ? "補正済み"
+                  : "不明"}
+            </span>
+          )}
+
+          {memory && (
+            <>
+              <span className="stat" title="EventStore のメモリ使用量（raw イベント）">
+                <span className="eyebrow">メモリ</span>
+                <span className="val">{(memory.raw_bytes / 1e6).toFixed(1)}MB</span>
+              </span>
+              <span className="stat" title="読み込み済みのサンプル数">
+                <span className="val">{memory.n_samples}</span>
+                <span className="eyebrow">サンプル</span>
+              </span>
+            </>
+          )}
+
+          <div className="sep" />
+
+          <button
+            className="icon ghost"
+            aria-label={theme === "dark" ? "明るいテーマに切り替える" : "暗いテーマに切り替える"}
+            title={
+              theme === "dark"
+                ? "明るいテーマに切り替える（論文fig作業・明るい部屋用）"
+                : "暗いテーマに切り替える（既定。密度プロットが最も読める）"
+            }
+            onClick={toggleTheme}
           >
-            データ: {compensationState.state === "raw" ? "未補正" : compensationState.state === "compensated" ? "補正済み" : "不明"}
-          </div>
-        )}
-        {memory && (
-          <div className="meta" title="EventStore のメモリ使用量">
-            {(memory.raw_bytes / 1e6).toFixed(1)}MB raw / {memory.n_samples} サンプル
-          </div>
-        )}
+            <Icon name={theme === "dark" ? "sun" : "moon"} />
+          </button>
+        </div>
       </header>
 
       <ProjectBar />
@@ -394,25 +522,31 @@ export default function App() {
           gridTemplateColumns:
             centerView === "comp"
               ? "minmax(0, 1fr)"
-              : `${showLeft ? "260px" : "22px"} minmax(340px, 1fr) ${showRight ? "340px" : "22px"}`,
+              : `${showLeft ? PANE_L : PANE_RAIL}px minmax(${PANE_R}px, 1fr) ${
+                  showRight ? PANE_R : PANE_RAIL
+                }px`,
         }}
       >
         {/* ★補正のときは左右を grid から外す（全幅にする）。中央のセクションは
             **外さない** —— ワークシートを mount したまま隠すため。 */}
         {centerView !== "comp" && (
-        <aside className="left" style={showLeft ? undefined : { overflow: "hidden" }}>
+        <aside className={showLeft ? "left" : "left collapsed"}>
+          {/* ★畳むハンドルが左ペインの見出しも兼ねる（「ファイル」＋件数）。
+              見出しと畳むボタンを別に置くと、22px のレールに両方は入らない。 */}
           <button
             className="pane-toggle"
+            aria-expanded={showLeft}
+            aria-label={showLeft ? "ファイル一覧を畳む" : "ファイル一覧を開く"}
             title={showLeft ? "ファイル一覧を畳む" : "ファイル一覧を開く"}
             onClick={() => setShowLeft((v) => !v)}
-            style={{
-              position: "sticky", top: 0, zIndex: 2, width: "100%",
-              border: "none", borderBottom: "1px solid var(--line)",
-              borderRadius: 0, padding: "2px 4px", fontSize: 11,
-              color: "var(--muted)", background: "var(--panel)", textAlign: "left",
-            }}
           >
-            {showLeft ? "◀ ファイル" : "▶"}
+            {showLeft && <span className="eyebrow">ファイル</span>}
+            {showLeft && samples.length > 0 && <span className="badge">{samples.length}</span>}
+            <Icon
+              className="pane-chev"
+              name={showLeft ? "chevron-left" : "chevron-right"}
+              size={13}
+            />
           </button>
           {showLeft && <SampleList />}
         </aside>
@@ -449,33 +583,43 @@ export default function App() {
         </section>
 
         {centerView !== "comp" && (
-        <aside className="right" style={showRight ? undefined : { overflow: "hidden" }}>
+        <aside className={showRight ? "right" : "right collapsed"}>
           <button
             className="pane-toggle"
+            aria-expanded={showRight}
+            aria-label={showRight ? "右のパネルを畳む" : "右のパネルを開く"}
             title={showRight ? "右のパネルを畳む（プロットを広げる）" : "右のパネルを開く"}
             onClick={() => setShowRight((v) => !v)}
-            style={{
-              width: "100%", border: "none", borderBottom: "1px solid var(--line)",
-              borderRadius: 0, padding: "2px 4px", fontSize: 11,
-              color: "var(--muted)", background: "var(--panel)", textAlign: "left",
-            }}
           >
-            {showRight ? "パネル ▶" : "◀"}
+            {showRight && <span className="eyebrow">パネル</span>}
+            <Icon
+              className="pane-chev"
+              name={showRight ? "chevron-right" : "chevron-left"}
+              size={13}
+            />
           </button>
           {showRight && (
           <>
-          <div className="tabs">
+          {/* ★`tab` / `sel` クラスは採寸スクリプトの手掛かりなので残す。
+              見た目は base.css の `.tabs > button.on` が持つ。 */}
+          <div className="tabs" role="tablist" aria-label="右パネル">
             {TABS.map((t) => (
               <button
                 key={t.id}
-                className={panelTab === t.id ? "tab sel" : "tab"}
+                role="tab"
+                aria-selected={panelTab === t.id}
+                className={panelTab === t.id ? "tab sel on" : "tab"}
                 onClick={() => setPanelTab(t.id)}
               >
                 {t.label}
               </button>
             ))}
           </div>
-          <div className="tabbody">
+          <div
+            className="tabbody"
+            role="tabpanel"
+            aria-label={TABS.find((t) => t.id === panelTab)?.label}
+          >
             {panelTab === "channels" && <ChannelPanel />}
             {panelTab === "gates" && (
               <GateTree

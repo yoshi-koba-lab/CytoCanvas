@@ -15,7 +15,9 @@
  *   ツールパレットも複数出てしまう。他のタイルは読み取り専用の輪郭を描く。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import PlotView, { ColormapControl } from "./PlotView.tsx";
+import Icon from "./Icon.tsx";
+import type { IconName } from "./Icon.tsx";
+import PlotView, { ColormapControl, PlotBackgroundControl } from "./PlotView.tsx";
 import type { PlotData } from "./PlotView.tsx";
 import { decodeGridResponse, toHistData } from "./PlotView.tsx";
 import {
@@ -76,6 +78,28 @@ const MODE_LABEL: Record<PlotMode, string> = {
   contour: "等高線",
   hist: "ヒスト",
 };
+
+/** 書き出せる形式（Export のプルダウンの中身）。 */
+type ExportFormat = "pdf" | "png" | "svg";
+
+/**
+ * Export のプルダウンの並び。
+ * ★コンポーネントの外に出しておく。中に置くと描画のたびに配列とその中の
+ *   オブジェクトが作り直され、`key` は同じでも毎回別物として比較される。
+ * ★アイコンは3つとも `file`。Icon.tsx に形式を区別できる絵（image / vector /
+ *   pdf）が無いので、**それらしい別の絵を当てない**（「PNG なのにグラフの絵」の
+ *   ほうが分かりにくい）。区別は文字のほうで付ける。
+ */
+const EXPORT_FORMATS: { format: ExportFormat; label: string; tip: string; icon: IconName }[] = [
+  { format: "pdf", label: "PDF", tip: "サーバ側で合成した PDF", icon: "document" },
+  { format: "png", label: "PNG", tip: "いま見えているとおりに1枚の PNG にする", icon: "image" },
+  {
+    format: "svg",
+    label: "SVG",
+    tip: "枠・目盛・ゲートをベクタにした SVG（密度だけ画像で埋め込む）",
+    icon: "vector",
+  },
+];
 
 /** 自由配置のタイル同士の隙間（px）。 */
 const FREE_GAP = 12;
@@ -1188,7 +1212,26 @@ export default function LayoutView() {
     };
   }, []);
 
-  const disabled = busy !== null;
+  /**
+   * 何かを書き出している最中（形式は問わない）。
+   * ★busy は "png" | "svg" | "pdf" のどれかなので、3形式まとめて1つの札。
+   */
+  const exporting = busy !== null;
+  const disabled = exporting;
+
+  /**
+   * 空のタイル1枚に戻す（ツールバーの「初期化」と、空状態の主ボタンの中身）。
+   * ★2箇所で同じ式を書き写すと、片方だけ直したときに「初期化で出るタイルと
+   *   空状態から出るタイルの軸が違う」という差になる。関数を1本にしておく。
+   */
+  const resetToOneTile = useCallback(() => {
+    replaceTiles([
+      emptyTile({
+        xChannel: activeSample?.channels[0]?.name ?? null,
+        yChannel: activeSample?.channels[1]?.name ?? null,
+      }),
+    ]);
+  }, [replaceTiles, activeSample]);
 
   // Export のプルダウンは Escape と外側の mousedown で閉じる。
   // ★以前は onMouseLeave でしか閉じなかったので、Export を押してからタイルを
@@ -1215,51 +1258,106 @@ export default function LayoutView() {
   }, [exportOpen]);
 
   return (
-    <div className="lay-root">
-      <style>{CSS}</style>
-
+    /* ★タイルが1枚も無いときだけ .empty を足す（版面をたたんで空状態を
+       中央に置くため）。CSS 側で :has() を使わないのは、版面の幅は
+       たたんでも測れる状態で残さないといけないから（起動時の復元が
+       古い保存の cols → タイル幅の逆算に実測値を使う）。 */
+    <div className={"lay-root" + (tiles.length ? "" : " empty")}>
       <div className="lay-toolbar">
-        {/* ★自動整列。既定 ON（グリッド）。OFF にすると自由配置になる。 */}
-        <button
-          className={autoArrange ? "on" : undefined}
-          aria-pressed={autoArrange}
-          title={
-            autoArrange
-              ? "自動整列 ON: 窓幅に合わせて折り返して並べる。タイルの右下を摘むと全部が同じ大きさで変わる。押すと自由配置。"
-              : "自由配置中: ヘッダを掴んで移動、右下の角で摘んだ1枚だけ大きさ変更。押すとグリッドに整列（位置は覚えておく）。"
-          }
-          onClick={() => toggleAutoArrange()}
-        >
-          {autoArrange ? "⊞ 自動整列 ON" : "✥ 自由配置"}
-        </button>
+        {/* ★並べ方は「整列 / 自由」の二択。以前は1つのボタンのラベルが
+            「⊞ 自動整列 ON」と「✥ 自由配置」で入れ替わる作りで、
+            いまどちらなのか・押すとどうなるのかが読めなかった。
+            ★択一なので、すでに効いている側を押しても何もしない
+            （toggleAutoArrange 自体は触らない。OFF にするときの採寸を
+            含む切替手順がそこに入っているため）。
+            ★.run 配下の計測スクリプトは `.lay-toolbar button` の1つ目を
+            「自動整列を ON にするボタン」として使う。grid 側を必ず
+            先頭に置くこと。data-arrange は同スクリプトからの名指し用。 */}
+        <div className="btn-group lay-arrange">
+          <button
+            type="button"
+            data-arrange="grid"
+            className={autoArrange ? "on" : undefined}
+            aria-pressed={autoArrange}
+            title="自動整列: 窓幅に合わせて折り返して並べる。タイルの右下を摘むと全タイルが同じ大きさで変わる。"
+            onClick={() => {
+              if (!autoArrange) toggleAutoArrange();
+            }}
+          >
+            <Icon name="grid" />
+            整列
+          </button>
+          <button
+            type="button"
+            data-arrange="free"
+            className={!autoArrange ? "on" : undefined}
+            aria-pressed={!autoArrange}
+            title="自由配置: ヘッダを掴んで移動、右下の角で摘んだ1枚だけ大きさを変える。"
+            onClick={() => {
+              if (autoArrange) toggleAutoArrange();
+            }}
+          >
+            <Icon name="free" />
+            自由
+          </button>
+        </div>
 
-        <button
-          onClick={() =>
-            addTile(
-              {
-                sampleId: selected?.sampleId ?? null,
-                gateId: selected?.gateId ?? null,
-                xChannel: selected?.xChannel ?? activeSample?.channels[0]?.name ?? null,
-                yChannel: selected?.yChannel ?? activeSample?.channels[1]?.name ?? null,
-                mode: selected?.mode ?? "density",
-              },
-              selected?.id ?? null,
-            )
-          }
-        >
-          ＋ 追加
-        </button>
-        <button disabled={!selected} onClick={() => selected && duplicateTile(selected.id)}>
-          複製
-        </button>
-        <button disabled={!selected} onClick={() => selected && removeTile(selected.id)}>
-          削除
-        </button>
+        <span className="sep" />
 
-        <span className="lay-sep" />
+        <div className="lay-tb-group">
+          {/* ★title は「＋ 追加」で始めること。.run/axis_bar_check/lib.mjs が
+              この文字列の前方一致でボタンを探している（本文はアイコン＋
+              「追加」になったので、探せる手がかりが title だけになった）。 */}
+          <button
+            title="＋ 追加: 選択中のタイルのすぐ後ろに1枚足す"
+            onClick={() =>
+              addTile(
+                {
+                  sampleId: selected?.sampleId ?? null,
+                  gateId: selected?.gateId ?? null,
+                  xChannel: selected?.xChannel ?? activeSample?.channels[0]?.name ?? null,
+                  yChannel: selected?.yChannel ?? activeSample?.channels[1]?.name ?? null,
+                  mode: selected?.mode ?? "density",
+                },
+                selected?.id ?? null,
+              )
+            }
+          >
+            <Icon name="add" />
+            追加
+          </button>
+          <button
+            className="icon"
+            aria-label="複製"
+            title="複製: 選択中のタイルをもう1枚作る"
+            disabled={!selected}
+            onClick={() => selected && duplicateTile(selected.id)}
+          >
+            <Icon name="copy" />
+          </button>
+          <button
+            className="icon lay-del"
+            aria-label="削除"
+            title="削除: 選択中のタイルを消す"
+            disabled={!selected}
+            onClick={() => selected && removeTile(selected.id)}
+          >
+            <Icon name="trash" />
+          </button>
+          <button
+            title="空のタイル1枚にする（いま並んでいるタイルは全部消える）"
+            disabled={disabled}
+            onClick={() => resetToOneTile()}
+          >
+            <Icon name="reset" />
+            初期化
+          </button>
+        </div>
 
-        <label title="全タイルを同じサンプルに切り替える（サンプル間比較）">
-          全タイルのサンプル
+        <span className="sep" />
+
+        <label className="lay-field" title="全タイルを同じサンプルに切り替える（サンプル間比較）">
+          <span className="eyebrow">全タイルのサンプル</span>
           <select
             /* ★選んだものをそのまま出す。以前は選択後に "" へ戻していたので、
                  切り替えたのに「— 選択 —」のままで、効いていないように見えた。
@@ -1280,87 +1378,89 @@ export default function LayoutView() {
           </select>
         </label>
 
-        <button
-          title="空のタイル1枚にする"
-          disabled={disabled}
-          onClick={() =>
-            replaceTiles([
-              emptyTile({
-                xChannel: activeSample?.channels[0]?.name ?? null,
-                yChannel: activeSample?.channels[1]?.name ?? null,
-              }),
-            ])
-          }
-        >
-          初期化
-        </button>
+        <span className="sep" />
 
-        <span className="lay-sep" />
-
-        {/* ★配色・反転・背景は全タイル共通（単独表示と同じストアを見る）。 */}
-        <ColormapControl />
-
-        <span className="lay-sep" />
-
-        <label
-          title={
-            "書き出す画像の解像度。画面の見た目は変わらず、保存されるファイルの" +
-            "画素数だけが変わる。論文figに貼るなら 4x。"
-          }
-        >
-          解像度
-          <select value={scale} onChange={(e) => setScale(Number(e.target.value))}>
-            {[1, 2, 4].map((s) => (
-              <option key={s} value={s}>
-                {s}x
-              </option>
-            ))}
-          </select>
-        </label>
-        {/* ★Export は1つのボタンにまとめ、形式はプルダウンで選ぶ（ツールバーの幅を稼ぐ）。
-            ★見た目は下の CSS 定数（.lay-export / .lay-menu）に置く。ここに
-              インラインで書くと、色や枠がアプリのトークン（--line 等）から
-              外れて、この1箇所だけ別のアプリのように見える。 */}
-        <div className="lay-export">
-          <button
-            disabled={disabled || !tiles.length}
-            title="ページ全体を書き出す（形式を選ぶ）"
-            aria-haspopup="menu"
-            aria-expanded={exportOpen}
-            onClick={() => setExportOpen((v) => !v)}
-          >
-            {/* ★busy は3形式まとめて1つ。どれを書き出していても「…」になる。 */}
-            {busy === "png" || busy === "svg" || busy === "pdf" ? "…" : "Export ▾"}
-          </button>
-          {exportOpen && (
-            <div className="lay-menu" role="menu">
-              {([
-                ["pdf", "PDF", "サーバ側で合成した PDF"],
-                ["png", "PNG", "いま見えているとおりに1枚の PNG にする"],
-                ["svg", "SVG", "枠・目盛・ゲートをベクタにした SVG（密度だけ画像で埋め込む）"],
-              ] as [ "pdf" | "png" | "svg", string, string ][]).map(([f, label, tip]) => (
-                <button
-                  key={f}
-                  type="button"
-                  className="lay-menu-item"
-                  role="menuitem"
-                  title={tip}
-                  onClick={() => {
-                    setExportOpen(false);
-                    void exportPage(f);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
+        {/* ★配色・反転・背景は全タイル共通（単独表示と同じストアを見る）。
+            配色は密度のタイルにだけ、背景は全種別のタイルに効く。 */}
+        <div className="lay-tb-group">
+          <ColormapControl />
+          <PlotBackgroundControl />
         </div>
 
+        <span className="sep" />
 
+        {/* ★解像度は「見た目」ではなく**書き出しの設定**なので Export と同じ
+            組に入れる（画面の描画には一切効かない）。 */}
+        <div className="lay-tb-group">
+          <label
+            className="lay-field"
+            title={
+              "書き出す画像の解像度。画面の見た目は変わらず、保存されるファイルの" +
+              "画素数だけが変わる。論文figに貼るなら 4x。"
+            }
+          >
+            <span className="eyebrow">解像度</span>
+            <select value={scale} onChange={(e) => setScale(Number(e.target.value))}>
+              {[1, 2, 4].map((s) => (
+                <option key={s} value={s}>
+                  {s}x
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {/* ★Export は1つのボタンにまとめ、形式はプルダウンで選ぶ（幅を稼ぐ）。
+              ★閉じる判定が `.closest(".lay-export")` なので、メニューは必ず
+                この div の中に置く（body へ portal しない）。
+              ★見た目は styles/worksheet.css と base.css の .menu / .menu-item。
+                ここにインラインで書くと、色や枠がトークンから外れて
+                この1箇所だけ別のアプリのように見える。 */}
+          <div className="lay-export">
+            <button
+              disabled={disabled || !tiles.length}
+              title="ページ全体を書き出す（形式を選ぶ）"
+              aria-haspopup="menu"
+              aria-expanded={exportOpen}
+              onClick={() => setExportOpen((v) => !v)}
+            >
+              {/* ★busy は3形式まとめて1つ。どれを書き出していても回る。 */}
+              {exporting ? (
+                <span className="spinner" />
+              ) : (
+                <Icon name="export" />
+              )}
+              Export
+              <Icon name="chevron-down" size={13} />
+            </button>
+            {exportOpen && (
+              <div className="menu" role="menu">
+                {EXPORT_FORMATS.map(({ format, label, tip, icon }) => (
+                  <button
+                    key={format}
+                    type="button"
+                    className="menu-item"
+                    role="menuitem"
+                    title={tip}
+                    onClick={() => {
+                      setExportOpen(false);
+                      void exportPage(format);
+                    }}
+                  >
+                    <Icon name={icon} />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
 
         <span className="lay-spacer" />
-        <span className="lay-hint">
+        {/* ★見た目は base.css の共有クラス .hint（欄の下の補足と同じ弱さ）。
+            .lay-hint のほうは見た目を持たない**掴み手**として残す:
+            .run/tile_resize_check/s1_tile_resize.mjs がこの文言を
+            `.lay-hint` から読み出している。 */}
+        <span className="hint lay-hint">
           {selected ? "" : "タイルをクリックすると、その上でゲートが引けます"}
         </span>
       </div>
@@ -1368,10 +1468,23 @@ export default function LayoutView() {
       {/* ★いま実際に押せるボタンだけを案内する。以前は「ゲート木から生成」を
           押させていたが、そのボタンは整理のときに撤去済みで**どこにも無い**。
           ★本文は1行で書く。JSX は改行を半角スペース1つに潰すので、複数行に
-          分けると日本語の文中に空きが入る（折り返しはブラウザに任せる）。 */}
+          分けると日本語の文中に空きが入る（折り返しはブラウザに任せる）。
+          ★ボタンの title は「空のタイル1枚にする」で**始めない**こと。
+            .run/axis_bar_check/lib.mjs がその前方一致でツールバーの
+            「初期化」を探しているので、同じ前置きをここに置くと
+            DOM 順で先に来たほうが拾われる（ここは後ろなので今は無害だが、
+            並びを変えたときに黙って壊れる）。 */}
       {!tiles.length && (
         <div className="lay-empty">
-          タイルがありません。「＋ 追加」で1枚置くか、「初期化」で空のタイル1枚から始めてください。
+          <span className="lay-empty-icon">
+            <Icon name="worksheet" size={22} />
+          </span>
+          <h3>ワークシートが空です</h3>
+          <p>プロットを並べて gating strategy の図を組む場所です。空のタイル1枚から始めるか、ツールバーの「追加」で1枚ずつ置いてください。</p>
+          <button className="primary" disabled={disabled} onClick={() => resetToOneTile()}>
+            <Icon name="add" />
+            タイルを1枚置く
+          </button>
         </div>
       )}
 
@@ -1402,13 +1515,16 @@ export default function LayoutView() {
           return (
             <div
               key={t.id}
-              // ★測定スクリプト（.run/*）がタイルを id で引けるようにしておく
+              // ★測定スクリプト（.run 配下）がタイルを id で引けるようにしておく
               data-tile-id={t.id}
               ref={(el) => {
                 tileRefs.current[t.id] = el;
               }}
               className={
-                "lay-tile" +
+                /* ★見た目の素は base.css の .card（面・角丸・影）。枠の太さは
+                   1px のまま（tileChrome.ts が上下左右 1px を前提に
+                   プロットの正方形を出している）。 */
+                "lay-tile card" +
                 (isSel ? " sel" : "") +
                 (f ? " free" : "") +
                 (dragging ? " dragging" : "") +
@@ -1456,7 +1572,10 @@ export default function LayoutView() {
                 }
                 title={autoArrange ? "ドラッグで並べ替え" : "ドラッグで移動"}
               >
-                <span className="lay-grip">⋮⋮</span>
+                {/* ★掴みしろ。絵は CSS が描く（点の並び）ので中身は空。
+                    文字（⋮⋮）で描いていたときは、字形が OS ごとに違って
+                    ずれる上にフォントの行高で帯の高さまで動いていた。 */}
+                <span className="lay-grip" aria-hidden="true" />
                 <span className="lay-title" title={tileTitle(t, gates)}>
                   {tileTitle(t, gates)}
                 </span>
@@ -1468,24 +1587,32 @@ export default function LayoutView() {
                       : ""}
                 </span>
                 <button
-                  className="lay-x"
+                  className="icon sm ghost lay-act"
+                  aria-label="複製"
                   title="複製"
+                  // ★見出しは自由配置で掴んで動かせる。mousedown を止めないと、
+                  //   このボタンを押した瞬間に見出しのドラッグが始まる。
+                  onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     duplicateTile(t.id);
                   }}
                 >
-                  ⧉
+                  <Icon name="copy" size={13} />
                 </button>
                 <button
-                  className="lay-x"
+                  className="icon sm ghost lay-act del"
+                  aria-label="削除"
                   title="削除"
+                  // ★見出しは自由配置で掴んで動かせる。mousedown を止めないと、
+                  //   このボタンを押した瞬間に見出しのドラッグが始まる。
+                  onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     removeTile(t.id);
                   }}
                 >
-                  ✕
+                  <Icon name="close" size={13} />
                 </button>
               </div>
 
@@ -1606,130 +1733,3 @@ export default function LayoutView() {
     </div>
   );
 }
-
-// ---------------------------------------------------------------------------
-// スタイル（このコンポーネント専用。styles.css は触らない）
-// ---------------------------------------------------------------------------
-const CSS = `
-.lay-root { display:flex; flex-direction:column; height:100%; min-height:0; }
-.lay-toolbar {
-  display:flex; flex-wrap:wrap; align-items:center; gap:8px;
-  padding:6px 10px; background:var(--panel); border-bottom:1px solid var(--line);
-}
-.lay-toolbar label {
-  display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);
-}
-.lay-sep { width:1px; height:18px; background:var(--line); }
-.lay-lbl { font-size:11.5px; color:var(--muted); }
-.lay-spacer { flex:1; }
-.lay-hint { font-size:11.5px; color:var(--muted); }
-.lay-empty { padding:24px; color:var(--muted); font-size:13px; }
-/* Export のプルダウン。★閉じる作法（Escape / 外側 mousedown）は
-   PlotView の .chan-menu と揃えてあるので、見た目もそちらに合わせる。 */
-.lay-export { position:relative; display:inline-flex; }
-.lay-menu {
-  position:absolute; top:100%; left:0; margin-top:2px;
-  /* ★タイルより前に出す（掴んでいるタイルの z-index が 30）。ただし
-     .chan-menu（80, body へ portal）よりは後ろでよい。 */
-  z-index:40;
-  min-width:96px; padding:3px;
-  background:var(--panel); border:1px solid var(--line); border-radius:6px;
-  box-shadow:0 4px 14px rgba(0,0,0,0.16);
-}
-.lay-menu-item {
-  display:block; width:100%; text-align:left; padding:4px 8px;
-  font-size:12px; line-height:18px; white-space:nowrap;
-  border:1px solid transparent; border-radius:4px;
-  background:transparent; color:var(--text); cursor:pointer;
-}
-.lay-menu-item:hover:not(:disabled) { background:#e7eef6; }
-/* ★position:relative = 自動整列 OFF に切り替えるときの採寸の基準
-   （タイルの offsetLeft/offsetTop がこの padding 辺からの値になる）。
-   自由配置の absolute も同じ基準なので、切り替えても位置が飛ばない。 */
-.lay-grid {
-  display:grid; gap:10px; padding:10px; overflow:auto; flex:1; min-height:0;
-  align-content:start; justify-content:start; position:relative;
-}
-/* 自由配置: グリッドをやめて版面にする */
-.lay-grid.free { display:block; }
-/* 絶対配置のタイルは高さを作らないので、巻ける範囲を当て板で確保する */
-.lay-canvas-pad { pointer-events:none; }
-/* ★position:relative = 右下のつまみ（.lay-resize）の基準。自動整列 ON でも
-   つまみを出すので、ここが static だとグリッド全体の右下に1個だけ出てしまう。 */
-.lay-tile {
-  display:flex; flex-direction:column; min-width:0; position:relative;
-  border:1px solid var(--line); border-radius:6px; background:#fff; overflow:hidden;
-}
-.lay-tile.free { position:absolute; }
-.lay-tile.free.dragging {
-  box-shadow:0 12px 28px rgba(0,0,0,0.28); opacity:0.97; cursor:grabbing;
-}
-.lay-tile.sel { border-color:#1f4e79; box-shadow:0 0 0 1px #1f4e79 inset; }
-.lay-tile.free.sel { box-shadow:0 0 0 1px #1f4e79 inset, 0 2px 8px rgba(0,0,0,0.10); }
-.lay-tile.drop { outline:2px dashed #1f4e79; outline-offset:-2px; }
-/* 大きさ変更のつまみ（右下） */
-.lay-resize {
-  position:absolute; right:0; bottom:0; width:16px; height:16px;
-  cursor:nwse-resize; z-index:5;
-  background:linear-gradient(135deg, transparent 50%, #b9c2ca 50%, #b9c2ca 68%,
-             transparent 68%, transparent 78%, #b9c2ca 78%, #b9c2ca 96%, transparent 96%);
-}
-.lay-resize:hover { background-color:rgba(31,78,121,0.08); }
-.lay-head {
-  display:flex; align-items:center; gap:5px; padding:3px 5px;
-  background:#f4f6f8; border-bottom:1px solid var(--line); cursor:grab;
-}
-.lay-grip { color:#9aa1a8; font-size:11px; letter-spacing:-2px; }
-.lay-title {
-  font-size:12px; font-weight:600; white-space:nowrap; overflow:hidden;
-  text-overflow:ellipsis; flex:1; min-width:0;
-}
-.lay-sub { font-size:10.5px; color:var(--muted); white-space:nowrap; }
-.lay-x {
-  padding:0 4px; font-size:11px; line-height:16px; border:1px solid transparent;
-  background:transparent; color:#6b7278; cursor:pointer; border-radius:3px;
-}
-.lay-x:hover { background:#e6eaee; color:#1c1f22; }
-.lay-cfg {
-  display:flex; flex-wrap:wrap; gap:3px; padding:3px 5px;
-  border-bottom:1px solid var(--line);
-}
-.lay-cfg select { flex:1 1 30%; min-width:64px; font-size:10.5px; padding:1px 2px; }
-/* ★プロットは行の残り全部を使う。行の高さ自体は JS（rowH）が
-   「タイル幅から正方形の一辺を出して必要なぶん」を計算して決める。
-   CSS の aspect-ratio に任せると、軸コントロールのぶんが grid の行に
-   数えられず overflow:hidden で切れた（Chrome で実測）。 */
-.lay-plot { position:relative; flex:1 1 auto; min-height:0; }
-.lay-plot .plotview { height:100%; }
-.lay-plot .plot-area { background:#fff; }
-
-/* ★GateLayer のツールパレットはタイル幅に合わせて詰める。
-   GateLayer 側はインラインスタイルなので !important で上書きする。 */
-.lay-tile .gate-toolbar > div:first-child {
-  flex-wrap:nowrap !important; padding:2px !important; gap:1px !important;
-}
-.lay-tile .gate-toolbar button {
-  padding:1px 4px !important; font-size:10px !important; white-space:nowrap;
-}
-.lay-tile .gate-toolbar label { display:none !important; }
-.lay-tile .gate-toolbar > div:first-child > span { display:none !important; }
-.lay-tile .gate-toolbar > div:not(:first-child) {
-  font-size:10px !important;
-  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block;
-}
-/* ★ゲートのツールパレットの段は **選択していないタイルでも確保する**。
-   パレットは選択中の1枚にしか portal されないので、出た段だけプロットが
-   縮む（実測 47px = 選んだタイルだけプロットが小さい、という不具合）。
-   高さは tileChrome.ts の定数をそのまま埋め込む（tileHeightFor が
-   同じ値を行の高さに足しているので、数字がずれない）。 */
-.lay-tile .plotview.compact > .gate-palette-slot,
-.lay-tile .plotview.compact > .gate-palette-slot:empty {
-  display:block; box-sizing:border-box; min-height:${GATE_PALETTE_H_COMPACT}px;
-}
-.plot-tile-title { font-size:12px; font-weight:600; padding:2px 6px; }
-.plot-loading {
-  position:absolute; right:6px; top:6px; font-size:10.5px; color:#5a6066;
-  background:rgba(255,255,255,0.85); border:1px solid var(--line);
-  border-radius:3px; padding:1px 5px; pointer-events:none;
-}
-`;

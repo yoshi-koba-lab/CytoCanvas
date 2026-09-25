@@ -34,7 +34,7 @@
  *   確定（mouseup）で PUT /api/gates → 再計算する。
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
 import api from "../api/client.ts";
@@ -43,6 +43,9 @@ import { beginDrag } from "../lib/drag.ts";
 import type { DragSession } from "../lib/drag.ts";
 import { buildAxisTransform } from "../render/axis.ts";
 import type { AxisSpec, AxisTransform } from "../render/axis.ts";
+import { backgroundCss, backgroundInk } from "../render/colormap.ts";
+import Icon from "./Icon.tsx";
+import type { IconName } from "./Icon.tsx";
 import { useCompDragMode, useCompStore } from "../store/comp.ts";
 import { useDisplayStore } from "../store/display.ts";
 import type { PlotMode } from "../store/display.ts";
@@ -54,8 +57,15 @@ import { useUIStore } from "../store/ui.ts";
 // ---------------------------------------------------------------------------
 // 定数
 // ---------------------------------------------------------------------------
-const HANDLE_R = 4.5;
-const MID_R = 3;
+/**
+ * ハンドルの半径（px）。
+ * ★当たり判定 {@link HIT_PX} より **小さく** 描く。見た目より広く掴めるのは
+ *   親切だが、逆（描いてあるのに掴めない）は嘘になるため。
+ */
+const HANDLE_R = 5;
+const MID_R = 3.4;
+/** ハンドルの下敷き（縁色の面）を外側へ出す量（px）。 */
+const PLATE_PAD = 1.6;
 /** 画素でのヒット判定の許容。 */
 const HIT_PX = 7;
 /**
@@ -93,6 +103,24 @@ export const GATE_COLORS = [
   "#a3195b",
   "#4e5b6e",
 ];
+
+/**
+ * 輪郭・ラベル・ハンドルの下に敷く「縁」の実色。
+ *
+ * ★プロットの**描画背景**は白/黒のユーザー設定（store/display の
+ *   plot.background。種別を問わず効く ―― PlotView の `darkPlot` と
+ *   同じ条件にしてある）。UI のテーマとは別物。
+ * ★{@link GATE_COLORS} は全て濃い中間色なので
+ *     白背景 … 芯（ゲート色）がそのまま読める。縁は密なデータから線を浮かせる役。
+ *     黒背景 … 芯は沈む。**縁が線の本体として読める**。
+ *   どちらでも縁は「明るい側」なので、白背景では背景色そのもの、
+ *   黒背景では「背景に載せる線の色」を使う。
+ * ★実色をここに書かず render/colormap.ts から取るのは、背景の選択肢が
+ *   増えたときに追える場所を1つに保つため（生の #fff を撒かない）。
+ */
+export function gateCasing(darkPlot: boolean): string {
+  return darkPlot ? backgroundInk("dark") : backgroundCss("light");
+}
 
 // ---------------------------------------------------------------------------
 // 作図ツールの共有状態（GateTree からも使う）
@@ -133,6 +161,28 @@ const TOOL_KEYS: Record<string, GateTool> = {
   e: "ellipse",
   q: "quadrant",
   i: "interval",
+};
+
+/** ツール名 → ショートカットキー（tooltip に出す）。TOOL_KEYS の逆引き。 */
+const TOOL_KEY_OF: Partial<Record<GateTool, string>> = Object.fromEntries(
+  Object.entries(TOOL_KEYS).map(([k, t]) => [t, k.toUpperCase()]),
+);
+
+/**
+ * ツールの図形。
+ * ★自前で SVG を描かず Icon.tsx に寄せる（16×16 グリッド・線幅 1.5・
+ *   端は丸め）。1つでも自作を混ぜると、線の太さと角の丸めが揃わずに
+ *   その1つだけ浮く。
+ * ★GateTree も同じツール列を持っているので export する。2箇所で別の絵を
+ *   選ぶと「同じ道具なのに違うアイコン」になる。
+ */
+export const TOOL_ICON: Record<GateTool, IconName> = {
+  select: "pointer",
+  rect: "rect",
+  polygon: "polygon",
+  ellipse: "ellipse",
+  quadrant: "quadrant",
+  interval: "range",
 };
 
 interface GateEditState {
@@ -944,6 +994,50 @@ export function handlesFor(geom: Geom, ax: Ax, ay: Ax): Handle[] {
   }
 }
 
+/**
+ * ポインタの形。実際の CSS カーソルは gates.css の
+ * `.plot-area[data-gate-cursor=...]` が持つ（値はその添字）。
+ */
+type GateCursor =
+  | "move"
+  | "grab"
+  | "grabbing"
+  | "copy"
+  | "ew"
+  | "ns"
+  | "nwse"
+  | "nesw"
+  | "crosshair";
+
+/**
+ * ハンドルの上のカーソル。
+ *
+ * ★id だけでは決まらない（区間ゲートの `lo`/`hi` は横にも縦にもある、
+ *   四分割の `vx` は「v」で始まるが頂点ではない）ので、必ず geom の種類と
+ *   組で見る。判定の順序を変えるときはそこに注意。
+ */
+function cursorForHandle(kind: Geom["k"], id: string): GateCursor {
+  if (id === "ctr") return "move";
+  if (id === "rot") return "grab"; // 回転専用のカーソルは CSS に無い
+  switch (kind) {
+    case "quad":
+      return id === "vx" ? "ew" : "ns";
+    case "rangeX":
+      return "ew";
+    case "rangeY":
+      return "ns";
+    case "ellipse":
+      return id === "ry" ? "ns" : "ew";
+    case "rect":
+      if (id === "c00" || id === "c11") return "nwse";
+      if (id === "c10" || id === "c01") return "nesw";
+      return id.startsWith("ex") ? "ew" : "ns";
+    case "poly":
+      // 中点は「クリックすると頂点が増える」。+ の付くカーソルでそれを示す。
+      return id.startsWith("m") ? "copy" : "move";
+  }
+}
+
 /** ハンドルのドラッグを反映する（px は画素、返り値は analysis space）。 */
 export function applyHandle(geom: Geom, id: string, p: Px, ax: Ax, ay: Ax): Geom {
   const vx = pxv(ax, p.x);
@@ -1146,6 +1240,7 @@ export default function GateLayer(props: GateLayerProps) {
   const compKey = useCompStore((s) => s.compKey);
   const plotGateId = useDisplayStore((s) => s.plot.gateId);
   const plotMode = useDisplayStore((s) => s.plot.mode);
+  const plotBackground = useDisplayStore((s) => s.plot.background);
   const samples = useSessionStore((s) => s.samples);
   const push = useUIStore((s) => s.push);
 
@@ -1196,6 +1291,14 @@ export default function GateLayer(props: GateLayerProps) {
   const [origin, setOrigin] = useState<Px>({ x: 0, y: 0 });
 
   const histMode = plotMode === "hist";
+
+  /**
+   * プロットの描画背景が黒か。
+   * ★PlotView の `darkPlot` と **同じ条件**（種別を問わず、背景の設定だけで
+   *   決まる）にしておく。ここだけずれると、縁の色が実際の背景と食い違って
+   *   輪郭もラベルも消える。
+   */
+  const darkPlot = plotBackground === "dark";
 
   const ax = useMemo(
     () => makeAx(xSpec, xDisplayRange, width, false),
@@ -2028,6 +2131,90 @@ export default function GateLayer(props: GateLayerProps) {
 
   // ドラッグ中の move / up は window で拾う（プロット外に出ても切れない）
 
+  // ------------------------------------------------------------------ カーソル
+  /** 掴めるものの上に居るときの形（ドラッグ中は下の dragCursor が勝つ）。 */
+  const [hoverCursor, setHoverCursor] = useState<GateCursor | null>(null);
+
+  /**
+   * ★ドラッグ中の形は `act` から決まる（当たり判定を走らせない）。
+   *   掴んだ瞬間の geom は `act.base` にあるので、辺・角の向きもそこから出る。
+   */
+  const dragCursor: GateCursor | null =
+    !act
+      ? null
+      : act.kind === "move"
+        ? "grabbing"
+        : act.kind === "handle"
+          ? cursorForHandle(act.base.k, act.handle)
+          : "crosshair";
+
+  useEffect(() => {
+    const el = gRef.current;
+    if (!el) return;
+    let raf = 0;
+    let last: MouseEvent | null = null;
+
+    const evaluate = () => {
+      raf = 0;
+      const ev = last;
+      if (!ev) return;
+      // 補正モード中は CompDragLayer が自分のカーソルを持つので触らない（排他）
+      if (useCompDragMode.getState().enabled) {
+        setHoverCursor(null);
+        return;
+      }
+      // ドラッグ中は dragCursor が決めるので、古いホバーを残さない
+      if (actRef.current) {
+        setHoverCursor(null);
+        return;
+      }
+      // 作図ツールを選んでいる間は PlotView の rect の crosshair がそのまま正しい
+      if (useGateEditStore.getState().tool !== "select") {
+        setHoverCursor(null);
+        return;
+      }
+      const p = clientToLocal(el, ev.clientX, ev.clientY);
+      if (!p || !inPlot(p)) {
+        setHoverCursor(null);
+        return;
+      }
+      // ★ハンドルは「選択中のゲートの分」だけなので安い。hitGate は
+      //   1ゲートずつ輪郭を写すので、rAF で1フレーム1回に間引く。
+      const h = hitHandle(p);
+      if (h) {
+        setHoverCursor(cursorForHandle(h.geom.k, h.handle));
+        return;
+      }
+      setHoverCursor(hitGate(p) ? "move" : null);
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      last = ev;
+      if (!raf) raf = requestAnimationFrame(evaluate);
+    };
+    window.addEventListener("mousemove", onMove, { passive: true });
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [inPlot, hitHandle, hitGate]);
+
+  /**
+   * ★カーソルは `.plot-area` の data 属性で渡す。SVG の描画物は
+   *   pointer-events:none なので自分にカーソルを持てず、最前面の当たり判定は
+   *   PlotView のズーム用 rect（inline で cursor:crosshair）だからである。
+   *   gates.css は **属性が立っている間だけ** その rect のカーソルを
+   *   継承に落とす。掴めるものの上とドラッグ中しか立てないので、
+   *   軸ラベルの cursor:pointer を奪わない。
+   */
+  useEffect(() => {
+    if (!areaEl) return;
+    const c = dragCursor ?? hoverCursor;
+    if (c) areaEl.setAttribute("data-gate-cursor", c);
+    else areaEl.removeAttribute("data-gate-cursor");
+    return () => areaEl.removeAttribute("data-gate-cursor");
+  }, [areaEl, dragCursor, hoverCursor]);
+
   // ------------------------------------------------------------------ キー操作
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -2169,6 +2356,20 @@ export default function GateLayer(props: GateLayerProps) {
 
   const countsHere = sampleId ? (counts[sampleId] ?? {}) : {};
 
+  /**
+   * 選択中のゲートが属する四分割グループ（無ければ null）。
+   *
+   * ★四分割は4枚で1つの十字。十字を引くのは crossOwners が決めた1枚だけなので、
+   *   「選ばれた1枚だけを強調」にすると、Q2 を選んだときに **Q2 のラベルだけ
+   *   太くなって肝心の十字は細いまま** になる。1枚選べば4枚とも選択中の
+   *   見た目にする（消すのも動かすのも4枚まとめて、という実際の挙動と揃う）。
+   * ★グループ印の無い四分割（旧データ・取込）は null 同士で一致させない。
+   */
+  const selQuadGroup = useMemo(() => {
+    const g = gates.find((x) => x.id === selectedGateId);
+    return g && g.type === "quadrant" ? gateGroup(g) : null;
+  }, [gates, selectedGateId]);
+
   const labelFor = (g: Gate): string => {
     const c = countsHere[g.id];
     if (!c) return g.name;
@@ -2178,23 +2379,57 @@ export default function GateLayer(props: GateLayerProps) {
   const renderGate = (d: Drawable) => {
     const geom = draftFor(d);
     const g = d.gate;
-    const sel = g.id === selectedGateId;
+    const sel =
+      g.id === selectedGateId ||
+      (geom.k === "quad" && !!selQuadGroup && gateGroup(g) === selQuadGroup);
     const color = gateColorOf(g, gates);
     const warn = mismatched.has(g.id);
-    const dim = !showAll || (g.parent ?? null) === (plotGateId ?? null) ? 1 : 0.45;
-    const sw = sel ? 2.2 : 1.5;
+    /**
+     * ★表示中の母集団の直下でないゲート（showAll）は大きく落とし、選択中でない
+     *   ゲートは軽く落とす。選択中の1枚だけが手前に立たないと、10枚あるときに
+     *   どれを編集しているのか分からない。
+     * ★掛け算にはしない（0.45 × 0.72 = 0.32 まで沈むと、縁を敷いても
+     *   黒背景で消える）。既に落ちているものは落とさず、下限で押さえる。
+     */
+    const dim = (() => {
+      const base = !showAll || (g.parent ?? null) === (plotGateId ?? null) ? 1 : 0.45;
+      return sel || !selectedGateId ? base : Math.min(base, 0.75);
+    })();
+    /** ★破線の優先順位（補正前 > 軸入れ替え）はここ1箇所で決める。 */
     const dash = warn ? "5 3" : d.swapped ? "2 3" : undefined;
+    /** 線幅・不透明度は gates.css（.gate-shape / .sel）が持つ。 */
+    const cls = sel ? "gate-shape sel" : "gate-shape";
     const nodes: ReactNode[] = [];
 
     if (geom.k === "quad") {
       const x = vpx(ax, geom.xs);
       const y = vpx(ay, geom.ys);
       // 十字は同じグループで1回だけ描く（担当は crossOwners が決める）
+      // ★縁2本を先に、芯2本を後に描く。交互に描くと、縦線の縁が横線の芯を
+      //   交点で消してしまう。
       if (crossOwners.has(g.id)) {
         nodes.push(
           <g key="cross">
-            <line x1={x} y1={0} x2={x} y2={height} stroke={color} strokeWidth={sw} strokeDasharray={dash} />
-            <line x1={0} y1={y} x2={width} y2={y} stroke={color} strokeWidth={sw} strokeDasharray={dash} />
+            <line className="gate-under" x1={x} y1={0} x2={x} y2={height} strokeDasharray={dash} />
+            <line className="gate-under" x1={0} y1={y} x2={width} y2={y} strokeDasharray={dash} />
+            <line
+              className="gate-core"
+              x1={x}
+              y1={0}
+              x2={x}
+              y2={height}
+              stroke={color}
+              strokeDasharray={dash}
+            />
+            <line
+              className="gate-core"
+              x1={0}
+              y1={y}
+              x2={width}
+              y2={y}
+              stroke={color}
+              strokeDasharray={dash}
+            />
           </g>,
         );
       }
@@ -2203,21 +2438,13 @@ export default function GateLayer(props: GateLayerProps) {
       const anchor = geom.q === "Q1" || geom.q === "Q3" ? "end" : "start";
       if (showLabels) {
         nodes.push(
-          <text
-            key="lab"
-            x={lx}
-            y={ly}
-            textAnchor={anchor}
-            fontSize={10.5}
-            fill={color}
-            style={{ paintOrder: "stroke", stroke: "#fff", strokeWidth: 3 }}
-          >
+          <text key="lab" className="gate-label" x={lx} y={ly} textAnchor={anchor} fill={color}>
             {labelFor(g)}
           </text>,
         );
       }
       return (
-        <g key={g.id} opacity={dim}>
+        <g key={g.id} className={cls} opacity={dim}>
           {nodes}
         </g>
       );
@@ -2230,37 +2457,42 @@ export default function GateLayer(props: GateLayerProps) {
       const p1 = Number.isFinite(geom.hi) ? vpx(a, geom.hi) : horiz ? width : 0;
       const lo = Math.min(p0, p1);
       const hi = Math.max(p0, p1);
+      /** 境界線の位置（縁 → 芯の2周分）。 */
+      const edge = (v: number) => ({
+        x1: horiz ? v : 0,
+        y1: horiz ? 0 : v,
+        x2: horiz ? v : width,
+        y2: horiz ? height : v,
+      });
       return (
-        <g key={g.id} opacity={dim}>
+        <g key={g.id} className={cls} opacity={dim}>
           <rect
+            className="gate-band"
             x={horiz ? lo : 0}
             y={horiz ? 0 : lo}
             width={horiz ? hi - lo : width}
             height={horiz ? height : hi - lo}
             fill={color}
-            fillOpacity={sel ? 0.1 : 0.05}
-            stroke="none"
           />
           {[lo, hi].map((v, i) => (
+            <line key={`u${i}`} className="gate-under" {...edge(v)} strokeDasharray={dash} />
+          ))}
+          {[lo, hi].map((v, i) => (
             <line
-              key={i}
-              x1={horiz ? v : 0}
-              y1={horiz ? 0 : v}
-              x2={horiz ? v : width}
-              y2={horiz ? height : v}
+              key={`c${i}`}
+              className="gate-core"
+              {...edge(v)}
               stroke={color}
-              strokeWidth={sw}
               strokeDasharray={dash}
             />
           ))}
           {showLabels && (
             <text
+              className="gate-label"
               x={horiz ? (lo + hi) / 2 : width / 2}
               y={horiz ? 12 : (lo + hi) / 2 - 4}
               textAnchor="middle"
-              fontSize={10.5}
               fill={color}
-              style={{ paintOrder: "stroke", stroke: "#fff", strokeWidth: 3 }}
             >
               {labelFor(g)}
             </text>
@@ -2277,25 +2509,19 @@ export default function GateLayer(props: GateLayerProps) {
     const lx = Math.min(...xs);
     const ly = Math.min(...ys);
 
+    const d2 = pathD(outline);
     return (
-      <g key={g.id} opacity={dim}>
-        <path
-          d={pathD(outline)}
-          fill={color}
-          fillOpacity={sel ? 0.08 : 0.03}
-          stroke={color}
-          strokeWidth={sw}
-          strokeDasharray={dash}
-          strokeLinejoin="round"
-        />
+      <g key={g.id} className={cls} opacity={dim}>
+        {/* 縁（明るい側）→ 芯（ゲート色）の2枚重ね。片方だけだと、
+            白/黒どちらかの描画背景で必ず消える。 */}
+        <path className="gate-under" d={d2} fill={color} strokeDasharray={dash} />
+        <path className="gate-core" d={d2} stroke={color} strokeDasharray={dash} />
         {showLabels && (
           <text
+            className="gate-label"
             x={Math.max(2, Math.min(lx, width - 4))}
             y={Math.max(11, ly - 4)}
-            fontSize={10.5}
             fill={color}
-            fontWeight={sel ? 700 : 500}
-            style={{ paintOrder: "stroke", stroke: "#fff", strokeWidth: 3 }}
           >
             {warn ? "⚠ " : ""}
             {labelFor(g)}
@@ -2311,35 +2537,52 @@ export default function GateLayer(props: GateLayerProps) {
     if (act && (act.kind === "drawBox" || act.kind === "drawPoly")) return null;
     const geom = draftFor(d);
     const color = gateColorOf(d.gate, gates);
+    /*
+     * ★下敷き（縁色の面）＋ 本体（縁色の塗り + ゲート色の枠）の2枚重ね。
+     *   下敷きが無いと、黒い描画背景ではゲート色の枠線しか残らず、密な
+     *   データの上でハンドルが消える。
+     * ★`mid` は「小さい丸で描く」印で、**頂点の挿入専用ではない**
+     *   （楕円の rot / ctr も mid）。中を抜いた丸にして角（■）と区別する。
+     */
     return handlesFor(geom, ax, ay).map((h) =>
       Number.isFinite(h.x) && Number.isFinite(h.y) ? (
         h.mid ? (
-          <circle
-            key={h.id}
-            cx={h.x}
-            cy={h.y}
-            r={MID_R}
-            fill="#fff"
-            stroke={color}
-            strokeWidth={1.2}
-            opacity={0.85}
-          />
+          <g key={h.id}>
+            <circle className="gate-handle-plate" cx={h.x} cy={h.y} r={MID_R + PLATE_PAD} />
+            <circle className="gate-handle mid" cx={h.x} cy={h.y} r={MID_R} stroke={color} />
+          </g>
         ) : (
-          <rect
-            key={h.id}
-            x={h.x - HANDLE_R}
-            y={h.y - HANDLE_R}
-            width={HANDLE_R * 2}
-            height={HANDLE_R * 2}
-            fill="#fff"
-            stroke={color}
-            strokeWidth={1.6}
-          />
+          <g key={h.id}>
+            <rect
+              className="gate-handle-plate"
+              x={h.x - HANDLE_R - PLATE_PAD}
+              y={h.y - HANDLE_R - PLATE_PAD}
+              width={(HANDLE_R + PLATE_PAD) * 2}
+              height={(HANDLE_R + PLATE_PAD) * 2}
+              rx={2}
+            />
+            <rect
+              className="gate-handle"
+              x={h.x - HANDLE_R}
+              y={h.y - HANDLE_R}
+              width={HANDLE_R * 2}
+              height={HANDLE_R * 2}
+              rx={1.5}
+              stroke={color}
+            />
+          </g>
         )
       ) : null,
     );
   };
 
+  /**
+   * 作図中のプレビュー。
+   * ★「まだゲートではない」ことが分かるように、破線・不透明度を落とし、
+   *   色はゲート色ではなく accent にする（gates.css の .gate-preview*）。
+   *   確定前のものにデータの色を与えると、既にあるゲートと見分けがつかない。
+   * ★ここも縁 → 芯の2枚重ね（白/黒どちらの描画背景でも見える）。
+   */
   const renderPreview = () => {
     if (!act) return null;
     if (act.kind === "drawBox") {
@@ -2347,44 +2590,29 @@ export default function GateLayer(props: GateLayerProps) {
       const y = Math.min(act.a.y, act.b.y);
       const w = Math.abs(act.b.x - act.a.x);
       const h = Math.abs(act.b.y - act.a.y);
+      const box = { x, y, width: w, height: h };
+      const ell = { cx: x + w / 2, cy: y + h / 2, rx: w / 2, ry: h / 2 };
       return act.tool === "rect" ? (
-        <rect
-          x={x}
-          y={y}
-          width={w}
-          height={h}
-          fill="rgba(31,78,121,0.10)"
-          stroke="#1f4e79"
-          strokeWidth={1.6}
-          strokeDasharray="5 3"
-        />
+        <g>
+          <rect className="gate-preview-under" {...box} />
+          <rect className="gate-preview" {...box} />
+        </g>
       ) : (
-        <ellipse
-          cx={x + w / 2}
-          cy={y + h / 2}
-          rx={w / 2}
-          ry={h / 2}
-          fill="rgba(31,78,121,0.10)"
-          stroke="#1f4e79"
-          strokeWidth={1.6}
-          strokeDasharray="5 3"
-        />
+        <g>
+          <ellipse className="gate-preview-under" {...ell} />
+          <ellipse className="gate-preview" {...ell} />
+        </g>
       );
     }
     if (act.kind === "drawInterval") {
       const lo = Math.min(act.a, act.b);
       const hi = Math.max(act.a, act.b);
+      const band = { x: lo, y: 0, width: hi - lo, height };
       return (
-        <rect
-          x={lo}
-          y={0}
-          width={hi - lo}
-          height={height}
-          fill="rgba(31,78,121,0.10)"
-          stroke="#1f4e79"
-          strokeWidth={1.6}
-          strokeDasharray="5 3"
-        />
+        <g>
+          <rect className="gate-preview-under" {...band} />
+          <rect className="gate-preview" {...band} />
+        </g>
       );
     }
     if (act.kind === "drawPoly") {
@@ -2394,23 +2622,16 @@ export default function GateLayer(props: GateLayerProps) {
         pts.slice(1).map((p) => `L ${p.x} ${p.y}`).join(" ");
       return (
         <g>
-          <path
-            d={`${d} Z`}
-            fill="rgba(31,78,121,0.08)"
-            stroke="#1f4e79"
-            strokeWidth={1.6}
-            strokeDasharray="5 3"
-          />
+          <path className="gate-preview-under" d={`${d} Z`} />
+          <path className="gate-preview" d={`${d} Z`} />
           {act.pts.map((p, i) => (
-            <rect
+            // ★最初の点は「ここをクリックすると閉じる」目標なので、塗って大きくする。
+            <circle
               key={i}
-              x={p.x - 3}
-              y={p.y - 3}
-              width={6}
-              height={6}
-              fill={i === 0 ? "#1f4e79" : "#fff"}
-              stroke="#1f4e79"
-              strokeWidth={1.4}
+              className={i === 0 ? "gate-preview-pt first" : "gate-preview-pt"}
+              cx={p.x}
+              cy={p.y}
+              r={i === 0 ? 4 : 3}
             />
           ))}
         </g>
@@ -2420,12 +2641,20 @@ export default function GateLayer(props: GateLayerProps) {
   };
 
   // ------------------------------------------------------------ ツールパレット
+  /** いま線を引いている途中か（作図中だけツールを塗って知らせる）。 */
+  const drawing =
+    !!act &&
+    (act.kind === "drawBox" || act.kind === "drawPoly" || act.kind === "drawInterval");
+
   const toolbar =
     host &&
     createPortal(
       <div
         ref={toolbarRef}
         className={inSlot ? "gate-toolbar gate-callout" : "gate-toolbar"}
+        /* ★見た目（面・枠・影・寸法）は gates.css。ここに書くのは
+             **実測して決まる位置**だけ。色を inline で持つと、テーマを
+             切り替えたときにパレットだけ白いままになる。 */
         style={
           inSlot
             ? {
@@ -2434,10 +2663,6 @@ export default function GateLayer(props: GateLayerProps) {
                 //   隣のタイルにかかる。
                 marginLeft: Math.max(0, origin.x - 9),
                 maxWidth: `calc(100% - ${Math.max(0, origin.x - 9)}px)`,
-                display: "flex",
-                flexWrap: "wrap",
-                alignItems: "center",
-                gap: 6,
                 pointerEvents: "auto",
               }
             : {
@@ -2445,36 +2670,26 @@ export default function GateLayer(props: GateLayerProps) {
                 left: origin.x + 6,
                 top: origin.y + 6,
                 zIndex: 4,
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-                alignItems: "flex-start",
                 pointerEvents: "auto",
               }
         }
       >
-        <div
-          title={TOOL_HINTS.select}
-          style={{
-            display: "flex",
-            // 小さいタイルではボタン列も折り返せるようにする（はみ出し防止）
-            flexWrap: inSlot ? "wrap" : "nowrap",
-            rowGap: 3,
-            gap: 2,
-            padding: inSlot ? 0 : 3,
-            borderRadius: 5,
-            // 吹き出しの中では外枠が二重になるので内側の枠は出さない
-            border: inSlot ? "none" : "1px solid #d9dcdf",
-            background: inSlot ? "transparent" : "rgba(255,255,255,0.92)",
-            boxShadow: inSlot ? "none" : "0 1px 3px rgba(0,0,0,0.08)",
-          }}
-        >
+        {/* ★構造を変えるときは LayoutView.tsx の注入CSSを見ること。あちらは
+             タイル用に「.gate-toolbar の最初の子の div」「その直下の span」
+             「label」を名指しで詰める/隠す !important を持っている。
+             狭いタイルの収まりは gates.css の .plotview.compact 側だけで
+             完結させてあるので、あの上書きが外れても破綻はしない。 */}
+        <div className="gate-row" data-drawing={drawing ? "1" : undefined}>
           {/*
             ★モードの切り替え（ゲート作図 ⇄ 補正ドラッグ）。
               同じ場所に置いて「いまどちらか」を1目で分かるようにする。
+            ★作図ツールの**外**に置き、ON のときは accent ではなく警戒色にする
+              （ON の間は作図が止まるので、7つ目のツールに見えてはいけない）。
           */}
           <button
             type="button"
+            className="gate-mode sm"
+            aria-pressed={compDrag}
             onClick={() => {
               cancel();
               toggleCompDrag();
@@ -2484,101 +2699,76 @@ export default function GateLayer(props: GateLayerProps) {
                 ? "補正モードを抜けて通常操作（ゲート作図）に戻る（Esc）"
                 : "補正モード: 対角線の右下を縦ドラッグ = S[X→Y]、左上を横ドラッグ = S[Y→X]（ゲート作図は止まる）"
             }
-            style={{
-              padding: "2px 8px",
-              fontSize: 11.5,
-              fontWeight: 700,
-              border: "1px solid " + (compDrag ? "#b3462f" : "#d9dcdf"),
-              borderRadius: 4,
-              background: compDrag ? "#b3462f" : "#fff",
-              color: compDrag ? "#fff" : "#1c1f22",
-              cursor: "pointer",
-            }}
           >
-            {compDrag ? "◧ 補正モード ON" : "◧ 補正モード"}
+            <Icon name="comp" />
+            {/* ★狭いタイルでは gates.css がこの語を隠してアイコンだけにする。 */}
+            <span className="gate-mode-text">{compDrag ? "補正モード ON" : "補正モード"}</span>
           </button>
-          <span style={{ width: 1, background: "#e3e6e8", margin: "0 3px" }} />
-          {(Object.keys(TOOL_LABELS) as GateTool[]).map((t) => {
-            const disabled =
-              compDrag ||
-              (!xChannel && t !== "select") ||
-              (histMode && (t === "rect" || t === "ellipse" || t === "quadrant" || t === "polygon"));
-            return (
-              <button
-                key={t}
-                type="button"
-                disabled={disabled}
-                title={`${TOOL_LABELS[t]}（${Object.entries(TOOL_KEYS).find(([, v]) => v === t)?.[0].toUpperCase()}）`}
-                onClick={() => {
-                  cancel();
-                  setTool(t);
-                }}
-                style={{
-                  padding: "2px 7px",
-                  fontSize: 11.5,
-                  // ★補正モード中は「選択中のツール」も色を落とす（今は効かないため）
-                  border:
-                    "1px solid " + (tool === t && !compDrag ? "#1f4e79" : "#d9dcdf"),
-                  borderRadius: 4,
-                  background: tool === t && !compDrag ? "#1f4e79" : "#fff",
-                  color:
-                    tool === t && !compDrag
-                      ? "#fff"
-                      : disabled
-                        ? "#b0b4b8"
-                        : "#1c1f22",
-                  cursor: disabled ? "default" : "pointer",
-                }}
-              >
-                {TOOL_LABELS[t]}
-              </button>
-            );
-          })}
-          <span style={{ width: 1, background: "#e3e6e8", margin: "0 3px" }} />
-          <label
-            style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 11 }}
-            title="表示中の母集団の直下だけでなく全ゲートを描く"
-          >
-            <input
-              type="checkbox"
-              checked={showAll}
-              onChange={(e) => setShowAll(e.target.checked)}
-            />
-            全ゲート
-          </label>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 11 }}>
-            <input
-              type="checkbox"
-              checked={showLabels}
-              onChange={(e) => setShowLabels(e.target.checked)}
-            />
-            ラベル
-          </label>
+          <span className="sep" />
+          {/*
+            作図ツールは択一なので隙間なく連結する（.btn-group）。
+            ★説明書きは画面に出さない（要望: 表示領域を食うため）。
+              ラベルと操作方法は title に全部入れてあるので、そこから読む。
+          */}
+          <div className="btn-group">
+            {(Object.keys(TOOL_LABELS) as GateTool[]).map((t) => {
+              const disabled =
+                compDrag ||
+                (!xChannel && t !== "select") ||
+                (histMode &&
+                  (t === "rect" || t === "ellipse" || t === "quadrant" || t === "polygon"));
+              const key = TOOL_KEY_OF[t];
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  className="gate-tool sm icon"
+                  disabled={disabled}
+                  // ★補正モード中は「選択中のツール」も押した見た目にしない（効かないため）
+                  aria-pressed={tool === t && !compDrag}
+                  aria-label={TOOL_LABELS[t]}
+                  title={`${TOOL_LABELS[t]}${key ? `（${key}）` : ""}\n${TOOL_HINTS[t]}`}
+                  onClick={() => {
+                    cancel();
+                    setTool(t);
+                  }}
+                >
+                  <Icon name={TOOL_ICON[t]} />
+                </button>
+              );
+            })}
+          </div>
+          <span className="sep" />
+          <div className="gate-opts">
+            <label className="chk" title="表示中の母集団の直下だけでなく全ゲートを描く">
+              <input
+                type="checkbox"
+                checked={showAll}
+                onChange={(e) => setShowAll(e.target.checked)}
+              />
+              全ゲート
+            </label>
+            <label className="chk" title="ゲート名と件数をプロットの上に出す">
+              <input
+                type="checkbox"
+                checked={showLabels}
+                onChange={(e) => setShowLabels(e.target.checked)}
+              />
+              ラベル
+            </label>
+          </div>
         </div>
-        {/*
-          ヒントは常時出さない。選択ツールで何もしていないときは場所の無駄なので、
-          作図中か、選択以外のツールを選んでいる間だけ出す（選択ツールの説明は
-          パレットの title で読める）。
-          ★**補正モード中は1文字も出さない**（要望: 説明書きは一切不要、
-            表示スペースが狭くなるため）。どちらの係数が効くかは
-            CompDragLayer のカーソルの形と基準線の向きで示す。
-        */}
-        {/* ★ツールの説明書きは出さない（要望）。表示領域を食うため。
-            操作は tooltip（title 属性）に残してある。 */}
         {mismatched.size > 0 && (
           <div
-            style={{
-              fontSize: 10.5,
-              color: "#b26a00",
-              background: "#fff9ee",
-              border: "1px solid #ecc98a",
-              borderRadius: 4,
-              padding: "2px 6px",
-              maxWidth: Math.max(160, width - 20),
-            }}
+            className="gate-warn"
+            style={{ maxWidth: Math.max(160, width - 20) }}
             title="補正行列を変えると analysis space が変わるのでゲートは正当に動きます（§3.1）。引き直すか、元の行列に戻してください。"
           >
-            ⚠ {mismatched.size} 個のゲートは補正前の設定で引かれています
+            <Icon name="warning" size={12} />
+            {mismatched.size}
+            {/* ★狭いタイルでは gates.css がこの文を隠す（件数だけ残る）。
+                 段の高さは先に確保されているので、2行目を伸ばせない。 */}
+            <span className="gate-warn-text">個のゲートは補正前の設定で引かれています</span>
           </div>
         )}
       </div>,
@@ -2591,14 +2781,18 @@ export default function GateLayer(props: GateLayerProps) {
    *   小さいタイルでは入りきらないし、データの上に被る。
    * ★画面の右端・下端では向きを反転させてはみ出さないようにする。
    */
-  const MENU_W = 176;
-  const MENU_H = 150;
+  const MENU_W = 200;
+  const MENU_H = 168;
+  /** どのゲートに対する操作かを見せるための色の点。 */
+  const menuGate = menu ? (gates.find((g) => g.id === menu.gateId) ?? null) : null;
   const drillMenu =
     menu &&
     createPortal(
       <div
         ref={menuRef}
-        className="gate-menu"
+        /* ★見た目は base.css の .menu（面・影・角丸・出入り）。ここは
+             画面端で反転させる**位置の計算**だけを持つ。 */
+        className="menu gate-menu"
         role="menu"
         style={{
           position: "fixed",
@@ -2610,57 +2804,43 @@ export default function GateLayer(props: GateLayerProps) {
             menu.y + MENU_H > window.innerHeight
               ? Math.max(4, menu.y - MENU_H)
               : menu.y,
-          zIndex: 60,
           minWidth: MENU_W,
-          background: "#fff",
-          border: "1px solid #cfd4d8",
-          borderRadius: 6,
-          boxShadow: "0 4px 14px rgba(0,0,0,0.16)",
-          padding: 4,
-          userSelect: "none",
         }}
       >
-        <div
-          style={{
-            padding: "3px 8px 5px",
-            fontSize: 11,
-            color: "#6b7075",
-            borderBottom: "1px solid #eceff1",
-            marginBottom: 3,
-          }}
-        >
-          <b style={{ color: "#1c1f22" }}>{menu.name}</b> の中を開く
+        {/* ★どのゲートに対する操作かを必ず見せる。掘り下げは「右クリックした
+             場所の内側で一番小さいゲート」を選ぶので、狙ったものと違うことが
+             ある（入れ子の母集団）。名前を出さないと、開いてから気づく。 */}
+        <div className="gate-menu-head">
+          <span
+            className="dot"
+            /* ★ゲート色はデータの色なので、ここだけは inline で入れる。 */
+            style={menuGate ? { background: gateColorOf(menuGate, gates) } : undefined}
+          />
+          <span>
+            <b>{menu.name}</b>
+            の中を開く
+          </span>
         </div>
         {(
           [
-            ["dot", "散布（Dot）"],
-            ["density", "密度（Density）"],
-            ["contour", "等高線（Contour）"],
-            ["hist", "ヒストグラム"],
-          ] as [PlotMode, string][]
-        ).map(([m, label]) => (
+            ["dot", "散布（Dot）", "dots"],
+            ["density", "密度（Density）", "density"],
+            ["contour", "等高線（Contour）", "contour"],
+            ["hist", "ヒストグラム", "histogram"],
+          ] as [PlotMode, string, IconName][]
+        ).map(([m, label, icon]) => (
           <button
             key={m}
             type="button"
+            className="menu-item"
             role="menuitem"
             onClick={() => {
               const g = menu;
               setMenu(null);
               drillDownRef.current(g.gateId, m);
             }}
-            style={{
-              display: "block",
-              width: "100%",
-              textAlign: "left",
-              border: "none",
-              background: "transparent",
-              padding: "5px 8px",
-              borderRadius: 4,
-              fontSize: 12.5,
-            }}
-            onMouseEnter={(e) => (e.currentTarget.style.background = "#eef2f6")}
-            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
           >
+            <Icon name={icon} />
             {label}
           </button>
         ))}
@@ -2671,7 +2851,14 @@ export default function GateLayer(props: GateLayerProps) {
   return (
     <>
       {/* 描画物は全て pointer-events:none。入力は window の capture で拾う。 */}
-      <g ref={gRef} className="gate-layer" pointerEvents="none">
+      <g
+        ref={gRef}
+        className="gate-layer"
+        pointerEvents="none"
+        /* ★縁の色をこの層の全要素へ流す。実色は描画背景（ユーザー設定）で
+             決まるので CSS には書けない（gateCasing を見よ）。 */
+        style={{ "--gate-casing": gateCasing(darkPlot) } as CSSProperties}
+      >
         <defs>
           <clipPath id={clipId}>
             <rect x={-2} y={-2} width={width + 4} height={height + 4} />

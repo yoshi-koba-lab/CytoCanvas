@@ -1,0 +1,789 @@
+/* =============================================================================
+   CytoCanvas — モーダル / プロジェクトバー / 場所ピッカー
+   =============================================================================
+   ★ここも色・影・所要時間は styles/tokens.css だけから取る。生の 16 進数を
+     1つ書いた時点でテーマ切替は壊れる（以前は #fff / #17456c / #fff9ee が
+     このファイルに直書きされていて、暗いテーマで白い箱が残った）。
+   ★階層は **面の高さ**（--surface-1 → -2 → -3）と影で作る。濃い1px罫線で
+     区切ると、それだけで90年代の見た目になる。線は面の継ぎ目にだけ引く。
+   ★動かすのは translate / scale / rotate の**個別プロパティ**。transform で
+     書くと、transform で位置決めしている要素（浮かせたピッカー・回転ラベル）
+     が出現アニメの間だけ別の場所に飛ぶ。
+   ★ここに入っている3領域は「同じ操作の3段階」なので1ファイルにまとめている:
+     ツールバー（プロジェクトバー）→ ダイアログ（保存）→ その中のピッカー。
+   ========================================================================== */
+
+/* =============================================================================
+   1. モーダルの器
+   ★.modal-back / .modal / .modal-head / .modal-body / .modal-foot /
+     .modal-row / .modal-label / .modal-note / .modal-warn は**共通の器**。
+     他のダイアログを足すときもこの並びをそのまま使えるようにしてある。
+   ========================================================================== */
+.modal-back {
+  position: fixed;
+  inset: 0;
+  /* ★通知バー（--z-overlay = 40）より上。保存中は背景クリックで閉じない
+     （閉じる判定は SaveDialog 側。ここは見た目だけ）。 */
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-8);
+  /* ★暗幕はテーマごとの --scrim。明るいテーマでも「沈む」色にしてある
+     （地の色から作ると、明るいテーマではすりガラスになるだけで沈まない）。 */
+  background: var(--scrim);
+  /* 後ろの密度プロットが少しボケると、焦点が手前のダイアログへ移る。
+     強くぼかすと合成が重くなるので 3px で止める。 */
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  animation: modal-back-in var(--t-base) var(--ease);
+}
+
+.modal {
+  /* 器は .card（base.css）。ここでは**モーダル固有の差分だけ**書く。 */
+  display: flex;
+  flex-direction: column;
+  width: min(600px, 100%);
+  max-height: min(90vh, 720px);
+  /* ★スクロールさせるのは .modal-body **だけ**。ここで overflow:auto に
+     すると、見出しと footer まで一緒に流れて「保存」ボタンが画面外へ消える。
+     ★ただし中のピッカーは相変わらず浮かせられない（スクロール容器に切られる）。
+     §4 の .pp-pop の注記を参照。 */
+  overflow: hidden;
+  border-color: var(--line-strong);
+  border-radius: var(--r-xl);
+  box-shadow: var(--ring), var(--shadow-lg);
+  animation: modal-in var(--t-base) var(--ease);
+}
+
+/* 出入りは「浮かび上がる」だけ。回転や大きな移動は装置UIには合わない。
+   ★所要時間はトークン。動きを減らす設定では tokens が 0ms にするので、
+     ここに @media を重ねる必要はない。 */
+@keyframes modal-back-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes modal-in {
+  from { opacity: 0; translate: 0 8px; scale: 0.985; }
+  to   { opacity: 1; translate: none; scale: none; }
+}
+
+.modal-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-5) var(--sp-5) var(--sp-5) var(--sp-6);
+  /* 見出しは一段持ち上げて body と地の色で分ける（罫線を足さない）。 */
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+}
+.modal-head > svg {
+  flex: none;
+  color: var(--text-3);
+}
+.modal-head h3 {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-lg);
+}
+
+.modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+  padding: var(--sp-6);
+}
+
+.modal-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+.modal-row input[type="text"] {
+  width: 100%;
+}
+
+/* 旧名。.eyebrow と同じ見た目にしておく（他のダイアログが使っていても崩れない）。 */
+.modal-label {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semi);
+  letter-spacing: var(--ls-caps);
+}
+
+.modal-note {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+}
+.modal-note code {
+  color: var(--text);
+}
+
+/* 警告。枠線ではなく**色の付いた面**で出す。
+   ★半透明の --warn-bg ではなく不透明の --warn-surface を使う。帯は面として
+     独立させたいので、下の面の色が透けて濃さが変わると帯に見えなくなる。 */
+.modal-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--warn-surface);
+  color: var(--warn);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+}
+.modal-warn > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.modal-warn code {
+  color: inherit;
+}
+
+.modal-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-4);
+  padding: var(--sp-5) var(--sp-6);
+  background: var(--surface-2);
+  border-top: 1px solid var(--line);
+}
+/* ★「なぜ押せないか」は主ボタンの**すぐ隣**に置く。別の場所に書くと、
+   無効なボタンを見てから理由を探す動きになる。 */
+.modal-foot-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-right: auto;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-tight);
+}
+
+/* =============================================================================
+   2. 保存ダイアログ（components/SaveDialog.tsx）固有
+   ========================================================================== */
+
+/* 出来上がるパス。★省略せずに**全部見せる**（折り返す）。畳むと、どの
+   フォルダに書くのか確かめられない ＝ 相対パス事故の再発につながる。 */
+.sv-path {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+  box-shadow: var(--ring);
+}
+.sv-path > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+.sv-path-val {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+/* ファイル名だけ地の文字色＋太字にして、フォルダと視覚的に切る。 */
+.sv-path-base {
+  color: var(--text);
+  font-weight: var(--fw-semi);
+}
+.sv-path-why {
+  display: block;
+  margin-top: var(--sp-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+}
+
+/* 埋め込む / 埋め込まない の二択。★片方だけ見せると選べない（桁が変わる）。
+   両方を**並べて**、サイズと引き換えに何を失うかをその場に書く。 */
+.sv-opts {
+  display: grid;
+  /* ダイアログ幅は min(600px,100%) なので、狭い窓では自動で縦に積む。 */
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--sp-4);
+}
+.sv-opt {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-5);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition:
+    background var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease);
+}
+.sv-opt:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+.sv-opt.on {
+  background: var(--accent-bg);
+  border-color: var(--accent-dim);
+}
+/* 選べない選択肢。★面を暗く落とさない。落とすと「なぜ選べないか」の
+   一行まで読めなくなる（外れた USB の表示と同じ考え方。§4 参照）。 */
+.sv-opt.off {
+  cursor: not-allowed;
+  background: var(--surface-2);
+  border-style: dashed;
+}
+.sv-opt.off:hover {
+  background: var(--surface-2);
+  border-color: var(--line);
+}
+.sv-opt.off .sv-opt-head,
+.sv-opt.off .sv-opt-size {
+  color: var(--text-3);
+}
+
+.sv-opt-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semi);
+}
+/* 見積りは**この画面で一番読む数字**。等幅・大きめにして、2つを桁で比べられる。 */
+.sv-opt-size {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: var(--control-h-sm);
+  font-family: var(--font-mono);
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semi);
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+.sv-opt.on .sv-opt-size {
+  color: var(--accent);
+}
+/* ★中身は必ず「アイコン＋1つの span」にする。flex の中に素のテキストを
+   直接置くと、文と <code> が**別々の flex item**に切られて、細い柱のように
+   縦に割れる（埋め込み未対応の一文で実際に割れた）。 */
+.sv-opt-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+}
+.sv-opt-note > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.sv-opt-note > span {
+  min-width: 0;
+  /* エンドポイント名のような長い1語で枠を押し広げない。 */
+  overflow-wrap: anywhere;
+}
+/* いま選んでいる側の副作用（元ファイルが要る／未対応）は色を上げる。 */
+.sv-opt-note.live {
+  color: var(--warn);
+}
+.sv-opt-meta {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+}
+
+/* 見積りの帯。選んだ設定の結果を1つの大きな数字で出す。 */
+.sv-est {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-6);
+  padding: var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+  box-shadow: var(--ring);
+}
+.sv-est-main {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.sv-est-size {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  /* 見積り中の spinner と数字で高さが変わらないように下駄を履かせる。 */
+  min-height: var(--control-h);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xl);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-tight);
+  color: var(--text);
+}
+.sv-est-side {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.sv-est-src {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+}
+/* 両方の数字（選ばなかった側も残す）。 */
+.sv-est-both {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+}
+
+/* =============================================================================
+   3. プロジェクトバー（components/ProjectBar.tsx）
+   ★ヘッダ直下の「装置のフロントパネル」。ボタンとリンクの棒読みではなく、
+     ラベル付きのグループが3つ並んだツールバーにする。
+   ★汎用の .panel-actions（base.css）と併用する。縦並び・面はここが持つ
+     （複合セレクタにして、base 側の変更に負けないようにしてある）。
+   ========================================================================== */
+.panel-actions.pjb {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+  /* ★ヘッダ（.topbar）と**同じ面**に載せる。ヘッダは position:relative で
+     影をこのバーに落としているので、同色にすると2枚で1つの「装置の面」に
+     見える。
+     ★下辺の線は base.css の .panel-actions（--line-faint）のまま。ここで
+     --line に強めると、上（ヘッダの --line-faint）より下の線が濃くなり、
+     バーが下の作業領域の一部に見える＝帯が2本並んで見える。 */
+  background: var(--surface-1);
+}
+
+/* 常に出ている1行目 ＝ 開閉と「いま何を開いているか」。 */
+.pjb-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  min-width: 0;
+}
+.pjb-toggle {
+  flex: none;
+  gap: var(--sp-3);
+  color: var(--text);
+  font-weight: var(--fw-semi);
+}
+.pjb-toggle > svg {
+  color: var(--text-3);
+  transition: rotate var(--t-fast) var(--ease);
+}
+/* 開いているかは**印を回して**示す（▸/▾ の文字を差し替えると位置が跳ねる）。 */
+.pjb-toggle[aria-expanded="true"] > svg {
+  rotate: 90deg;
+}
+
+/* ★畳んでいても「何を開いているか」は消さない。畳んだバーが機能名の羅列
+   （.Experiment 取込 / 保存・読込 / 書き出し）だけだと、状態が分からない。 */
+.pjb-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+}
+.pjb-ws {
+  font-size: var(--fs-xs);
+  color: var(--text);
+}
+.pjb-ws.none {
+  color: var(--text-3);
+}
+
+.pjb-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+/* グループは**面で囲む**（縦罫線で区切らない）。 */
+.pjb-group {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  min-width: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  box-shadow: var(--ring);
+}
+/* 入力欄やピッカーを持つグループだけ伸ばす。書き出しは中身の幅で止める。 */
+.pjb-group.pjb-wide {
+  flex: 1 1 380px;
+}
+.pjb-label {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.pjb-label > svg {
+  color: var(--text-3);
+}
+/* パスは等幅。フォルダ名の似た階層を見分けるのに効く。 */
+.pjb-exp {
+  flex: 1 1 200px;
+  min-width: 140px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+/* ★ツールバーの中だけ、ピッカーを**浮かせる**（開閉でバーの高さが変わると
+   下の作業領域がガタつく）。
+   ★必ず子セレクタで書くこと。子孫セレクタだと保存ダイアログの中の
+     ピッカーにも掛かり、スクロール容器（.modal-body）に切られて一覧が
+     見えなくなる。ここは overflow を切っている祖先が無いので浮かせられる。 */
+.pjb-group > .pathpicker {
+  position: relative;
+  flex: 1 1 260px;
+  min-width: 180px;
+}
+.pjb-group > .pathpicker > .pp-pop {
+  position: absolute;
+  top: calc(100% + var(--sp-2));
+  left: 0;
+  min-width: 360px;
+  max-width: 560px;
+  z-index: var(--z-menu);
+}
+
+/* =============================================================================
+   4. 場所ピッカー（components/PathPicker.tsx）
+   パスの手打ちをやめてプルダウンで選ぶ。
+   ★ドロップダウンは既定では浮かせず**その場で開く**。保存ダイアログの
+     スクロール容器（.modal-body）の中で切れないため。浮かせるのは §3 の
+     ツールバーの中だけ。
+   ========================================================================== */
+.pathpicker {
+  min-width: 0;
+  /* ★flex-basis を px で書かない。縦並び（.modal-body は flex column）に置くと
+     260px が「高さ」の初期値になって、field と一覧の間に空白が空く。
+     横並びのツールバーでの伸縮は §3 側で指定する。 */
+  flex: 1 1 auto;
+}
+.pp-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+/* 選んだ場所を出すボタン。素の button（base.css）の上に最小の差分だけ。
+   ★base の button は justify-content:center なので、必ず左寄せに戻す。 */
+.pp-field {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: var(--sp-4);
+  padding: 0 var(--sp-3) 0 var(--sp-4);
+  background: var(--surface-1);
+  font-weight: var(--fw-normal);
+  text-align: left;
+}
+.pp-field > svg:first-child {
+  flex: none;
+  color: var(--text-3);
+}
+/* パスの省略は .truncate-left（base.css）に任せる。
+   ★**内側の span ごしに**使うこと。素のテキストに direction:rtl を掛けると
+     先頭の / が末尾に回って嘘のパスに見える。頭を畳むのは shortPath() が
+     `…/親/末尾` にするのが主で、これは溢れたときの保険。 */
+.pp-val {
+  flex: 1 1 auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text);
+}
+.pp-val.pp-empty {
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+.pp-caret {
+  flex: none;
+  display: inline-flex;
+  color: var(--text-3);
+  transition: rotate var(--t-fast) var(--ease);
+}
+.pp-caret.on {
+  rotate: 180deg;
+}
+.pp-name {
+  flex: 0 1 180px;
+  min-width: 100px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.pp-pop {
+  margin-top: var(--sp-2);
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-lg);
+  animation: pp-in var(--t-fast) var(--ease);
+}
+@keyframes pp-in {
+  from { opacity: 0; translate: 0 -4px; }
+  to   { opacity: 1; translate: none; }
+}
+
+.pp-head {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  background: var(--surface-3);
+  border-bottom: 1px solid var(--line);
+}
+.pp-mini {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* パンくず。★等幅で、いまいる階層（最後）は必ず読める太さにする。
+   ★**折り返す**。横スクロールにすると、いまいる階層（右端）が容器に切られて
+     `Specimen_` のように途中で断ち切られる（省略記号すら出ない）。深い階層で
+     見出しが2行になるのは許容する——全部押せることの方が大事。
+   ★このアプリのパスは /Volumes/USB名/日付フォルダ/Specimen_00x と深い。 */
+.pp-crumbs {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
+}
+.pp-crumb {
+  /* ★base の button は inline-flex・中央寄せ・固定高なので、1行の文字列を
+     省略記号で切るために block へ戻す（inline-flex では ellipsis が効かない）。 */
+  display: block;
+  flex: 0 0 auto;
+  max-width: 140px;
+  height: var(--control-h-xs);
+  padding: 0 var(--sp-3);
+  border: none;
+  border-radius: var(--r-xs);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-normal);
+  line-height: var(--control-h-xs);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pp-crumb:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.pp-crumb:active:not(:disabled) {
+  translate: none;
+}
+/* いまいる場所は縮めない・リンク色にしない（押す先ではなく現在地）。 */
+.pp-crumb:last-child {
+  color: var(--text);
+  font-weight: var(--fw-medium);
+}
+/* 区切りの `/`。1つめの階層は crumbs() が `/` を出しているので3つめから。 */
+.pp-crumb:nth-child(n + 3)::before {
+  content: "/";
+  margin-right: var(--sp-2);
+  color: var(--text-3);
+}
+
+/* 失敗と注意は別の帯にする。
+   ★「件数が多いので途中まで…」は**失敗ではない**。赤で出すと USB が壊れた
+     ように見える（実際に読めている）。 */
+.pp-err,
+.pp-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+  border-bottom: 1px solid var(--line);
+}
+.pp-err > svg,
+.pp-note > svg {
+  flex: none;
+  margin-top: 2px;
+}
+/* ★不透明の面を使う。ツールバーの中ではこの一覧がプロットの上に浮くので、
+   半透明だと帯の下に密度プロットが透けて、文字が読めなくなる。 */
+.pp-err {
+  background: var(--err-surface);
+  color: var(--err);
+}
+.pp-note {
+  background: var(--warn-surface);
+  color: var(--warn);
+}
+
+/* 手打ちモード。★「別のモードに入った」と分かる面にする。USB のパスを
+   貼る運用を残すための入口で、既定の操作ではない。 */
+.pp-manual {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-5);
+  background: var(--accent-bg);
+  border-bottom: 1px solid var(--line);
+}
+.pp-manual-row {
+  display: flex;
+  gap: var(--sp-3);
+}
+.pp-manual input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.pp-manual-hint {
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+}
+
+.pp-list {
+  max-height: 260px;
+  overflow: auto;
+  padding: var(--sp-2);
+}
+.pp-group {
+  padding: var(--sp-4) var(--sp-3) var(--sp-2);
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semi);
+  letter-spacing: var(--ls-caps);
+}
+/* 一覧の1行。★base の button（固定高・中央寄せ・枠あり）を行として作り直す。
+   高さは auto ＋ min-height にしておく（名前が長くてバッジが付いても切れない）。 */
+.pp-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--sp-4);
+  width: 100%;
+  height: auto;
+  min-height: var(--control-h);
+  padding: var(--sp-1) var(--sp-3);
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-normal);
+  text-align: left;
+}
+.pp-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+/* 行は沈ませない（一覧の中で1pxずれると読みにくい）。 */
+.pp-item:active:not(:disabled) {
+  background: var(--surface-active);
+  translate: none;
+}
+/* いま選んでいる場所・ファイル。開き直したときに「どれだったか」が分かる。 */
+.pp-item[data-sel="true"] {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.pp-item[data-sel="true"] .pp-ico {
+  color: var(--accent);
+}
+/* ★外れている USB などは押せないが、**理由は読める明るさで残す**。
+   base の button:disabled（opacity .42）に任せると、その一行まで潰れて
+   「なぜ押せないか」が読めない。 */
+.pp-item:disabled {
+  opacity: 1;
+  color: var(--text-3);
+  cursor: not-allowed;
+}
+.pp-item:disabled .pp-nm {
+  text-decoration: line-through;
+}
+/* 理由のバッジは縮めない（縮むと「見つ…」になって意味が消える）。 */
+.pp-item > .badge {
+  flex: none;
+}
+.pp-ico {
+  flex: none;
+  display: inline-flex;
+  color: var(--text-3);
+}
+.pp-nm {
+  flex: 0 1 auto;
+}
+.pp-sub {
+  flex: 1 1 auto;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+}
+.pp-empty-msg {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-5) var(--sp-4);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.pp-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-3);
+  background: var(--surface-3);
+  border-top: 1px solid var(--line);
+}
+/* いまいるフォルダ。等幅で、頭は shortPath() が畳む（`…/親/末尾`）。
+   溢れた分は .truncate-left（内側の span ごし）が左から削る。 */
+.pp-foot-path {
+  flex: 1 1 auto;
+  padding-left: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+}
+
+/* ★チャネル一覧の「軸外」警告（.ch-off* / .offscale-banner）はここに間借り
+   していたが、styles/panels.css が引き取った。ダイアログの規則ではないので
+   ここには戻さない。 */

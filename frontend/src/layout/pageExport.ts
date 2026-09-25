@@ -7,7 +7,7 @@
  *   ここで既定値を書くと（かつて tile_height に 300 と書いていたように）
  *   サーバの既定を黙って上書きして、経路ごとに形が変わる。
  *   1. **ブラウザ側**（layout/exportPage.ts）… いま画面に出ている密度ラスタを
- *      そのまま焼く。配色・ズーム・ドット/等高線の切替まで見たまま出る。PNG / SVG。
+ *      そのまま焼く。配色・背景・ズーム・ドット/等高線の切替まで見たまま出る。PNG / SVG。
  *   2. **サーバ側**（POST /api/export/page）… 仕様だけ送って Pillow で合成する。
  *      PDF はこちらだけ。ブラウザに canvas が無くても出る。
  *
@@ -34,14 +34,18 @@ import type {
   GateCounts,
   SampleMeta,
 } from "../api/types.ts";
-import { rankGridToImageData } from "../render/colormap.ts";
+import {
+  backgroundCss,
+  plotInk,
+  rankGridToImageData,
+} from "../render/colormap.ts";
 import type { Background, Colormap } from "../render/colormap.ts";
 import {
   drawContours,
   drawDots,
   drawGrid,
   drawHistogram,
-  drawOutliers,
+  paintBehind,
 } from "../render/canvas.ts";
 import { gateColorOf } from "../components/GateLayer.tsx";
 import { fallbackDisplayRange } from "../store/display.ts";
@@ -70,7 +74,7 @@ export interface PageContext {
   colormap: Colormap;
   /** LUT を逆順にする。 */
   colormapReverse?: boolean;
-  /** 密度プロットの背景（データ無しのビンの色）。既定は light。 */
+  /** プロットの背景（白 / 黒。種別を問わず効く）。既定は light。 */
   background?: Background;
   showOutliers: boolean;
   bins: number | "auto";
@@ -234,10 +238,21 @@ function makeCanvas(w: number, h: number): HTMLCanvasElement {
 }
 
 /**
+ * 黒背景をラスタに焼き込む（白は透明のまま = 用紙の白が透ける）。
+ *
+ * ★白まで焼かないのは、密度の既存の書き出しを1画素も変えないため。
+ * ★密度は配色（rankGridToImageData）が空ビンを既に黒で塗っているので
+ *   ここは実質何もしない。散布・等高線・ヒストグラムのための処理。
+ */
+function bakeBackground(ctx: CanvasRenderingContext2D, background: Background): void {
+  if (background === "dark") paintBehind(ctx, backgroundCss("dark"));
+}
+
+/**
  * グリッド1枚 → プロット領域の実画素のラスタ（画面と同じ描き方）。
  *
- * ★背景（白 / 黒）は **密度だけ**に効かせる。画面（PlotView）と同じ規則。
- *   散布・等高線は黒インクなので黒背景にすると消える。
+ * ★背景（白 / 黒）は**種別を問わず**効かせる。画面（PlotView）と同じ規則。
+ *   線と点は背景ごとのインク（render/colormap.ts の plotInk）で描く。
  */
 function rasterOfGrid(
   grid: GridData,
@@ -252,30 +267,19 @@ function rasterOfGrid(
   const c = makeCanvas(w, h);
   const ctx = c.getContext("2d");
   if (!ctx) return null;
+  const ink = plotInk(background);
   if (mode === "dot") {
-    drawDots(ctx, grid.counts, grid.bins);
+    drawDots(ctx, grid.counts, grid.bins, ink.dot);
   } else if (mode === "contour") {
-    drawContours(ctx, grid.rank, grid.bins);
+    drawContours(ctx, grid.rank, grid.bins, undefined, ink.contour);
   } else {
     const img = rankGridToImageData(grid.rank, grid.bins, cmap, {
       reverse,
       background,
     });
-    if (background === "dark") {
-      drawGrid(ctx, img, []);
-      if (showOutliers && grid.outliers.length) {
-        drawOutliers(
-          ctx,
-          grid.outliers,
-          grid.bins,
-          grid.bins,
-          "rgba(238,238,238,0.78)",
-        );
-      }
-    } else {
-      drawGrid(ctx, img, showOutliers ? grid.outliers : []);
-    }
+    drawGrid(ctx, img, showOutliers ? grid.outliers : [], ink.outlier);
   }
+  bakeBackground(ctx, background);
   return c;
 }
 
@@ -283,11 +287,14 @@ function rasterOfHist(
   hist: HistData,
   w: number,
   h: number,
+  background: Background = "light",
 ): HTMLCanvasElement | null {
   const c = makeCanvas(w, h);
   const ctx = c.getContext("2d");
   if (!ctx) return null;
-  drawHistogram(ctx, hist.counts);
+  const ink = plotInk(background);
+  drawHistogram(ctx, hist.counts, { fill: ink.histFill, stroke: ink.histStroke });
+  bakeBackground(ctx, background);
   return c;
 }
 
@@ -375,8 +382,8 @@ export function buildPageTiles(ctx: PageContext): PageBuild {
       gates,
       gateLabels: gateLabelsOf(ctx, t, gates),
       gateColors: colors,
-      // 背景 dark が効くのは密度だけ（PlotView と同じ規則）
-      darkPlot: t.mode === "density" && (ctx.background ?? "light") === "dark",
+      // 背景は種別を問わず効く（PlotView と同じ規則）
+      darkPlot: (ctx.background ?? "light") === "dark",
       // 直前のタイルで重ねたゲートが、この枚の母集団になっているときだけ矢印。
       // （枝分かれでつながっていない2枚を線で結ぶと嘘になる）
       arrowFromPrev:
@@ -394,7 +401,7 @@ export function buildPageTiles(ctx: PageContext): PageBuild {
     const { t, d } = usable[i];
     const box = layout.tiles[i].plot;
     if (t.mode === "hist" && d.hist) {
-      pt.source = rasterOfHist(d.hist, box.w, box.h);
+      pt.source = rasterOfHist(d.hist, box.w, box.h, ctx.background ?? "light");
     } else if (d.grid) {
       pt.source = rasterOfGrid(
         d.grid,

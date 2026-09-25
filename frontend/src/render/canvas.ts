@@ -9,7 +9,14 @@
  *   - グリッドの1次元 index = ix * bins + iy
  *   - ix = x ビン（左→右）、iy = y ビン（下→上）
  *   - 画像は左上原点なので row = bins-1-iy、col = ix
+ *
+ * 線と点の色の既定は**白背景用**。黒背景では呼び出し側が
+ * render/colormap.ts の `plotInk("dark")` を渡す（色の出所はそこ1つ）。
  */
+import { plotInk } from "./colormap.ts";
+
+/** 既定のインク（白背景）。 */
+const INK = plotInk("light");
 
 /** CSS 画素 -> 実画素の比。点の大きさを CSS 基準で決めるために使う。 */
 function dprOf(canvas: HTMLCanvasElement): number {
@@ -50,11 +57,13 @@ function getScratch(w: number, h: number): CanvasRenderingContext2D {
  * @param ctx       描画先。`ctx.canvas` の幅高さいっぱいに引き伸ばす
  * @param img       色付け済みラスタ（`applyColormap` / `rankGridToImageData`）
  * @param outliers  低密度ビン `[row(=ix), col(=iy)]`（§4.6 outlier_bins）
+ * @param outlierColor 外れ値の点の色（背景に合わせる。既定は白背景用）
  */
 export function drawGrid(
   ctx: CanvasRenderingContext2D,
   img: ImageData,
   outliers: [number, number][],
+  outlierColor: string = INK.outlier,
 ): void {
   const W = ctx.canvas.width;
   const H = ctx.canvas.height;
@@ -68,17 +77,17 @@ export function drawGrid(
   ctx.imageSmoothingEnabled = prev;
 
   if (outliers && outliers.length) {
-    drawOutliers(ctx, outliers, img.width, img.height);
+    drawOutliers(ctx, outliers, img.width, img.height, outlierColor);
   }
 }
 
-/** 外れ値ビンを黒点で重ねる（平滑で消える希少集団。§8.5 R3）。 */
+/** 外れ値ビンを点で重ねる（平滑で消える希少集団。§8.5 R3）。 */
 export function drawOutliers(
   ctx: CanvasRenderingContext2D,
   outliers: [number, number][],
   binsX: number,
   binsY: number,
-  color = "rgba(30,30,30,0.72)",
+  color: string = INK.outlier,
 ): void {
   const W = ctx.canvas.width;
   const H = ctx.canvas.height;
@@ -102,7 +111,7 @@ export function drawDots(
   ctx: CanvasRenderingContext2D,
   counts: Uint16Array,
   bins: number,
-  color = "#1b1b1b",
+  color: string = INK.dot,
 ): void {
   const W = ctx.canvas.width;
   const H = ctx.canvas.height;
@@ -139,7 +148,7 @@ export function drawContours(
   rank: Float32Array,
   bins: number,
   levels: number[] = [0.2, 0.4, 0.6, 0.8, 0.95],
-  color = "#1f4e79",
+  color: string = INK.contour,
 ): void {
   const W = ctx.canvas.width;
   const H = ctx.canvas.height;
@@ -249,8 +258,8 @@ export function drawHistogram(
     return v <= 0 ? 0 : Math.log10(1 + v) / Math.log10(1 + max);
   };
   const bw = W / n;
-  ctx.fillStyle = opts.fill ?? "rgba(31,78,121,0.35)";
-  ctx.strokeStyle = opts.stroke ?? "#1f4e79";
+  ctx.fillStyle = opts.fill ?? INK.histFill;
+  ctx.strokeStyle = opts.stroke ?? INK.histStroke;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, H);
@@ -264,6 +273,23 @@ export function drawHistogram(
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
+}
+
+/**
+ * いま描いてある絵の**下に**背景色を敷く（destination-over）。
+ *
+ * ★書き出し用。画面では canvas の CSS 背景が面を持つが、書き出しのラスタは
+ *   白い用紙に貼られるので、黒背景はラスタ自身に焼き込まないと
+ *   黒背景用の明るい線や点が白地に載って読めなくなる。
+ * ★描いた後に敷くのは、各 draw* が最初に clearRect するため
+ *   （先に塗っても消される）。
+ */
+export function paintBehind(ctx: CanvasRenderingContext2D, color: string): void {
+  const prev = ctx.globalCompositeOperation;
+  ctx.globalCompositeOperation = "destination-over";
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+  ctx.globalCompositeOperation = prev;
 }
 
 /**

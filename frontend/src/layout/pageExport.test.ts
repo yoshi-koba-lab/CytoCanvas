@@ -14,11 +14,17 @@
  *
  * 書式は shared/axis-ticks.json / shared/page-layout.json の annotations 1本から出す。
  */
-import { describe, expect, it } from "vitest";
-import { gateLabelsOf, parentLabelOf, statsLines } from "./pageExport.ts";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  buildPageTiles,
+  gateLabelsOf,
+  parentLabelOf,
+  statsLines,
+} from "./pageExport.ts";
 import type { PageContext } from "./pageExport.ts";
 import { emptyTile } from "../store/layout.ts";
 import type { Tile } from "../store/layout.ts";
+import type { PlotMode } from "../store/display.ts";
 import type { Gate, GateCounts } from "../api/types.ts";
 import type { PlotData } from "../components/PlotView.tsx";
 import RENDER_SPEC from "../render/spec.ts";
@@ -154,5 +160,56 @@ describe("ゲート輪郭の名前", () => {
     const nameless: Gate = { ...gate("x", "", "cells") };
     const ctx = ctxOf({ gates: [...GATES, nameless], counts: {} });
     expect(gateLabelsOf(ctx, tileOf("cells"), [nameless])).toEqual({ x: "x" });
+  });
+});
+
+describe("★背景（白 / 黒）は種別を問わず効く（画面の PlotView と同じ規則）", () => {
+  // node 環境には canvas が無い。getContext が null を返す器を置けば、
+  // ラスタは作られず（source=null）、版面と darkPlot の判定だけが通る。
+  beforeAll(() => {
+    vi.stubGlobal("document", {
+      createElement: () => ({ width: 0, height: 0, getContext: () => null }),
+    });
+  });
+  afterAll(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const MODES: PlotMode[] = ["density", "dot", "contour", "hist"];
+  const grid = {
+    bins: 2,
+    xRange: [0, 1] as [number, number],
+    yRange: [0, 1] as [number, number],
+    rank: Float32Array.from([0.2, 0.4, 0.6, 0.8]),
+    counts: Uint16Array.from([1, 2, 3, 4]),
+    outliers: [] as [number, number][],
+    nEvents: 10,
+    nInRange: 10,
+    gridMax: 4,
+  };
+  const pageOf = (background: "light" | "dark") => {
+    const tiles = MODES.map((mode) =>
+      emptyTile({ mode, xChannel: "FSC-A", yChannel: "SSC-A" }),
+    );
+    const data: Record<string, PlotData> = {};
+    for (const t of tiles) {
+      data[t.id] =
+        t.mode === "hist"
+          ? { grid: null, hist: { bins: 2, range: [0, 1], counts: [1, 2] }, loading: false, err: null }
+          : { grid, hist: null, loading: false, err: null };
+    }
+    return buildPageTiles(ctxOf({ tiles, data, background }));
+  };
+
+  it("黒なら4種とも暗い版面（文字の袋と統計の色が反転する）", () => {
+    // 以前は density だけが dark になり、散布・等高線・ヒストグラムは白のままだった
+    const { tiles, skipped } = pageOf("dark");
+    expect(skipped).toEqual([]);
+    expect(tiles.map((t) => t.darkPlot)).toEqual([true, true, true, true]);
+  });
+
+  it("白なら4種とも明るい版面", () => {
+    const { tiles } = pageOf("light");
+    expect(tiles.map((t) => t.darkPlot)).toEqual([false, false, false, false]);
   });
 });

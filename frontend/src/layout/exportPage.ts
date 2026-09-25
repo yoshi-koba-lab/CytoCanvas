@@ -116,7 +116,7 @@ export interface PageTile {
   /** 前のタイルからこのタイルへ矢印を引く（gating の流れ）。 */
   arrowFromPrev?: boolean;
   /**
-   * プロット領域が暗い（背景 dark の密度）。
+   * プロット領域が暗い（背景 dark。種別を問わない）。
    * ★`source` のラスタ側で黒く塗ってあるので、ここでは
    *   **文字の袋（halo）と統計の文字色だけ**を反転する。
    */

@@ -38,6 +38,7 @@ import {
   backgroundCss,
   colormapGradient,
   colormapInfo,
+  plotInk,
   rankGridToImageData,
 } from "../render/colormap.ts";
 import type { Background } from "../render/colormap.ts";
@@ -46,7 +47,6 @@ import {
   drawDots,
   drawGrid,
   drawHistogram,
-  drawOutliers,
   fitCanvas,
 } from "../render/canvas.ts";
 import {
@@ -75,8 +75,10 @@ import { useSessionStore } from "../store/session.ts";
 import { useCompStore } from "../store/comp.ts";
 import { useGateStore } from "../store/gates.ts";
 import { useUIStore } from "../store/ui.ts";
-import GateLayer, { gateColorOf } from "./GateLayer.tsx";
+import GateLayer, { gateCasing, gateColorOf } from "./GateLayer.tsx";
 import CompDragLayer from "./CompDragLayer.tsx";
+import Icon from "./Icon.tsx";
+import type { IconName } from "./Icon.tsx";
 
 const MARGIN = { left: 68, right: 14, top: 12, bottom: 46 };
 /**
@@ -108,6 +110,37 @@ const TICK_BAND = { normal: 26, compact: 18 };
  * X は margin.bottom から目盛帯を引いた残り（下端の1行）を的にする。
  */
 const NAME_COL_W = { normal: 25, compact: 19 };
+
+/**
+ * プロット種別のセグメント（ツールバー）。
+ *
+ * ★<select> ではなく **押しっぱなしのボタン列**にする。4択しかなく、
+ *   しかもこの画面でいちばん頻繁に切り替えるものなので、1クリックで
+ *   届くべき（select は「開く→選ぶ」の2動作）。
+ * ★アイコンは付けない。Icon.tsx に「散布」「等高線」に相当する図形が無く、
+ *   4つのうち2つだけ絵で1つだけ文字という混ぜ方をすると途端に素人くさい。
+ *   （density/scatter/contour/histogram のアイコンは Icon.tsx へ追加を依頼済み）
+ * ★文字は従来の <option> と**同じ**にする。略すと書き出し・ヘルプの
+ *   呼び方とずれる。
+ */
+const PLOT_MODES: { id: PlotMode; label: string; title: string; icon: IconName }[] = [
+  { id: "density", label: "密度", title: "密度: 2次元ヒストグラムを配色（LUT）で塗る", icon: "density" },
+  { id: "dot", label: "散布", title: "散布: ビンに入ったイベントを点で描く", icon: "dots" },
+  { id: "contour", label: "等高線", title: "等高線: 密度の等値線だけを描く", icon: "contour" },
+  { id: "hist", label: "ヒストグラム", title: "ヒストグラム: X 軸だけの1次元分布", icon: "histogram" },
+];
+
+/**
+ * ツールバーに W / cofactor の欄が出る表示変換。
+ * ★ScaleControl は出す物が無いと空の <span> を返すだけなので、呼び出し側が
+ *   「塊ごと出すか」をここで判断する。判断しないと、区切り（.sep）だけが
+ *   宙に浮いた行になる。
+ */
+const SCALE_PARAM_TYPES = new Set<DisplaySpec["type"]>([
+  "logicle",
+  "hyperlog",
+  "asinh",
+]);
 
 export interface GridData {
   bins: number;
@@ -564,10 +597,15 @@ export default function PlotView(props: PlotViewProps = {}) {
 
   // ------------------------------------------------------------------ 描画
   /**
-   * 背景（白 / 黒）は **密度プロットにだけ**効かせる。
-   * 散布・等高線・ヒストグラムの線は黒インクで描くので、黒背景にすると消える。
+   * 背景（白 / 黒）は**種別を問わず**効かせる（密度・散布・等高線・ヒストグラム）。
+   * ★線と点の色は背景ごとのインク（render/colormap.ts の plotInk）で描く。
+   *   以前は散布・等高線・ヒストグラムを黒インク決め打ちで描いていたので、
+   *   黒を密度にしか効かせられなかった。
+   * ★GateLayer の `darkPlot` と**同じ条件**にしておく（ずれるとゲートの縁の色が
+   *   実際の背景と食い違って、輪郭もラベルも消える）。
    */
-  const darkPlot = mode === "density" && plot.background === "dark";
+  const darkPlot = plot.background === "dark";
+  const ink = plotInk(plot.background);
 
   /**
    * 密度の ImageData（bins² の RGBA）。
@@ -598,36 +636,25 @@ export default function PlotView(props: PlotViewProps = {}) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     if (mode === "hist") {
-      if (hist) drawHistogram(ctx, hist.counts);
+      if (hist) {
+        drawHistogram(ctx, hist.counts, { fill: ink.histFill, stroke: ink.histStroke });
+      }
       return;
     }
     if (!grid) return;
     if (mode === "density") {
       const img = densityImage;
       if (!img) return;
-      if (darkPlot) {
-        // 外れ値の黒点は黒背景で見えないので明色に差し替える
-        drawGrid(ctx, img, []);
-        if (plot.showOutliers && grid.outliers.length) {
-          drawOutliers(
-            ctx,
-            grid.outliers,
-            grid.bins,
-            grid.bins,
-            "rgba(238,238,238,0.78)",
-          );
-        }
-      } else {
-        drawGrid(ctx, img, plot.showOutliers ? grid.outliers : []);
-      }
+      drawGrid(ctx, img, plot.showOutliers ? grid.outliers : [], ink.outlier);
     } else if (mode === "dot") {
-      drawDots(ctx, grid.counts, grid.bins);
+      drawDots(ctx, grid.counts, grid.bins, ink.dot);
     } else if (mode === "contour") {
-      drawContours(ctx, grid.rank, grid.bins);
+      drawContours(ctx, grid.rank, grid.bins, undefined, ink.contour);
     }
     // ★配色そのものは依存に要らない（densityImage に畳んである）。
+    //   ink は背景ごとに同じオブジェクトなので、背景が変わったときだけ描き直す。
     //   ここに残る size 依存（plotW/plotH）は **貼り直しだけ**を起こす。
-  }, [grid, hist, mode, densityImage, darkPlot, plot.showOutliers, plotW, plotH]);
+  }, [grid, hist, mode, densityImage, ink, plot.showOutliers, plotW, plotH]);
 
   // ------------------------------------------------------------------ 軸
   // ★固定モードでは xRange をそのまま送っているので grid.xRange は同じ値が返る。
@@ -1058,6 +1085,17 @@ export default function PlotView(props: PlotViewProps = {}) {
       ? "イベント数"
       : labelOf(yChannel) || (canPickY ? PICK_HINT : "");
 
+  /**
+   * ツールバーに変換パラメータ（logicle の W / asinh の cofactor）の塊を出すか。
+   * ★ScaleControl は出す物が無いと**空の <span>**を返す。それを知らずに
+   *   区切り（.sep）を並べると、何も無い場所に縦線だけが残る。
+   * ★判定の材料は ScaleControl が読むのと同じ display ストアの spec
+   *   （xSpec / ySpec は specs[channel] から解決済み）なので、食い違わない。
+   */
+  const showScaleParams =
+    (!!xChannel && SCALE_PARAM_TYPES.has(xSpec.type)) ||
+    (mode !== "hist" && !!yChannel && SCALE_PARAM_TYPES.has(ySpec.type));
+
   return (
     <div className={"plotview" + (compact ? " compact" : "")}>
       {props.title != null && (
@@ -1067,34 +1105,41 @@ export default function PlotView(props: PlotViewProps = {}) {
       )}
       {showToolbar && (
         <div className="plot-toolbar">
-          {/* ★X / Y の**チャネル**はここでは選ばない。プロットの軸に出ている
-              チャネル名をクリックして選ぶ（要望）。
-              ★種別（リニア/Log/biexponential）は軸のすぐ隣で選ぶ。
-              ここに残すのは logicle の W / asinh の cofactor を触る欄だけ。 */}
-          <ScaleControl channel={xChannel} paramsOnly label="X" />
-          <ScaleControl
-            channel={mode === "hist" ? null : yChannel}
-            paramsOnly
-            label="Y"
-          />
+          {/*
+            ★並びは「何を描くか（種別・母集団）→ どう描くか（解像度・配色）→
+              操作（戻す・取り直す）→ 状態」。塊の境目は .sep だけで示す。
+              以前は全部が同じ 8px 間隔だったので、どれが関係する組なのか
+              読み取れなかった（＝フォームの羅列に見えていた原因）。
+          */}
+          <div className="tb-group" role="group" aria-label="プロット種別">
+            <span className="eyebrow">種別</span>
+            <div className="btn-group">
+              {PLOT_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className="sm"
+                  aria-pressed={mode === m.id}
+                  title={m.title}
+                  onClick={() => setPlot({ mode: m.id })}
+                >
+                  {/* ★アイコンと語を両方出す。4種は形で見分けられるが、
+                      「等高線」と「密度」は初見だと語が無いと迷う。 */}
+                  <Icon name={m.icon} size={14} />
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
-          <label>
-            種別
-            <select
-              value={mode}
-              onChange={(e) => setPlot({ mode: e.target.value as PlotMode })}
-            >
-              <option value="density">密度</option>
-              <option value="dot">散布</option>
-              <option value="contour">等高線</option>
-              <option value="hist">ヒストグラム</option>
-            </select>
-          </label>
+          <span className="sep" />
 
-          <label>
-            ゲート
+          <label className="tb-group">
+            <span className="eyebrow">ゲート</span>
             <select
+              className="tb-gate"
               value={gateId ?? ""}
+              title="この母集団（ゲート）の中のイベントだけを描く"
               onChange={(e) => setPlot({ gateId: e.target.value || null })}
             >
               <option value="">全イベント</option>
@@ -1108,32 +1153,44 @@ export default function PlotView(props: PlotViewProps = {}) {
 
           {mode !== "hist" && (
             <>
-              <label>
-                ビン
-                <select
-                  value={plot.bins}
-                  onChange={(e) => setPlot({ bins: Number(e.target.value) })}
-                >
-                  {[64, 128, 256, 512].map((b) => (
-                    <option key={b} value={b}>
-                      {b}²
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                σ
-                <input
-                  type="number"
-                  step="0.1"
-                  min="0"
-                  max="3"
-                  value={plot.sigma}
-                  onChange={(e) => setPlot({ sigma: Number(e.target.value) })}
-                />
-              </label>
+              <span className="sep" />
+
+              {/* 解像度の組（ビン数と平滑化は必ずセットで考える）。 */}
+              <div className="tb-group">
+                <label className="tb-group">
+                  <span className="eyebrow">ビン</span>
+                  <select
+                    value={plot.bins}
+                    title="密度グリッドの分割数（大きいほど細かいが重い）"
+                    onChange={(e) => setPlot({ bins: Number(e.target.value) })}
+                  >
+                    {[64, 128, 256, 512].map((b) => (
+                      <option key={b} value={b}>
+                        {b}²
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="tb-group">
+                  <span className="eyebrow">σ</span>
+                  <input
+                    className="tb-num"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="3"
+                    title="密度グリッドにかけるガウス平滑化の強さ（0 で無し）"
+                    value={plot.sigma}
+                    onChange={(e) => setPlot({ sigma: Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+
+              <span className="sep" />
+
               <ColormapControl disabled={mode !== "density"} />
-              <label className="chk">
+
+              <label className="chk" title="密度グリッドの外れ値（極端に疎なビン）を点で重ねる">
                 <input
                   type="checkbox"
                   checked={plot.showOutliers}
@@ -1144,25 +1201,88 @@ export default function PlotView(props: PlotViewProps = {}) {
             </>
           )}
 
-          <button
-            onClick={() => resetZoom()}
-            title="両軸をこの表示変換の全範囲に戻す（固定モードのまま）"
-          >
-            全体表示
-          </button>
-          <button onClick={() => void fetchData()}>再描画</button>
+          {/* ★背景は種別を問わず効くので、ヒストグラムでも出す
+              （配色の組から外したのはそのため）。 */}
+          <span className="sep" />
+          <PlotBackgroundControl />
+
+          {/* ★X / Y の**チャネル**はここでは選ばない。プロットの軸に出ている
+              チャネル名をクリックして選ぶ（要望）。
+              ★変換の種別（リニア/Log/biexponential）も軸のすぐ隣で選ぶ。
+              ここに残すのは logicle の W / asinh の cofactor を触る欄だけで、
+              その変換を使っているときしか出ない。 */}
+          {showScaleParams && (
+            <>
+              <span className="sep" />
+              <div className="tb-group">
+                <span className="eyebrow">変換</span>
+                <ScaleControl channel={xChannel} paramsOnly label="X" />
+                <ScaleControl
+                  channel={mode === "hist" ? null : yChannel}
+                  paramsOnly
+                  label="Y"
+                />
+              </div>
+            </>
+          )}
+
           <span className="spacer" />
-          <span className="plot-status">
-            {loading
-              ? "読み込み中…"
-              : grid
-                ? grid.nInRange < grid.nEvents
-                  ? `範囲内 ${grid.nInRange.toLocaleString()} / ${grid.nEvents.toLocaleString()} イベント（範囲外は端のビンに寄る）`
-                  : `${grid.nEvents.toLocaleString()} イベント / 最大ビン ${grid.gridMax}`
-                : hist
-                  ? `${hist.counts.reduce((a, b) => a + b, 0).toLocaleString()} イベント`
-                  : ""}
-          </span>
+
+          <div className="tb-group">
+            <button
+              type="button"
+              className="ghost sm"
+              onClick={() => resetZoom()}
+              title="両軸をこの表示変換の全範囲に戻す（固定モードのまま）"
+            >
+              全体表示
+            </button>
+            <button
+              type="button"
+              className="ghost sm"
+              onClick={() => void fetchData()}
+              title="いまの設定でサーバからデータを取り直す"
+            >
+              <Icon name="reset" size={13} />
+              再描画
+            </button>
+          </div>
+
+          {/*
+            件数。★数字は .mono（等幅）にする。桁で幅が揺れると、
+              取り直すたびに右端の文字列が踊って落ち着かない。
+            ★レンジ外が端のビンに積み上がっている状態は **必ず目に入れる**
+              （黙って隠すと、クリップされた山を本物の集団と読んでしまう）。
+          */}
+          {loading ? (
+            <span className="plot-status">
+              <span className="spinner" aria-hidden="true" />
+              読み込み中…
+            </span>
+          ) : grid ? (
+            grid.nInRange < grid.nEvents ? (
+              <span className="plot-status warn" role="status">
+                <Icon name="warning" size={13} />
+                範囲内 <span className="mono">{grid.nInRange.toLocaleString()}</span>
+                {" / "}
+                <span className="mono">{grid.nEvents.toLocaleString()}</span> イベント
+                <span className="faint">（範囲外は端のビンに寄る）</span>
+              </span>
+            ) : (
+              <span className="plot-status">
+                <span className="mono">{grid.nEvents.toLocaleString()}</span> イベント
+                <span className="faint">/</span>
+                最大ビン <span className="mono">{grid.gridMax}</span>
+              </span>
+            )
+          ) : hist ? (
+            <span className="plot-status">
+              <span className="mono">
+                {hist.counts.reduce((a, b) => a + b, 0).toLocaleString()}
+              </span>{" "}
+              イベント
+            </span>
+          ) : null}
         </div>
       )}
 
@@ -1205,26 +1325,37 @@ export default function PlotView(props: PlotViewProps = {}) {
         <canvas
           ref={canvasRef}
           className="plot-canvas"
-          // ★背景はプロット枠の内側だけ（軸ラベルの領域は白のまま）。
-          //   canvas はプロット領域とぴったり同じ大きさなので枠と一致する。
+          // ★背景はプロット枠の内側だけ。canvas はプロット領域とぴったり
+          //   同じ大きさなので枠と一致する。
+          // ★**白も必ず塗る**。密度の空ビンは透明で描くので、背景を塗らないと
+          //   下の面がそのまま見える。以前は「黒のときだけ塗る」で、白は旧 CSS の
+          //   `.plot-area { background:#fff }` に頼っていた。UI を暗いテーマに
+          //   したときにそれを外したら、「背景: 白」を選んでもプロットが暗い
+          //   カードの色で出る（利用者の設定が画面で効かない）退行になった。
+          //   プロットの背景は UI のテーマとは別の、利用者が選ぶ設定である。
           style={{
             left: offX,
             top: offY,
-            background: darkPlot ? backgroundCss("dark") : undefined,
+            background: backgroundCss(plot.background),
             // ★軸のバーを動かしている間だけ（それ以外は undefined = 素のまま）
             ...canvasLive,
           }}
         />
         <svg className="plot-svg" width={size.w} height={size.h}>
           <g transform={`translate(${offX},${offY})`}>
-            {/* 枠 */}
+            {/*
+              データ領域の枠。★色は CSS（.plot-frame → --plot-frame）が持つ。
+                presentation attribute には var() が書けないのでクラスで渡す。
+                ここを直に #c8c8c8 と書いていたので、暗いテーマだと
+                明るい灰色の箱が浮いていた。
+            */}
             <rect
+              className="plot-frame"
               x={0}
               y={0}
               width={plotW}
               height={plotH}
               fill="none"
-              stroke="#c8c8c8"
             />
             {/* X 目盛 */}
             {xTicks.map((t) => {
@@ -1232,7 +1363,7 @@ export default function PlotView(props: PlotViewProps = {}) {
               if (px < -1 || px > plotW + 1) return null;
               return (
                 <g key={`x${t.value}`} transform={`translate(${px},${plotH})`}>
-                  <line y2={compact ? 3 : 5} stroke="#666" />
+                  <line className="tick-mark" y2={compact ? 3 : 5} />
                   <text
                     y={compact ? 13 : 18}
                     textAnchor="middle"
@@ -1248,7 +1379,7 @@ export default function PlotView(props: PlotViewProps = {}) {
             {mode === "hist"
               ? histYTicks.map((t) => (
                   <g key={`hy${t.v}`} transform={`translate(0,${t.py})`}>
-                    <line x2={compact ? -3 : -5} stroke="#666" />
+                    <line className="tick-mark" x2={compact ? -3 : -5} />
                     <text
                       x={compact ? -5 : -8}
                       dy={4}
@@ -1266,7 +1397,7 @@ export default function PlotView(props: PlotViewProps = {}) {
                   if (py < -1 || py > plotH + 1) return null;
                   return (
                     <g key={`y${t.value}`} transform={`translate(0,${py})`}>
-                      <line x2={compact ? -3 : -5} stroke="#666" />
+                      <line className="tick-mark" x2={compact ? -3 : -5} />
                       <text
                         x={compact ? -5 : -8}
                         dy={4}
@@ -1311,7 +1442,7 @@ export default function PlotView(props: PlotViewProps = {}) {
                 x={plotW / 2}
                 y={plotH + (compact ? 26 : 38)}
                 textAnchor="middle"
-                className={"axis-label" + (labelOf(xChannel) ? "" : " hint")}
+                className={"axis-label" + (labelOf(xChannel) ? "" : " axis-hint")}
                 style={axisLabelStyle}
                 pointerEvents="none"
               >
@@ -1340,7 +1471,7 @@ export default function PlotView(props: PlotViewProps = {}) {
                 textAnchor="middle"
                 className={
                   "axis-label" +
-                  (mode === "hist" || labelOf(yChannel) ? "" : " hint")
+                  (mode === "hist" || labelOf(yChannel) ? "" : " axis-hint")
                 }
                 style={axisLabelStyle}
                 pointerEvents="none"
@@ -1378,7 +1509,12 @@ export default function PlotView(props: PlotViewProps = {}) {
                 gateIds={props.overlayGateIds ?? null}
                 histMode={mode === "hist"}
                 compact={compact}
-                halo={darkPlot ? "#000" : "#fff"}
+                /* ★縁は編集層（GateLayer）と **同じ規則**の gateCasing。
+                     以前は「背景と同じ色」で縁取っていたため、黒背景では
+                     縁も黒になり、濃い中間色のゲート（GATE_COLORS は全部そう）が
+                     線も名前も沈んで読めなかった。選択中のタイル（編集層）とも
+                     見た目が食い違っていた。白背景では従来どおり白い縁。 */
+                halo={gateCasing(darkPlot)}
               />
             )}
 
@@ -1389,18 +1525,19 @@ export default function PlotView(props: PlotViewProps = {}) {
               width={plotW}
               height={plotH}
               fill="transparent"
-              style={{ cursor: "crosshair" }}
+              className="zoom-hit"
               onMouseDown={onMouseDown}
               onDoubleClick={() => resetZoom()}
             />
+            {/* ★ズーム矩形の色も CSS（--accent / --accent-bg）。
+                  presentation attribute には var() が書けないのでクラスで渡す。 */}
             {drag && (
               <rect
                 x={Math.min(drag.x0, drag.x1)}
                 y={Math.min(drag.y0, drag.y1)}
                 width={Math.abs(drag.x1 - drag.x0)}
                 height={Math.abs(drag.y1 - drag.y0)}
-                fill="rgba(31,78,121,0.12)"
-                stroke="#1f4e79"
+                className="zoom-marquee"
                 strokeDasharray="4 3"
                 pointerEvents="none"
               />
@@ -1484,8 +1621,10 @@ export default function PlotView(props: PlotViewProps = {}) {
         )}
 
         {axisPopup && (axisPopup === "x" ? xAxisState : yAxisState) && (
+          /* ★器は base.css の .menu（面・影・出現アニメ）に載せる。
+               .axis-popup は位置と横一列だけを足す。 */
           <div
-            className="axis-popup"
+            className="menu axis-popup"
             style={
               axisPopup === "x"
                 ? { left: Math.max(4, offX), top: Math.min(size.h - 46, offY + plotH + 24) }
@@ -1500,25 +1639,55 @@ export default function PlotView(props: PlotViewProps = {}) {
             />
             <button
               type="button"
-              className="axis-popup-x"
+              className="ghost sm icon axis-popup-x"
               title="閉じる"
+              aria-label="閉じる"
               onClick={() => setAxisPopup(null)}
             >
-              ✕
+              <Icon name="close" size={12} />
             </button>
           </div>
         )}
 
+        {/*
+          状態の表示。★どれも「アイコン＋1行」で中央に落ち着かせる。
+            素のテキストが枠の真ん中に浮いていると、説明なのか失敗なのか
+            区別が付かない。
+          ★pointer-events は CSS 側で切ってある（下のプロット・軸名クリックを
+            取り上げない）。空の状態でも軸名を押してチャネルを選べる動線を
+            塞がないため。
+        */}
         {!sampleId && (
           <div className="plot-empty">
+            <Icon name="open" size={compact ? 16 : 22} />
             {compact ? "サンプル未選択" : "左のリストから FCS を読み込んでください。"}
           </div>
         )}
         {sampleId && !xChannel && (
-          <div className="plot-empty">X 軸を選んでください</div>
+          <div className="plot-empty">
+            <Icon name="channels" size={compact ? 16 : 22} />
+            X 軸を選んでください
+          </div>
         )}
-        {loading && compact && <div className="plot-loading">読み込み中…</div>}
-        {err && <div className="plot-error">{err}</div>}
+        {/*
+          ★compact（タイル）は従来どおり**隅のチップ**。中央に出すと、
+            前のプロットが見えているのに全部隠す（共有リサイズでは毎フレーム出る）。
+          ★単独表示では「まだ1枚も描けていない」ときだけ中央に出す。
+            描き替えの最中は上のツールバーの件数欄が spinner を持つので、
+            プロットの上に箱を重ねない（点滅して煩わしい）。
+        */}
+        {loading && (compact || (!grid && !hist)) && (
+          <div className="plot-loading">
+            <span className="spinner" aria-hidden="true" />
+            読み込み中…
+          </div>
+        )}
+        {err && (
+          <div className="plot-error" role="alert">
+            <Icon name="warning" size={compact ? 16 : 22} />
+            {err}
+          </div>
+        )}
       </div>
 
           <div className={"axis-side x" + (compact ? " compact" : "")}>
@@ -1599,8 +1768,11 @@ function ChannelMenu(props: {
   });
 
   return createPortal(
+    /* ★器は base.css の .menu（面・枠・影・出現アニメ）。.chan-menu は
+         「画面座標に固定」「縦積み」「幅」だけを足す。
+         position:fixed は plot.css 側（base.css より後に読まれる）で勝つ。 */
     <div
-      className="chan-menu"
+      className="menu chan-menu"
       ref={boxRef}
       role="listbox"
       aria-label={`${props.axis === "x" ? "X" : "Y"} 軸のチャネル`}
@@ -1608,45 +1780,72 @@ function ChannelMenu(props: {
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div className="chan-menu-head">
-        {props.axis === "x" ? "X" : "Y"} 軸のチャネル
+        <span className="eyebrow">
+          {props.axis === "x" ? "X" : "Y"} 軸のチャネル
+        </span>
+        {/* ★19ch あるので「いま何件に絞れているか」を出す。打つ手応えになる。 */}
+        <span className="eyebrow chan-menu-count">
+          {hits.length}/{props.channels.length}
+        </span>
       </div>
-      <input
-        className="chan-menu-q"
-        autoFocus
-        value={q}
-        placeholder="絞り込み（名前・ターゲット）"
-        aria-label="チャネルの絞り込み"
-        onChange={(e) => setQ(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") props.onClose();
-          // ★1件に絞れているなら Enter で決める（打ちながら選べる）
-          if (e.key === "Enter" && hits.length === 1) props.onPick(hits[0].name);
-        }}
-      />
+      <div className="chan-menu-search">
+        <Icon name="search" size={12} />
+        <input
+          /* ★type を明示する。属性セレクタ（base.css の input[type="text"]）は
+               属性が無いと当たらないので、付けないと素の入力欄に戻る。 */
+          type="text"
+          className="chan-menu-q"
+          autoFocus
+          value={q}
+          placeholder="絞り込み（名前・ターゲット）"
+          aria-label="チャネルの絞り込み"
+          onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") props.onClose();
+            // ★1件に絞れているなら Enter で決める（打ちながら選べる）
+            if (e.key === "Enter" && hits.length === 1) props.onPick(hits[0].name);
+          }}
+        />
+      </div>
       <div className="chan-menu-list">
         <button
           type="button"
           role="option"
           aria-selected={!props.current}
-          className={"chan-menu-item none" + (props.current ? "" : " on")}
+          className={
+            "menu-item chan-menu-item none" + (props.current ? "" : " on")
+          }
           onClick={() => props.onPick(null)}
         >
-          —（未選択）
+          <span className="chan-menu-name">—（未選択）</span>
         </button>
-        {hits.map((c) => (
-          <button
-            type="button"
-            key={c.name}
-            role="option"
-            aria-selected={c.name === props.current}
-            className={
-              "chan-menu-item" + (c.name === props.current ? " on" : "")
-            }
-            onClick={() => props.onPick(c.name)}
-          >
-            {props.labelOf(c.name)}
-          </button>
-        ))}
+        {hits.map((c) => {
+          const label = props.labelOf(c.name);
+          /**
+           * 検出器名（$PnN）を等幅で右に添えると、"APC-A" / "BV510-A" が
+           * 縦に揃って目で追える。
+           * ★ラベル表記が "ターゲット (検出器)" のときは既に入っているので
+           *   添えない（"CD4 (APC-A)  APC-A" になるのを防ぐ）。
+           */
+          const showDet = label !== c.name && !label.includes(`(${c.name})`);
+          return (
+            <button
+              type="button"
+              key={c.name}
+              role="option"
+              aria-selected={c.name === props.current}
+              title={showDet ? `${label} — ${c.name}` : label}
+              className={
+                "menu-item chan-menu-item" +
+                (c.name === props.current ? " on" : "")
+              }
+              onClick={() => props.onPick(c.name)}
+            >
+              <span className="chan-menu-name">{label}</span>
+              {showDet && <span className="chan-menu-det">{c.name}</span>}
+            </button>
+          );
+        })}
         {!hits.length && <div className="chan-menu-empty">該当なし</div>}
       </div>
     </div>,
@@ -1771,15 +1970,26 @@ function GateOutlines(p: OutlineProps) {
             fillOpacity={0.05}
           />
           {[a, b].map((v, i) => (
-            <line
-              key={i}
-              x1={onX ? v : 0}
-              y1={onX ? 0 : v}
-              x2={onX ? v : p.width}
-              y2={onX ? p.height : v}
-              stroke={color}
-              strokeWidth={1.4}
-            />
+            <g key={i}>
+              {/* 下地（縁）→ 芯の順。寸法は編集層の非選択時と同じ 3.6 / 1.4 */}
+              <line
+                x1={onX ? v : 0}
+                y1={onX ? 0 : v}
+                x2={onX ? v : p.width}
+                y2={onX ? p.height : v}
+                stroke={p.halo}
+                strokeWidth={3.6}
+                strokeOpacity={0.85}
+              />
+              <line
+                x1={onX ? v : 0}
+                y1={onX ? 0 : v}
+                x2={onX ? v : p.width}
+                y2={onX ? p.height : v}
+                stroke={color}
+                strokeWidth={1.4}
+              />
+            </g>
           ))}
           <text
             x={onX ? (a + b) / 2 : p.width / 2}
@@ -1816,6 +2026,8 @@ function GateOutlines(p: OutlineProps) {
         <g key={g.id}>
           {crossOwner.has(g.id) && (
             <>
+              <line x1={cx} y1={0} x2={cx} y2={p.height} stroke={p.halo} strokeWidth={3.6} strokeOpacity={0.85} />
+              <line x1={0} y1={cy} x2={p.width} y2={cy} stroke={p.halo} strokeWidth={3.6} strokeOpacity={0.85} />
               <line x1={cx} y1={0} x2={cx} y2={p.height} stroke={color} strokeWidth={1.4} />
               <line x1={0} y1={cy} x2={p.width} y2={cy} stroke={color} strokeWidth={1.4} />
             </>
@@ -1884,6 +2096,15 @@ function GateOutlines(p: OutlineProps) {
       <g key={g.id}>
         <path
           d={d}
+          fill="none"
+          stroke={p.halo}
+          strokeWidth={3.6}
+          strokeOpacity={0.85}
+          strokeLinejoin="round"
+          strokeDasharray={swapped ? "2 3" : undefined}
+        />
+        <path
+          d={d}
           fill={color}
           fillOpacity={0.04}
           stroke={color}
@@ -1923,45 +2144,43 @@ function GateOutlines(p: OutlineProps) {
 //   グラデーション帯を出す小さなカスタムドロップダウンを自前で持つ。
 //   色の定義は shared/colormaps.json（render/colormap.ts が読む）。
 // ---------------------------------------------------------------------------
-const SWATCH_W = 74;
-const SWATCH_H = 13;
-
+/**
+ * カラーマップの見本帯。
+ *
+ * ★`background` だけは **インラインで良い**。これはテーマの色ではなく
+ *   **データ（LUT そのもの）**で、shared/colormaps.json から作る値なので
+ *   トークンには置けない。寸法・角丸・縁は CSS（.cmap-swatch）が持つ。
+ */
 function Swatch({
   cmap,
   reverse,
-  w = SWATCH_W,
-  h = SWATCH_H,
+  wide,
 }: {
   cmap: (typeof COLORMAP_LIST)[number]["id"];
   reverse: boolean;
-  w?: number;
-  h?: number;
+  /** 一覧の中で使う大きい帯。 */
+  wide?: boolean;
 }) {
   return (
     <span
       aria-hidden
-      style={{
-        display: "inline-block",
-        width: w,
-        height: h,
-        borderRadius: 2,
-        border: "1px solid #b9c0c6",
-        background: colormapGradient(cmap, reverse),
-        flex: "0 0 auto",
-      }}
+      className={"cmap-swatch" + (wide ? " wide" : "")}
+      style={{ background: colormapGradient(cmap, reverse) }}
     />
   );
 }
 
+/**
+ * 密度プロットの配色と反転。
+ * ★背景（白 / 黒）はここに入れない（{@link PlotBackgroundControl}）。
+ *   配色は密度にしか効かないので密度以外では止めるが、背景は全種別に効く。
+ *   以前は背景もこの中にあったので、散布図などでは背景まで押せなかった。
+ */
 export function ColormapControl({ disabled = false }: { disabled?: boolean }) {
   const cmap = useDisplayStore((s) => s.plot.colormap);
   const reverse = useDisplayStore((s) => s.plot.colormapReverse);
-  const background = useDisplayStore((s) => s.plot.background);
-  const locked = useDisplayStore((s) => s.plot.backgroundLocked);
   const setColormap = useDisplayStore((s) => s.setColormap);
   const setColormapReverse = useDisplayStore((s) => s.setColormapReverse);
-  const setBackground = useDisplayStore((s) => s.setBackground);
-  const resetBackground = useDisplayStore((s) => s.resetBackground);
 
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLSpanElement | null>(null);
@@ -1984,79 +2203,36 @@ export function ColormapControl({ disabled = false }: { disabled?: boolean }) {
     };
   }, [open]);
 
-  const bgBtn = (v: Background, label: string) => (
-    <button
-      type="button"
-      key={v}
-      className="cmap-bg-btn"
-      aria-pressed={background === v}
-      title={
-        `密度プロットの背景を${label}にする` +
-        (locked ? "（配色を変えてもこの選択を保つ）" : "")
-      }
-      onClick={() => setBackground(v)}
-      style={{
-        padding: "1px 7px",
-        fontSize: 11,
-        lineHeight: "16px",
-        cursor: "pointer",
-        border: "1px solid #b9c0c6",
-        borderRadius: 3,
-        background: background === v ? "#1f4e79" : "#fff",
-        color: background === v ? "#fff" : "#3a4046",
-        fontWeight: background === v ? 600 : 400,
-      }}
-    >
-      {label}
-    </button>
-  );
-
   return (
-    <span
-      ref={rootRef}
-      className="cmap-ctl"
-      style={{
-        position: "relative",
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 6,
-        opacity: disabled ? 0.45 : 1,
-        pointerEvents: disabled ? "none" : undefined,
-      }}
-    >
-      <span style={{ fontSize: 12, color: "var(--muted)" }}>配色</span>
+    /* ★disabled（密度以外）は CSS の .off が opacity と pointer-events を持つ。
+         見た目が死んでいるのに押せると、効かない操作を延々試させることになる。 */
+    <span ref={rootRef} className={"cmap-ctl" + (disabled ? " off" : "")}>
+      <span className="eyebrow">配色</span>
 
+      {/*
+        ★ボタンの顔は **グラデーションそのもの**。以前は白地に細い文字と
+          小さな帯で、ただの飾りの付いた箱に見えていた。viridis と jet は
+          帯を見れば一目で分かる（名前を読むより速い）。名前は帯の右に
+          小さく残す（書き出しの設定と突き合わせるときに要る）。
+      */}
       <button
         type="button"
+        className="cmap-btn"
         title={`${info.label} — ${info.desc}`}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-label={`配色: ${info.label}${reverse ? "（反転）" : ""}`}
         onClick={() => setOpen((v) => !v)}
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 5,
-          padding: "1px 5px",
-          fontSize: 11.5,
-          cursor: "pointer",
-          border: "1px solid #b9c0c6",
-          borderRadius: 3,
-          background: "#fff",
-        }}
       >
         <Swatch cmap={info.id} reverse={reverse} />
-        <span style={{ maxWidth: 96, overflow: "hidden", textOverflow: "ellipsis" }}>
+        <span className="cmap-name">
           {info.label}
           {reverse ? "（反転）" : ""}
         </span>
-        <span style={{ fontSize: 9, color: "#6b7278" }}>▼</span>
+        <Icon name="chevron-down" size={12} className="cmap-caret" />
       </button>
 
-      <label
-        className="chk"
-        title="LUT を逆順にする（低密度と高密度の色が入れ替わる）"
-        style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 12 }}
-      >
+      <label className="chk" title="LUT を逆順にする（低密度と高密度の色が入れ替わる）">
         <input
           type="checkbox"
           checked={reverse}
@@ -2065,55 +2241,10 @@ export function ColormapControl({ disabled = false }: { disabled?: boolean }) {
         反転
       </label>
 
-      <span
-        title={
-          "密度プロットの背景。配色を変えると推奨背景（JSON の bg）が自動で当たるが、" +
-          "ここを押した後はその選択を保つ。"
-        }
-        style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 12 }}
-      >
-        <span style={{ color: "var(--muted)" }}>背景</span>
-        {bgBtn("light", "白")}
-        {bgBtn("dark", "黒")}
-        {locked && (
-          <button
-            type="button"
-            title="背景を配色の推奨値に自動追従させる"
-            onClick={() => resetBackground()}
-            style={{
-              padding: "1px 5px",
-              fontSize: 10.5,
-              lineHeight: "16px",
-              cursor: "pointer",
-              border: "1px solid #b9c0c6",
-              borderRadius: 3,
-              background: "#fff",
-              color: "#6b7278",
-            }}
-          >
-            自動
-          </button>
-        )}
-      </span>
-
       {open && (
-        <div
-          role="listbox"
-          style={{
-            position: "absolute",
-            top: "calc(100% + 4px)",
-            left: 0,
-            zIndex: 60,
-            width: 300,
-            maxHeight: 340,
-            overflowY: "auto",
-            background: "#fff",
-            border: "1px solid #b9c0c6",
-            borderRadius: 5,
-            boxShadow: "0 6px 18px rgba(0,0,0,0.18)",
-            padding: 4,
-          }}
-        >
+        /* ★器は base.css の .menu / .menu-item。1行 26px 固定なので、
+             名前＋説明の2行に開くぶんだけ .cmap-item で高さを解放する。 */
+        <div className="menu cmap-menu" role="listbox" aria-label="配色">
           {COLORMAP_LIST.map((c) => (
             <button
               type="button"
@@ -2121,53 +2252,81 @@ export function ColormapControl({ disabled = false }: { disabled?: boolean }) {
               role="option"
               aria-selected={c.id === info.id}
               title={c.desc}
+              className={"menu-item cmap-item" + (c.id === info.id ? " on" : "")}
               onClick={() => {
                 setColormap(c.id);
                 setOpen(false);
               }}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                width: "100%",
-                textAlign: "left",
-                padding: "3px 5px",
-                border: "1px solid transparent",
-                borderRadius: 3,
-                cursor: "pointer",
-                background: c.id === info.id ? "#e7eef6" : "transparent",
-              }}
             >
-              <Swatch cmap={c.id} reverse={reverse} w={84} h={15} />
-              <span style={{ minWidth: 0, flex: 1 }}>
-                <span
-                  style={{
-                    display: "block",
-                    fontSize: 11.5,
-                    fontWeight: c.id === info.id ? 600 : 500,
-                    color: "#1c1f22",
-                  }}
-                >
+              <Swatch cmap={c.id} reverse={reverse} wide />
+              <span className="cmap-item-text">
+                <span className="cmap-item-name">
                   {c.label}
-                  <span style={{ color: "#8a9199", fontWeight: 400 }}>
-                    {c.bg === "dark" ? "・黒背景推奨" : ""}
-                  </span>
+                  {c.bg === "dark" && (
+                    <span className="cmap-item-bg">・黒背景推奨</span>
+                  )}
                 </span>
-                <span
-                  style={{
-                    display: "block",
-                    fontSize: 10,
-                    color: "#6b7278",
-                    whiteSpace: "normal",
-                    lineHeight: 1.25,
-                  }}
-                >
-                  {c.desc}
-                </span>
+                <span className="cmap-item-desc">{c.desc}</span>
               </span>
             </button>
           ))}
         </div>
+      )}
+    </span>
+  );
+}
+
+/**
+ * プロットの描画背景（白 / 黒）。
+ *
+ * ★**種別を問わず効く**（密度・散布・等高線・ヒストグラム）。線と点の色は
+ *   render/colormap.ts の plotInk が背景ごとに持つ。
+ * ★**UI テーマとは別のユーザー設定**なので、sun / moon のアイコンは使わない
+ *   （画面右上のテーマ切替と同じ絵になり、どちらを触っているか分からなくなる）。
+ *   文字 "白" / "黒" は2文字しかないのでセグメントでも十分に小さい。
+ * ★押下の色は base.css の button[aria-pressed="true"] が持つ。
+ * ★配色を変えると推奨背景（shared/colormaps.json の bg）が自動で当たるが、
+ *   ここを押した後はその選択を保つ（「自動」で追従に戻す）。
+ */
+export function PlotBackgroundControl() {
+  const background = useDisplayStore((s) => s.plot.background);
+  const locked = useDisplayStore((s) => s.plot.backgroundLocked);
+  const setBackground = useDisplayStore((s) => s.setBackground);
+  const resetBackground = useDisplayStore((s) => s.resetBackground);
+
+  const bgBtn = (v: Background, label: string) => (
+    <button
+      type="button"
+      key={v}
+      className="sm"
+      aria-pressed={background === v}
+      title={
+        `プロットの背景を${label}にする` +
+        (locked ? "（配色を変えてもこの選択を保つ）" : "")
+      }
+      onClick={() => setBackground(v)}
+    >
+      {label}
+    </button>
+  );
+
+  return (
+    <span className="plot-bg-ctl" role="group" aria-label="プロットの背景">
+      <span className="eyebrow">背景</span>
+      <span className="btn-group">
+        {bgBtn("light", "白")}
+        {bgBtn("dark", "黒")}
+      </span>
+      {locked && (
+        <button
+          type="button"
+          className="ghost sm"
+          title="背景を配色の推奨値に自動追従させる"
+          onClick={() => resetBackground()}
+        >
+          <Icon name="reset" size={12} />
+          自動
+        </button>
       )}
     </span>
   );

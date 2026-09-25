@@ -1,0 +1,431 @@
+/* =============================================================================
+   CytoCanvas — ゲート（ツールパレット / プロット上の重ね描き / 掘り下げメニュー）
+   =============================================================================
+   ★色・影・所要時間は tokens.css からしか取らない。唯一の例外は
+     **ゲートの線色**（GATE_COLORS = データの色）で、それは属性として
+     GateLayer.tsx が要素に直接入れる（ゲートごとに違う値なので変数にできない）。
+   ★「縁」の色 `--gate-casing` も CSS には書かない。プロットの描画背景は
+     白/黒のユーザー設定なので、実色は render/colormap.ts（プロットの色の
+     唯一の出所）から GateLayer.tsx が inline custom property で流し込む。
+   ========================================================================== */
+
+/* -----------------------------------------------------------------------------
+   ツールパレットの受け皿
+   ★プロットのデータ領域に重ねると低FSC・高SSC のあたりが隠れて作図の邪魔に
+     なるので、プロットの「外」に独立した段として出す。
+     GateLayer がこの受け皿へ portal する。
+   ★段自身は何も描かない（面も罫線も持たない）。手前にあることは
+     パレット本体の面と影が示す —— 帯の下に1px罫線を引くと、プロットの
+     枠・軸コントロールの枠と合わせて横線が3本並ぶ（90年代UIの正体）。
+   -------------------------------------------------------------------------- */
+.gate-palette-slot {
+  flex: 0 0 auto;
+  padding: var(--sp-2) var(--sp-5) var(--sp-3);
+  /* パレットが無いとき（= portal されていないとき）は高さを取らない */
+  min-height: 0;
+}
+.gate-palette-slot:empty {
+  display: none;
+}
+/* ★タイル（compact）では選択していなくてもこの段を確保する。その規則は
+   LayoutView.tsx の CSS 側にある（高さを layout/tileChrome.ts の
+   GATE_PALETTE_H_COMPACT から直に埋め込むため。数字を2箇所に書かない）。 */
+
+/* -----------------------------------------------------------------------------
+   パレット本体
+   -------------------------------------------------------------------------- */
+.gate-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  align-items: flex-start;
+}
+
+/* 受け皿に入っているとき。下向きの突起が「どのプロットのパレットか」を指す
+   （ワークシートではタイルごとに1枚出るので、指し先があるほうが迷わない）。
+   ★台は --surface-1（ボタンより **暗い / 白い** 面）。base.css のボタンが
+     --surface-2 なので、台を --surface-2 にするとボタンが台に溶けて
+     1px の枠線だけが頼りになる（＝罫線でUIを作る90年代の見え方に戻る）。 */
+.gate-callout {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  box-shadow: var(--ring), var(--shadow-sm);
+}
+/* 突起は三角形2枚（外＝枠線色 / 内＝面の色を1px ずらす）。border-color で
+   作るので実色はトークンのまま。1枚を rotate して作る手は、下端の枠線が
+   突起の真ん中を横切るので使わない。 */
+.gate-callout::before,
+.gate-callout::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: var(--sp-5);
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-color: transparent;
+}
+.gate-callout::before {
+  border-width: 7px 6px 0 6px;
+  border-top-color: var(--line);
+}
+.gate-callout::after {
+  left: calc(var(--sp-5) + 1px);
+  border-width: 6px 5px 0 5px;
+  border-top-color: var(--surface-1);
+}
+
+/* 受け皿が無いとき（後方互換の絶対配置）は、行そのものを浮いた面にする。
+   位置（left/top/z-index）だけは GateLayer.tsx が inline で持つ。
+   ★面は不透明にする。ここはプロットの真上なので、透けると下の密度と
+     ボタンの文字が混ざって読めない。 */
+.gate-toolbar:not(.gate-callout) > .gate-row {
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  box-shadow: var(--ring), var(--shadow-md);
+}
+
+/* 操作の並び。
+   ★狭いタイルでの収まりは下の .plotview.compact 節だけで完結させてある。
+     ワークシート側（worksheet.css）からこのパレットを上書きしないこと
+     （以前は LayoutView の実行時注入 CSS が !important で詰めていた）。 */
+.gate-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3);
+  row-gap: var(--sp-2);
+}
+.gate-row > .sep {
+  height: 14px;
+  margin: 0;
+}
+
+/* パレットの操作は 22px。★26px（既定の --control-h）にすると、タイルは
+   この段を常に確保している（tileChrome.ts の GATE_PALETTE_H_COMPACT = 47px）
+   ので、全タイルのプロットがその差だけ縮む。 */
+.gate-toolbar button {
+  height: var(--control-h-sm);
+}
+.gate-toolbar button.icon {
+  width: var(--control-h-sm);
+}
+.gate-toolbar button svg {
+  width: 14px;
+  height: 14px;
+}
+/* ---- タイル（compact） ----------------------------------------------------
+   ★タイルは幅が狭く、段の高さは tileChrome.ts の GATE_PALETTE_H_COMPACT
+     （47px）で**先に確保されている**。ここを超えると全タイルのプロットが
+     その分縮むので、段は 47px に収める。
+     （収まり: 段の余白 6 + 枠 2 + 台の余白 4 + ボタン 18 = 30px）
+   ------------------------------------------------------------------------- */
+.plotview.compact .gate-palette-slot {
+  padding: var(--sp-1) var(--sp-3) var(--sp-2);
+}
+.plotview.compact .gate-toolbar button {
+  height: var(--control-h-xs);
+}
+.plotview.compact .gate-toolbar button.icon {
+  width: var(--control-h-xs);
+}
+.plotview.compact .gate-toolbar button svg {
+  width: 12px;
+  height: 12px;
+}
+.plotview.compact .gate-callout {
+  padding: var(--sp-1);
+  border-radius: var(--r-sm);
+}
+/* 折り返させない。折り返すと 2段になって段の高さを超える。 */
+.plotview.compact .gate-row {
+  flex-wrap: nowrap;
+  gap: var(--sp-1);
+}
+/* 表示の切り替えと区切りはタイルでは出さない。useGateEditStore は全タイル
+   共通なので、単独表示側で切り替えれば同じ結果になる。 */
+.plotview.compact .gate-opts,
+.plotview.compact .gate-row > .sep {
+  display: none;
+}
+/* 警告は件数だけ（文はタイトルで読む）。文を出すと 2段目が伸びる。 */
+.plotview.compact .gate-warn-text {
+  display: none;
+}
+
+/* ---- 作図ツール（択一） -------------------------------------------------- */
+/* 選択中の見た目そのもの（accent の面・枠・字）は base.css の
+   `button[aria-pressed="true"]` が持つ。ここで足すのは重なりの整理だけ。
+   ★.btn-group は margin-left:-1px で枠線を重ねるので、**隣のボタンの左枠が
+     選択中のボタンの右枠の上に乗る**。持ち上げないと accent の枠が片側だけ
+     欠けて見える（base.css が .on に同じことをしているのと同じ理由）。 */
+.gate-tool[aria-pressed="true"] {
+  position: relative;
+  z-index: 1;
+}
+/* いま線を引いている間は、そのツールだけ塗りつぶす。
+   「作図中である」ことが画面のどこかに出ていないと、Esc で抜けられることに
+   気づけない。 */
+.gate-row[data-drawing="1"] .gate-tool[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* ---- モードの切り替え（作図ツールとは別物） ------------------------------ */
+/* ★これは「択一のツール」ではなく **モード**（ON の間は作図が止まる）。
+   だから連結した並びの外に置き、ON のときは accent ではなく警戒色にする
+   —— 同じ accent にすると「7つ目のツール」に見える。 */
+.gate-mode[aria-pressed="true"] {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+  font-weight: var(--fw-semi);
+}
+.gate-mode[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+}
+/* タイルでは語を落としてアイコンだけにする。行を折り返させない以上、
+   ここで幅を詰めないと6つのツールがタイルの外へ押し出される。 */
+.plotview.compact .gate-mode-text {
+  display: none;
+}
+.plotview.compact .gate-mode {
+  width: var(--control-h-xs);
+  padding: 0;
+}
+
+/* ---- 表示の切り替え（全ゲート / ラベル） --------------------------------- */
+/* ★ツールと違ってこれは**状態の設定**なので、択一の並びには入れず、
+   チェックボックス（base.css の .chk）のまま置く。アイコンのトグルにすると
+   「7つ目・8つ目のツール」に見えるうえ、何がONなのかが読めない。 */
+.gate-opts {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  font-size: var(--fs-xs);
+}
+
+/* ---- 補正前に引いたゲートの警告 ------------------------------------------ */
+/* ★面は **不透明な** --warn-surface。受け皿が無いとき（後方互換の絶対配置）
+   この行はプロットの真上に出るので、半透明の --warn-bg だと下の密度が
+   文字の裏で透けて読めなくなる。 */
+.gate-warn {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--warn-surface);
+  color: var(--warn);
+  font-size: var(--fs-2xs);
+}
+.gate-warn svg {
+  flex: none;
+}
+
+/* =============================================================================
+   プロット上の重ね描き
+   =============================================================================
+   ★プロットの描画背景は **白/黒のユーザー設定**（論文figは白、暗室では黒）。
+     GATE_COLORS は全て濃い中間色なので、白背景では芯の線がそのまま読めるが
+     黒背景では沈む。そこで輪郭・ラベル・ハンドルは常に
+       下＝明るい「縁」（--gate-casing） / 上＝芯（ゲート色）
+     の2枚重ねにする。白背景では縁が密なデータから線を浮かせ、黒背景では
+     縁が線の本体として読める。**片方だけにすると必ずどちらかで消える。**
+   ★線幅・不透明度はここ（CSS）に集約し、TSX には状態（.sel など）だけ出す。
+     破線だけは「補正前 > 軸入れ替え」の優先順位が TS 側の1箇所にあるので
+     属性のまま渡す（CSS の記述順に優先順位を持たせると壊れやすい）。
+   ========================================================================== */
+
+/* 輪郭の下敷き。fill はゲート色（属性）、stroke は縁。
+   ★縁は不透明にしない。白背景では「データを白く塗り潰す帯」になってしまい、
+     どのゲートも幅 3.6px ぶんのデータを隠す。透かすと、線を浮かせる効果は
+     残しつつ下のデータが読める。 */
+.gate-under {
+  stroke: var(--gate-casing);
+  stroke-width: 3.6px;
+  stroke-opacity: 0.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  fill-opacity: 0.035;
+}
+/* 輪郭の芯。stroke はゲート色（属性）。 */
+.gate-core {
+  fill: none;
+  stroke-width: 1.4px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+/* 区間ゲートの帯（輪郭ではなく面で示す）。fill はゲート色（属性）。 */
+.gate-band {
+  stroke: none;
+  fill-opacity: 0.05;
+}
+
+/* 選択中のゲートは**明らかに手前**にする。選ばれていないゲートは
+   opacity で一段落とす（TSX 側）。両方やらないと、10枚あるときに
+   どれを編集しているのか分からない。 */
+.gate-shape.sel .gate-under {
+  stroke-width: 5.4px;
+  stroke-opacity: 0.82;
+  fill-opacity: 0.1;
+}
+.gate-shape.sel .gate-core {
+  stroke-width: 2.4px;
+}
+.gate-shape.sel .gate-band {
+  fill-opacity: 0.1;
+}
+
+/* ---- ラベル --------------------------------------------------------------- */
+/* paint-order:stroke で「縁を先に太く塗ってから字を乗せる」。字の周りを
+   縁が縁取るので、密なデータの上でも黒背景でも読める。 */
+.gate-label {
+  paint-order: stroke;
+  stroke: var(--gate-casing);
+  stroke-width: 3.4px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  /* 件数がドラッグ中に桁ごとに揺れないようにする。 */
+  font-variant-numeric: tabular-nums;
+}
+.gate-shape.sel .gate-label {
+  font-weight: var(--fw-bold);
+}
+
+/* ---- ハンドル ------------------------------------------------------------- */
+/* ★掴める大きさに見せる。当たり判定（GateLayer の HIT_PX = 7px 半径）より
+   **小さく**描く —— 見た目より広く掴めるのは親切だが、逆は嘘になる。
+   ★下敷き（plate）は縁色の面。これが無いと、黒背景ではゲート色の枠線しか
+     残らず、密なデータの上では点が消える。 */
+.gate-handle-plate {
+  fill: var(--gate-casing);
+  fill-opacity: 0.92;
+  stroke: none;
+}
+.gate-handle {
+  fill: var(--gate-casing);
+  stroke-width: 1.8px;
+  stroke-linejoin: round;
+}
+/* 中点（クリックで頂点を挿入）と楕円の回転/中心は、**丸**で描いて角（■）と
+   区別する。TOOL_HINTS が「□ハンドルで頂点編集」と言っているので、
+   四角は既にある角、丸はそれ以外、という対応を崩さない。 */
+.gate-handle.mid {
+  stroke-width: 1.5px;
+}
+
+/* ---- 作図中のプレビュー --------------------------------------------------- */
+/* ★「まだゲートではない」ことが一目で分かるように、破線＋不透明度を落とす。
+   色はゲート色ではなく accent —— 確定していないものにデータの色を与えると、
+   既にあるゲートと見分けがつかない。accent は白背景でも黒背景でも読める
+   中間の青なので、縁を1枚敷けば両対応になる。 */
+.gate-preview-under {
+  fill: none;
+  stroke: var(--gate-casing);
+  stroke-width: 3.4px;
+  stroke-opacity: 0.45;
+  stroke-dasharray: 5 3;
+  stroke-linejoin: round;
+}
+.gate-preview {
+  fill: var(--accent);
+  fill-opacity: 0.07;
+  stroke: var(--accent);
+  stroke-width: 1.6px;
+  stroke-dasharray: 5 3;
+  stroke-linejoin: round;
+  opacity: 0.85;
+}
+/* 多角形の打った点。最初の点だけは「ここをクリックで閉じる」目標なので塗る。 */
+.gate-preview-pt {
+  fill: var(--gate-casing);
+  stroke: var(--accent);
+  stroke-width: 1.4px;
+}
+.gate-preview-pt.first {
+  fill: var(--accent);
+}
+
+/* =============================================================================
+   カーソル
+   =============================================================================
+   ★PlotView のズーム用 rect が inline で cursor:crosshair を持っており、
+     そこが最前面の当たり判定なので、ゲート操作中のカーソルは
+     **それを上書きしないと出ない**。GateLayer は「掴めるものの上に居る間」と
+     「ドラッグ中」だけ .plot-area に data-gate-cursor を立てるので、
+     その間だけ rect のカーソルを継承に落とす（＝データ領域の上に居るときだけ。
+     軸ラベルの cursor:pointer は奪わない）。
+     ズーム面のカーソルはクラス（.zoom-hit）で付いているので、
+     詳細度で勝てる（!important は不要）。
+   ========================================================================== */
+.plot-area[data-gate-cursor] .plot-svg .zoom-hit {
+  cursor: inherit;
+}
+.plot-area[data-gate-cursor="move"] { cursor: move; }
+.plot-area[data-gate-cursor="grabbing"] { cursor: grabbing; }
+.plot-area[data-gate-cursor="grab"] { cursor: grab; }
+/* 中点ハンドル。+ の付いたカーソルで「クリックすると頂点が増える」を示す。 */
+.plot-area[data-gate-cursor="copy"] { cursor: copy; }
+.plot-area[data-gate-cursor="ew"] { cursor: ew-resize; }
+.plot-area[data-gate-cursor="ns"] { cursor: ns-resize; }
+.plot-area[data-gate-cursor="nwse"] { cursor: nwse-resize; }
+.plot-area[data-gate-cursor="nesw"] { cursor: nesw-resize; }
+.plot-area[data-gate-cursor="crosshair"] { cursor: crosshair; }
+
+/* =============================================================================
+   掘り下げメニュー（右クリック → この母集団を何で開くか）
+   ★見た目は base.css の .menu / .menu-item に寄せる。位置（fixed の left/top）
+     だけを GateLayer.tsx が inline で持つ（画面端で反転させる計算があるため）。
+   ========================================================================== */
+.gate-menu {
+  user-select: none;
+}
+/* どのゲートに対する操作かを必ず見せる。色の点はゲート色（inline）。 */
+.gate-menu-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4) var(--sp-3);
+  margin-bottom: var(--sp-1);
+  border-bottom: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+}
+/* 名前は長くなりうる（"CD19- CD8+" のような自動命名がある）。
+   flex の中で縮ませるには min-width:0 が必要。 */
+.gate-menu-head > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gate-menu-head b {
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semi);
+}
+/* 種別のアイコンは一段引いて、文字を主にする。 */
+.gate-menu .menu-item > svg {
+  flex: none;
+  opacity: 0.65;
+}
+.gate-menu .menu-item:hover > svg {
+  opacity: 1;
+}
+
+/* プロット領域そのもの（.plot-area / .plot-canvas / .plot-svg / 目盛 / 軸名）は
+   plot.css だけが決める。★ここに書き戻さないこと。gates.css は plot.css より
+   後に読まれるので、同じ要素を書くと黙って上書きする（以前はそうなっていた）。 */
