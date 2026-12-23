@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
-import { launch, shoot, temp, writeFcs } from "./app.js";
+import { isDeepStrictEqual } from "node:util";
+import { launch, shoot, temp, until, writeFcs } from "./app.js";
 
 const dir = temp();
 const state = path.join(dir, "state");
@@ -47,20 +48,17 @@ async function axis(which, channel) {
 /** 左のサンプルを選ぶ。 */
 const sample = (name) => it.page.locator(".sl-row", { hasText: name }).click();
 const label = (text) => it.page.locator(".gate-label", { hasText: text });
-/** ゲートの木（名前と数）。 */
+/** ゲートの木（名前と数）。数は後から入る。 */
 async function tree(rows) {
-  await it.page.locator(".gt-row").nth(rows - 1).waitFor();
-  return it.page.locator(".gt-row").allInnerTexts();
+  const counted = (list) => list.length >= rows && list.every((row) => /\d/.test(row.split("\n").slice(1).join()));
+  return until(() => it.page.locator(".gt-row").allInnerTexts(), counted);
 }
 
-/** OS のダイアログ（open・save・export）が出るまで待って、最初に勧めてきた場所や名前を返す。 */
+/** OS のダイアログ（open・save・export・message）が出るまで待って、最初に勧めてきた場所や、文を返す。 */
 async function offered(kind) {
-  for (let i = 0; i < 80; i++) {
-    const asked = (await it.asked()).find(([what]) => what === kind);
-    if (asked) return asked[1];
-    await it.page.waitForTimeout(100);
-  }
-  throw new Error(`尋ねてこない: ${kind}`);
+  const asked = await until(async () => (await it.asked()).find(([what]) => what === kind), Boolean);
+  if (!asked) throw new Error(`尋ねてこない: ${kind}`);
+  return asked[1];
 }
 
 test("いくつかの FCS をまとめて開く", async () => {
@@ -100,11 +98,12 @@ test("名前を付けて保存する", async () => {
   await it.page.locator(".fm-name", { hasText: "きろく" }).waitFor();
   assert.ok(fs.statSync(sheet).size > 100_000);        // FCS の中身ごと
   await it.page.locator(".fm-dirty").waitFor({ state: "detached" });
-  const shown = await it.app.evaluate(({ BrowserWindow }) => {
+  const want = ["きろく", sheet, false];
+  const shown = () => it.app.evaluate(({ BrowserWindow }) => {
     const [w] = BrowserWindow.getAllWindows();
     return [w.getTitle(), w.getRepresentedFilename(), w.isDocumentEdited()];
   });
-  assert.deepEqual(shown, ["きろく", sheet, false]);
+  assert.deepEqual(await until(shown, (got) => isDeepStrictEqual(got, want)), want);
 });
 
 test("処理部分が落ちても、作業は続けられる", async () => {
@@ -116,11 +115,7 @@ test("処理部分が落ちても、作業は続けられる", async () => {
     const kids = execFileSync("pgrep", ["-lfP", String(process.pid)]).toString().split("\n");
     process.kill(parseInt(kids.find((k) => /serve\.py|cytocanvas-server/.test(k)), 10), "SIGKILL");
   });
-  let now = null;
-  for (let i = 0; i < 40 && now?.n_samples !== 2; i++) {
-    await it.page.waitForTimeout(200);
-    now = await health();
-  }
+  const now = await until(health, (h) => h?.n_samples === 2 && h.boot_id !== first.boot_id);
   assert.notEqual(now.boot_id, first.boot_id);
   assert.deepEqual([now.n_samples, now.n_gates], [2, 1]);
   await it.page.locator(".busypill").waitFor({ state: "detached" });
@@ -141,8 +136,8 @@ test("閉じるときに保存を確かめ、キャンセルなら閉じない",
   await it.page.locator(".fm-dirty").waitFor();
   await it.answer({ message: 1 });                     // キャンセル
   await it.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  assert.equal(await offered("message"), "「きろく」への変更を保存しますか？");
   await it.page.waitForTimeout(300);
-  assert.deepEqual((await it.asked()).at(-1), ["message", "「きろく」への変更を保存しますか？"]);
   assert.equal(await label("陽性").count(), 1);
   await it.answer({ message: 0 });                     // 保存
   await it.close();
@@ -199,8 +194,6 @@ test("保存しないで閉じても、次に続きから始められる", async
   await it.page.locator("section", { hasText: "最近のフォルダ" }).locator(".st-open").first().click();
   assert.equal(await offered("open"), dir);
   await it.page.locator(".st-open").first().click();   // 「前の作業に戻る」
-  await tree(3);
-  await it.page.waitForTimeout(400);
-  assert.deepEqual(await tree(3), before);
+  assert.deepEqual(await until(() => tree(3), (now) => isDeepStrictEqual(now, before)), before);
   assert.deepEqual(it.errors, []);
 });

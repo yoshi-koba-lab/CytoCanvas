@@ -65,7 +65,9 @@ say "アプリにする"
 MIN="$(find "$SRC/server" -type f \( -name '*.so' -o -name '*.dylib' -o -name cytocanvas-server \) -print0 \
   | xargs -0 -n 50 otool -l | awk '$1 == "minos" {print $2}' | sort -uV | tail -1)"
 echo "macOS $MIN 以降"
-(cd "$SRC/desktop" && CSC_IDENTITY_AUTO_DISCOVERY=false node_modules/.bin/electron-builder --mac dmg "--$ARCH" --publish never \
+# 署名は証明書を使わない簡易なもの。GitHub の PR でも省かせない（省くと、署名が壊れたアプリになって動かない）
+(cd "$SRC/desktop" && CSC_IDENTITY_AUTO_DISCOVERY=false CSC_FOR_PULL_REQUEST=true \
+  node_modules/.bin/electron-builder --mac dmg "--$ARCH" --publish never \
   "-c.extraMetadata.version=$VERSION" "-c.mac.minimumSystemVersion=$MIN")
 APP="$(ls -d "$SRC"/out/mac*/CytoCanvas.app)"
 codesign --verify --deep --strict "$APP"

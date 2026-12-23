@@ -20,6 +20,7 @@ beforeEach(() => {
 afterEach(async () => {
   // 開いた画面を閉じる。閉じ忘れると、遅れて送る分が次のテストのサーバに届く
   for (const close of pages.splice(0)) await close();
+  srv.closePages();
   (globalThis as { fetch: unknown }).fetch = realFetch;
   vi.useRealTimers();
 });
@@ -370,8 +371,8 @@ describe("別の書類に替える", () => {
       p.layout().setTileSize(300 + i);
       await new Promise((r) => setTimeout(r, 20));
     }
-    expect(srv.calls("PUT /api/session/client").filter((b) => b.baseline)).toHaveLength(1);
-    expect(srv.doc.layout?.tile_w).not.toBe(303);     // その後の操作は、まだ
+    const saved = srv.calls("PUT /api/session/client").filter((b) => b.baseline);
+    expect(saved.map((b) => (b.layout as Layout).tile_w)).toEqual([420]);   // 開いた時点のまま
     await p.flush();
     expect(srv.doc.layout?.tile_w).toBe(303);
     expect(srv.unsaved).toBe(true);

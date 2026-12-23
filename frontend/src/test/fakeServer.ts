@@ -49,6 +49,12 @@ interface Saved {
 }
 
 export class FakeServer {
+  /**
+   * 閉じた画面の印（X-Page）。閉じた後もタイマーで要求が来るので、どのサーバも答えない。
+   * ★答えると、前のテストの画面が次のテストの書類を開き、書き換えてしまう（遅い機械で起きる）。
+   */
+  private static closed = new Set<string>();
+  private pages = new Set<string>();
   boot = "boot-1";
   session: string | null = null;
   doc = emptyDoc();
@@ -69,6 +75,11 @@ export class FakeServer {
   private rev = 0;
   private edits = new Map<string, number>();
   private page = "";
+
+  /** このサーバに繋いだ画面を、すべて閉じる（テストの終わり）。 */
+  closePages(): void {
+    for (const page of this.pages) FakeServer.closed.add(page);
+  }
 
   calls(prefix: string): Record<string, unknown>[] {
     return this.log.filter((x) => x.call.startsWith(prefix)).map((x) => x.body);
@@ -126,12 +137,15 @@ export class FakeServer {
     input: unknown,
     init?: { method?: string; body?: string; headers?: Record<string, string> },
   ): Promise<Response> => {
+    const page = init?.headers?.["X-Page"] ?? "";
+    if (FakeServer.closed.has(page)) return new Promise<Response>(() => {});
+    if (page) this.pages.add(page);
     const url = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
     const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
     this.log.push({ call: `${method} ${url}`, body });
     if (this.down) throw new TypeError("Failed to fetch");
-    this.page = init?.headers?.["X-Page"] ?? "";
+    this.page = page;
     const seen = init?.headers?.["X-Session"];
     const before = this.content();
     const out =

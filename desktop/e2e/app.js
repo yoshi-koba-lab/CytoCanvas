@@ -9,14 +9,29 @@ import { _electron } from "playwright-core";
 const DESKTOP = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 /** 組み立てたアプリを試すときは、その実行ファイル。無ければ、このフォルダの殻を直接動かす。 */
 const PACKED = process.env.CYTOCANVAS_APP;
+/** GitHub の機械は手元の何倍も遅いので、その分だけ長く待つ。 */
+const PATIENCE = process.env.CI ? 5 : 1;
+/** 最初の画面が出るまで。入れた直後の1回目は、macOS の検査で長くかかる（server.js の START_MS）。 */
+const START_MS = 60_000;
 
 export const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), "cytocanvas-e2e-"));
+
+/** `ok` に合うまで聞き直して、最後の答えを返す（時間が過ぎたら、合わないままの答え）。 */
+export async function until(ask, ok) {
+  const end = Date.now() + 8000 * PATIENCE;
+  for (;;) {
+    const got = await ask();
+    if (ok(got) || Date.now() > end) return got;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
 
 /**
  * 起動して、最初の画面が出るまで待つ。`answers` は、OS のダイアログへの答え
  * （save・export: 保存先。無ければ取り消し、message: 押すボタンの番号）。後から `answer()` で変えられる。
  */
 export async function launch({ state, port, answers = {} }) {
+  const began = Date.now();
   const app = await _electron.launch({
     executablePath: PACKED ?? electron,
     args: PACKED ? [] : [DESKTOP],
@@ -43,11 +58,12 @@ export async function launch({ state, port, answers = {} }) {
     });
   });
   const page = await app.firstWindow();
-  page.setDefaultTimeout(6000);
+  page.setDefaultTimeout(6000 * PATIENCE);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
-  await page.waitForURL(/^http:\/\/127\.0\.0\.1:/);
+  await page.waitForURL(/^http:\/\/127\.0\.0\.1:/, { timeout: START_MS });
   await page.waitForSelector(".start:not([aria-busy]), .main");
+  console.log(`起動 ${((Date.now() - began) / 1000).toFixed(1)} 秒`);
   const it = {
     app,
     page,
