@@ -33,6 +33,19 @@ class TiffPage:
     y_resolution: float | None = None
 
 
+#: 1つの細胞の画像（全チャネル）は、大きくても数 MB。これを超えるものは作り物とみなす。
+_MAX_BYTES = 64 << 20
+_MAX_PAGES = 64
+
+
+def _spend(room: int, width: int, height: int, itemsize: int = 4) -> int:
+    """このページを読んだ後に残る枠。★読む前に呼ぶ（広げてからでは遅い）。"""
+    room -= width * height * itemsize
+    if room < 0:
+        raise CellViewError(f"TIFF の画像が大きすぎる（{width}×{height}）")
+    return room
+
+
 class _NeedsPillow(Exception):
     """自前の読み手では読まない形（圧縮・タイル・多サンプル等）。Pillow に任せる。"""
 
@@ -70,7 +83,8 @@ def _tag_text(buf: bytes, entry: tuple[int, int, int] | None) -> str:
     return raw.decode("utf-8", "replace").strip()
 
 
-def _read_page(buf: bytes, e: str, tags: dict[int, tuple[int, int, int]]) -> TiffPage:
+def _read_page(buf: bytes, e: str, tags: dict[int, tuple[int, int, int]],
+               room: int) -> TiffPage:
     def first(tag: int, default: float | None = None) -> float | None:
         if tag not in tags:
             return default
@@ -101,17 +115,18 @@ def _read_page(buf: bytes, e: str, tags: dict[int, tuple[int, int, int]]) -> Tif
     counts = ([int(v) for v in _tag_values(buf, e, tags[_TAG_STRIP_COUNTS])]
               if _TAG_STRIP_COUNTS in tags else [])
     dt = np.dtype(kind).newbyteorder(e)
+    _spend(room, width, height, dt.itemsize)
     need = width * height * dt.itemsize
-    chunks: list[bytes] = []
+    raw = bytearray()
     for i, off in enumerate(offsets):
+        if len(raw) >= need:
+            break
         n = counts[i] if i < len(counts) else need
         if off + n > len(buf):
             raise CellViewError("TIFF のストリップがファイルの外にある")
         chunk = buf[off: off + n]
-        if compression != 1:
-            chunk = zlib.decompress(chunk)
-        chunks.append(chunk)
-    raw = b"".join(chunks)
+        raw += (chunk if compression == 1
+                else zlib.decompressobj().decompress(chunk, need - len(raw)))
     if len(raw) < need:
         raise CellViewError("TIFF のストリップがページの大きさに足りない")
     data = np.frombuffer(raw, dtype=dt, count=width * height).reshape(height, width)
@@ -135,8 +150,10 @@ def _pillow_pages(buf: bytes) -> list[TiffPage]:
     except Exception as exc:
         raise CellViewError(f"TIFF として開けない: {exc}")
     pages: list[TiffPage] = []
-    for i in range(int(getattr(im, "n_frames", 1))):
+    room = _MAX_BYTES
+    for i in range(min(int(getattr(im, "n_frames", 1)), _MAX_PAGES)):
         im.seek(i)
+        room = _spend(room, *im.size)
         arr = np.asarray(im)
         if arr.ndim != 2:
             raise CellViewError("1ページ1チャネルの TIFF ではない（カラー画像など）")
@@ -155,7 +172,7 @@ def _pillow_pages(buf: bytes) -> list[TiffPage]:
     return pages
 
 
-def read_tiff_pages(buf: bytes, max_pages: int = 64) -> list[TiffPage]:
+def read_tiff_pages(buf: bytes) -> list[TiffPage]:
     """TIFF の全ページ（ファイルの並び順）。
 
     Image Extractor の書く形（非圧縮ストリップ・1ページ1チャネル・float32・どちらの
@@ -178,8 +195,9 @@ def read_tiff_pages(buf: bytes, max_pages: int = 64) -> list[TiffPage]:
     pages: list[TiffPage] = []
     offset = struct.unpack_from(f"{e}I", buf, 4)[0]
     seen: set[int] = set()
+    room = _MAX_BYTES
     try:
-        while offset and offset not in seen and len(pages) < max_pages:
+        while offset and offset not in seen and len(pages) < _MAX_PAGES:
             seen.add(offset)
             if offset + 2 > len(buf):
                 raise CellViewError("TIFF のディレクトリがファイルの外にある")
@@ -193,7 +211,8 @@ def read_tiff_pages(buf: bytes, max_pages: int = 64) -> list[TiffPage]:
                 size = _TYPE_SIZE.get(typ, 1) * count
                 vat = at + 8 if size <= 4 else struct.unpack_from(f"{e}I", buf, at + 8)[0]
                 tags[tag] = (typ, count, vat)
-            pages.append(_read_page(buf, e, tags))
+            pages.append(_read_page(buf, e, tags, room))
+            room = _spend(room, *pages[-1].data.shape)
             nxt = offset + 2 + 12 * n
             offset = struct.unpack_from(f"{e}I", buf, nxt)[0] if nxt + 4 <= len(buf) else 0
     except _NeedsPillow:

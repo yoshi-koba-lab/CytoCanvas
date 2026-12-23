@@ -130,6 +130,12 @@ def health() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 組み立てた画面の配信（あるときだけ）
 # ---------------------------------------------------------------------------
+#: 画面の中で動くのは、このサーバが配ったスクリプトだけ。ワークシートやサンプルの名前に命令が
+#: 紛れていても動かず、外の場所とも通信できない。ほかのページの枠の中にも出さない。
+CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+       "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
 class Web(StaticFiles):
     """画面のファイル。``index.html`` は毎回確かめさせる。
 
@@ -142,6 +148,8 @@ class Web(StaticFiles):
         hashed = path.startswith("assets/")
         res.headers["Cache-Control"] = \
             "public, max-age=31536000, immutable" if hashed else "no-cache"
+        res.headers["Content-Security-Policy"] = CSP
+        res.headers["X-Content-Type-Options"] = "nosniff"
         return res
 
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import os
+import zipfile
 from typing import Any
 
 from fastapi import APIRouter
@@ -22,6 +23,7 @@ from core import appdirs
 from core import derived as core_derived
 from core import bundle, workspace as core_ws, wscheck
 from core.fcsfile import ByteSource
+from core.hostile import clean_gate
 from . import deps, fs, images
 from .autosaver import get_autosaver
 from .models import (WorkspaceEstimateRequest,
@@ -265,7 +267,7 @@ def apply_doc(doc: dict[str, Any], open_missing: bool = False,
         state.created = doc.get("created")
         state.gates.clear()
         for g in doc.get("gates") or []:
-            state.gates[str(g["id"])] = dict(g)
+            state.gates[str(g["id"])] = clean_gate(g)
         state.displays.clear()
         state.ranges.clear()
         for c in doc.get("channels") or []:
@@ -486,7 +488,7 @@ def load(req: WorkspaceLoadRequest) -> Any:
                 "（.Experiment なら POST /api/bdimport で取り込むこと）")
         else:
             doc = core_ws.load(path)
-    except (ValueError, OSError, KeyError) as exc:
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
         raise deps.bad_request("WORKSPACE_LOAD_FAILED",
                                f"読み込みに失敗した: {type(exc).__name__}: {exc}",
                                path=path)

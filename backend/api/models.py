@@ -9,9 +9,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+from core.hostile import gate_color
 
 
 class Req(BaseModel):
@@ -69,7 +71,7 @@ class GateSpec(BaseModel):
     only_group: str | None = None
     #: {"group:<id>" | "<sample_id>": 形のキー}。そのグループ・サンプルでだけ使う形
     variants: dict[str, dict[str, Any]] | None = None
-    color: str | None = None
+    color: Annotated[str | None, BeforeValidator(gate_color)] = None
     imported_from: str | None = None
 
 

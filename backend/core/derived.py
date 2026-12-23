@@ -35,7 +35,9 @@ def pack(values: np.ndarray, kind: str) -> str:
 
 
 def unpack(text: str, n: int, kind: str) -> np.ndarray:
-    code = np.frombuffer(zlib.decompress(base64.b64decode(text)), dtype="<u2")
+    # 1つ余分にまで広げれば、数が合わないことは分かる（作り物の大きな中身を広げきらない）
+    raw = zlib.decompressobj().decompress(base64.b64decode(text), 2 * n + 2)
+    code = np.frombuffer(raw[:len(raw) // 2 * 2], dtype="<u2")
     if code.shape != (n,):
         raise ValueError(f"細胞の数が合わない（{code.size} != {n}）")
     v = code.astype(np.float32)

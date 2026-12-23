@@ -35,6 +35,7 @@ from typing import Any, Iterator
 from .bdbin import (IDENT_RE, KIND_BOOL, KIND_OBJECT, KIND_STRING, MAGIC, find_type,
                     model_region_end, object_extent, payload_body, read_field_list,
                     read_printable_string, typename_table, u16, u32)
+from .hostile import gate_color, read_member
 
 # ゲート種別（EMD の文字列）→ ワークスペース JSON の type
 GATE_TYPE_MAP: dict[str, str] = {
@@ -648,7 +649,7 @@ def list_parts(path: str) -> dict[str, Any]:
         sizes = {n: z.getinfo(n).file_size for n in names}
         rels_xml = ""
         if "_rels/.rels" in names:
-            rels_xml = z.read("_rels/.rels").decode("utf-8-sig", "replace")
+            rels_xml = read_member(z, "_rels/.rels").decode("utf-8-sig", "replace")
     rels: list[dict[str, str]] = []
     for m in re.finditer(r'<Relationship\b([^>]*)/>', rels_xml):
         attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
@@ -672,7 +673,7 @@ def read_method_document(path: str) -> bytes:
     """``.Experiment`` から ``ExperimentMethodDocument`` のバイト列を取り出す（読み取りのみ）。"""
     parts = list_parts(path)
     with zipfile.ZipFile(path, "r") as z:
-        return z.read(parts["method_document"])
+        return read_member(z, parts["method_document"])
 
 
 def read_experiment(path: str) -> dict[str, Any]:
@@ -870,7 +871,7 @@ def to_workspace_gates(exp: dict[str, Any],
             "space": "analysis",
             "comp_key": None,
             "applies_to": applies_to,
-            "color": g.get("color"),
+            "color": gate_color(g.get("color")),
             "imported_from": f".Experiment:{g['id']}",
         }
         if gtype == "rect":
