@@ -12,20 +12,7 @@
     <link rel="alternate icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#0b0e13" />
-    <script>
-      /* ★React より先に当てる。あとから当てると、明るい既定色が一瞬見えて
-         「白くフラッシュする」（暗いテーマでは特に目立つ）。 */
-      (function () {
-        if (window.cytocanvas) document.documentElement.classList.add("in-app");
-        try {
-          var t = localStorage.getItem("cytocanvas.theme");
-          document.documentElement.setAttribute(
-            "data-theme", t === "light" ? "light" : "dark");
-        } catch (e) {
-          document.documentElement.setAttribute("data-theme", "dark");
-        }
-      })();
-    </script>
+    <script src="/theme.js"></script>
   </head>
   <body>
     <div id="root"></div>

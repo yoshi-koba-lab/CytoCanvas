@@ -61,6 +61,8 @@ export async function launch({ state, port, answers = {} }) {
   page.setDefaultTimeout(6000 * PATIENCE);
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
+  // CSP（api/main.py）が止めたもの。画面が使うものまで止めていないかを、どのテストでも見張る。
+  page.on("console", (m) => /Content Security Policy/.test(m.text()) && errors.push(m.text()));
   await page.waitForURL(/^http:\/\/127\.0\.0\.1:/, { timeout: START_MS });
   await page.waitForSelector(".start:not([aria-busy]), .main");
   console.log(`起動 ${((Date.now() - began) / 1000).toFixed(1)} 秒`);

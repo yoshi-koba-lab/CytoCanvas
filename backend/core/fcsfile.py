@@ -17,6 +17,7 @@ from typing import Sequence
 import numpy as np
 
 from . import fcs
+from .hostile import read_member
 
 #: 一度に読む量。小さくしすぎると読み込みの呼び出しが増え、大きいとメモリを食う。
 _CHUNK_BYTES = 16 << 20
@@ -64,7 +65,7 @@ class ByteSource:
         with zipfile.ZipFile(path) as z:
             info = z.getinfo(member)
             if info.compress_type != zipfile.ZIP_STORED:
-                return cls(buf=z.read(member))
+                return cls(buf=read_member(z, info))
         with open(path, "rb") as fh:
             fh.seek(info.header_offset)
             head = fh.read(30)

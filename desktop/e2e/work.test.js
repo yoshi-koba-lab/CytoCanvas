@@ -18,7 +18,10 @@ let it;
 before(async () => {
   it = await launch({ state, port });
 });
-afterEach((t) => shoot(it, t));
+afterEach(async (t) => {
+  await shoot(it, t);
+  assert.deepEqual(it.errors.splice(0), []);
+});
 after(async () => {
   await it?.app.close().catch(() => undefined);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -181,6 +184,20 @@ test("イベントを FCS で書き出す名前は、元のファイルと重な
   assert.equal(await offered("export"), "tube_A_events.fcs");
 });
 
+test("画面に命令が紛れ込んでも、動かない", async () => {
+  const ran = await it.page.evaluate(() => new Promise((done) => {
+    const box = document.createElement("div");
+    box.innerHTML = '<img src="nothing" onerror="window.ran = 1">';
+    box.firstChild.addEventListener("error", () => {
+      box.remove();
+      done("ran" in window);
+    });
+    document.body.append(box);
+  }));
+  assert.equal(ran, false);
+  assert.equal((await until(() => it.errors.splice(0), (list) => list.length)).length, 1);
+});
+
 test("保存しないで閉じても、次に続きから始められる", async () => {
   await it.page.getByRole("button", { name: "多角形" }).click();
   for (const p of [[0.1, 0.1], [0.3, 0.1], [0.3, 0.9], [0.1, 0.9]]) await it.page.mouse.click(...(await at(...p)));
@@ -195,5 +212,4 @@ test("保存しないで閉じても、次に続きから始められる", async
   assert.equal(await offered("open"), dir);
   await it.page.locator(".st-open").first().click();   // 「前の作業に戻る」
   assert.deepEqual(await until(() => tree(3), (now) => isDeepStrictEqual(now, before)), before);
-  assert.deepEqual(it.errors, []);
 });

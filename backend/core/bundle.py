@@ -23,6 +23,7 @@ import zipfile
 import zlib
 from typing import Any
 
+from .hostile import member_info, read_member
 from .version import NAME
 from .workspace import dumps, migrate, now
 
@@ -120,7 +121,7 @@ class BundleMemberRef:
         """member の読み取りストリームを開く。"""
         z = zipfile.ZipFile(self.path)
         try:
-            return _ZipMemberReader(z, z.open(self.member, "r"))
+            return _ZipMemberReader(z, z.open(member_info(z, self.member), "r"))
         except Exception:
             z.close()
             raise
@@ -555,12 +556,12 @@ def read_bundle(path: str, with_data: bool = True) -> dict[str, Any]:
             raise ValueError(
                 f"{os.path.basename(path)} はワークシートでない"
                 f"（ZIP だが {BUNDLE_DOC} が入っていない）")
-        doc = migrate(json.loads(z.read(BUNDLE_DOC).decode("utf-8")))
+        doc = migrate(json.loads(read_member(z, BUNDLE_DOC).decode("utf-8")))
 
         manifest: dict[str, Any] | None = None
         if BUNDLE_MANIFEST in names:
             try:
-                m = json.loads(z.read(BUNDLE_MANIFEST).decode("utf-8"))
+                m = json.loads(read_member(z, BUNDLE_MANIFEST).decode("utf-8"))
                 manifest = m if isinstance(m, dict) else None
             except (ValueError, UnicodeDecodeError) as exc:
                 warnings.append(f"{BUNDLE_MANIFEST} を読めない（{exc}）。"
@@ -601,7 +602,7 @@ def read_bundle(path: str, with_data: bool = True) -> dict[str, Any]:
             if not with_data:
                 embedded.append(sid)
                 continue
-            data = z.read(member)
+            data = read_member(z, member)
             got = hashlib.sha256(data).hexdigest()
             if isinstance(want, str) and want and got.lower() != want.lower():
                 warnings.append(

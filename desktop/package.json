@@ -1,7 +1,7 @@
 {
   "name": "cytocanvas",
   "productName": "CytoCanvas",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "フローサイトメトリーの解析",
   "author": "Yoshihiko Kobayashi",

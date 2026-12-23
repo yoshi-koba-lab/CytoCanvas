@@ -53,6 +53,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
+from .hostile import read_member
 from .tiffpages import CellViewError, TiffPage, read_tiff_pages
 
 # ---------------------------------------------------------------------------
@@ -510,8 +511,11 @@ class TiffZipSource(_IndexedTiffSource):
         if i < 0:
             raise CellViewError(f"イベント {event} に画像が無い")
         info = self._infos[int(self._where[i])]
-        with self._lock:
-            buf = self._zf.read(info)
+        try:
+            with self._lock:
+                buf = read_member(self._zf, info)
+        except zipfile.BadZipFile as exc:
+            raise CellViewError(str(exc)) from exc
         return image_from_pages(event, read_tiff_pages(buf), self.transpose)
 
     def close(self) -> None:

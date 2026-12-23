@@ -189,6 +189,7 @@ export class CanvasPainter implements Painter {
 
 // ---------------------------------------------------------------------------
 const n2 = (v: number) => String(Math.round(v * 100) / 100);
+/** ★文字も色も、必ずこれを通してから SVG に書く。ワークシートに書かれた文字列が入ってくる。 */
 const esc = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -204,8 +205,8 @@ export class SvgPainter implements Painter {
   }
 
   private static look(s: ShapeStyle): string {
-    const out = [`fill="${s.fill ?? "none"}"`];
-    if (s.stroke) out.push(`stroke="${s.stroke}" stroke-width="${n2(s.width ?? 1)}" stroke-linejoin="round"`);
+    const out = [`fill="${esc(s.fill ?? "none")}"`];
+    if (s.stroke) out.push(`stroke="${esc(s.stroke)}" stroke-width="${n2(s.width ?? 1)}" stroke-linejoin="round"`);
     if ((s.alpha ?? 1) < 1) out.push(`opacity="${s.alpha}"`);
     return out.join(" ");
   }
@@ -237,7 +238,7 @@ export class SvgPainter implements Painter {
       : `x="${n2(x)}" y="${n2(y + drop(t))}"`;
     this.parts.push(
       `<text ${at} font-family="${FONT_STACK}" font-size="${n2(t.size)}"` +
-        `${t.bold ? ' font-weight="700"' : ""} fill="${t.color}" text-anchor="${anchor}" ` +
+        `${t.bold ? ' font-weight="700"' : ""} fill="${esc(t.color)}" text-anchor="${anchor}" ` +
         `xml:space="preserve">${esc(s)}</text>`,
     );
   }
