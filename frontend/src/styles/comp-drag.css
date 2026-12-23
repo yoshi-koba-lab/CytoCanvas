@@ -1,0 +1,235 @@
+/* =============================================================================
+   ★ドラッグ補正モード（components/CompDragLayer.tsx）
+
+   プロット枠（軸の内側）にぴったり重ねる層。ON の間だけ出る。
+   pointer-events を取るのはこの層だけなので、ゲート作図・ズームドラッグとは
+   自動的に排他になる（GateLayer 側も window capture の入口で降りている）。
+   ★軸の外側（目盛・軸名・軸の操作）には掛けない。
+   ========================================================================== */
+.comp-drag-layer {
+  position: absolute;
+  /*
+    ★ここはトークン（--z-overlay 等）にしない。プロットのタイル内で
+      canvas / gate svg / 軸ポップアップと**相対的に**積む数字であり、
+      アプリ全体の層（メニュー・モーダル）とは無関係。上げると軸ポップアップが
+      この層の下に潜る。
+  */
+  z-index: 5;
+  cursor: ns-resize;
+  /* ドラッグでテキスト選択が走らないように */
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  /* 枠を出して「今は補正モード」と分かるようにする（1px なのでデータは隠さない） */
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+/* ★対角線のどちら側かで**カーソルの形**だけを変える。
+   文字での説明は一切出さないので、これが唯一の手がかり。
+   右下 = 縦ドラッグ（S[X→Y]） / 左上 = 横ドラッグ（S[Y→X]）。 */
+.comp-drag-layer.ns {
+  cursor: ns-resize;
+}
+.comp-drag-layer.ew {
+  cursor: ew-resize;
+}
+/*
+  ★効かない組み合わせ（散乱軸・ヒストグラム・同一チャネル）。
+    以前は枠の色が灰色に変わるだけで、押すまで分からなかった。
+    文字は出さないので、**赤い枠 + ごく薄い赤の面**で示す。
+    面まで出すのは「押しても無駄」を触る前に伝えるため。
+*/
+.comp-drag-layer.blocked {
+  cursor: not-allowed;
+  outline-color: var(--err);
+  /*
+    ★ここだけは **半透明の --err-bg** が正しい（--err-surface は不透明なので
+      プロットのデータを完全に隠す）。「押しても効かない」と伝えつつ、
+      何のプロットかは見えていないといけない。
+  */
+  background: var(--err-bg);
+}
+/*
+  ★いまどちらの領域に居るかを、対角線の片側だけを淡く染めて示す。
+    これも文字を使わない手がかり。ホバー中だけ・ごく薄く（データを隠さない）。
+*/
+.comp-drag-layer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
+  pointer-events: none;
+}
+/* 右下の三角（縦ドラッグ側）。対角線は左下 (0,h) → 右上 (w,0)。 */
+.comp-drag-layer.ns::after {
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
+}
+/* 左上の三角（横ドラッグ側）。 */
+.comp-drag-layer.ew::after {
+  clip-path: polygon(0 0, 100% 0, 0 100%);
+}
+.comp-drag-layer.ns:hover::after,
+.comp-drag-layer.ew:hover::after {
+  opacity: 0.06;
+}
+/* 掴んでいる間・効かないときは染めない（プレビューを濁らせるだけ）。 */
+.comp-drag-layer.dragging::after,
+.comp-drag-layer.blocked::after {
+  opacity: 0;
+}
+
+/*
+  元データの取り直し中。★このファイルの中で .ns / .ew より **後ろ**に書く
+  （同じ詳細度なので後勝ち）。以前はインライン style で cursor を上書きしていた。
+*/
+.comp-drag-layer.settling {
+  cursor: progress;
+}
+
+.comp-drag-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  /* ★掴んでいる間と確定の保持中だけ出す（.on）。出しっぱなしにすると
+     サーバの絵とプレビューが二重に見える。 */
+  display: none;
+  image-rendering: pixelated;
+  /*
+    ★背景色を必ず敷く。ランク 0（データ無し）のビンは透明なので、敷かないと
+      **下にある古いプロット**が透けて二重に見える（実測: シアー前の斜めの
+      バンドが preview に重なって残った）。--comp-plot-bg は JS が
+      render/colormap.ts の backgroundCss() から入れる。★これは UI テーマでは
+      なく**プロットの描画背景**（論文fig用のユーザー設定）なのでトークンでは
+      決められない。
+  */
+  background: var(--comp-plot-bg);
+}
+.comp-drag-canvas.on {
+  display: block;
+}
+.comp-drag-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+/* ---- 左下→右上の対角破線（2つの領域の境目）--------------------------------
+   ★控えめにしてデータを隠さない。ただし「どこで向きが変わるか」の唯一の
+     手がかりなので、描画背景（黒 or 白）に沈まないよう縁を1本敷く。 */
+.comp-drag-diag-halo {
+  stroke: var(--comp-plot-bg);
+  stroke-width: 3;
+  opacity: 0.55;
+  fill: none;
+}
+.comp-drag-diag {
+  /* 中間の灰色。黒地でも白地でも読める唯一のトークン。 */
+  stroke: var(--text-2);
+  stroke-width: 1;
+  stroke-dasharray: 6 5;
+  fill: none;
+}
+
+/* ---- 基準線（陰性 / 陽性の中央値）------------------------------------------
+   ★合わせる目印なので機能する。添える文字は**数値だけ**。
+   ★プロットの描画背景は黒・白どちらにもなる。線と文字の下に
+     「背景色そのもの」で縁を描いて、どちらでも読めるようにする
+     （UI トークンの色は片方の背景で必ず沈むため、色ではなく縁で解決する）。 */
+.comp-ref-halo {
+  stroke: var(--comp-plot-bg);
+  /* 本線（1.4〜1.6）の左右に 1px ずつ出る太さ。 */
+  stroke-width: 3.6;
+  opacity: 0.75;
+  fill: none;
+}
+.comp-ref {
+  fill: none;
+}
+.comp-ref.neg {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+.comp-ref.pos {
+  stroke: var(--warn);
+  stroke-width: 1.4;
+  stroke-dasharray: 5 4;
+}
+.comp-drag-lbl {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semi);
+  font-variant-numeric: tabular-nums;
+  paint-order: stroke;
+  stroke: var(--comp-plot-bg);
+  stroke-width: 2.5px;
+  stroke-linejoin: round;
+}
+.comp-drag-lbl.neg {
+  fill: var(--accent);
+}
+.comp-drag-lbl.pos {
+  fill: var(--warn);
+}
+
+/* ---- 係数の値（★ドラッグ中だけ・数値のみ）--------------------------------- */
+.comp-drag-coef {
+  position: absolute;
+  right: var(--sp-2);
+  top: var(--sp-2);
+  max-width: calc(100% - var(--sp-5));
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  box-shadow: var(--ring), var(--shadow-sm);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semi);
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+/* ---- 元データの取り直し中の印 -----------------------------------------------
+   ★文字は出さない。隅で息をする点ひとつだけ。この点が出ている間に
+     掴んだ操作は保留になり、消えた瞬間からそのまま合わせられる。 */
+.comp-drag-busy {
+  position: absolute;
+  right: var(--sp-3);
+  top: var(--sp-3);
+  width: 11px;
+  height: 11px;
+  /*
+    ★縁は**プロットの描画背景そのもの**で描く（基準線と同じ手）。黒地でも
+      白地でも点の輪郭が立つ。UI トークンの色を縁にすると、片方の背景で必ず沈む。
+  */
+  border: 3px solid var(--comp-plot-bg);
+  border-radius: var(--r-full);
+  background: var(--accent);
+  pointer-events: none;
+  /*
+    ★持続時間はトークンから作る（生の 1.1s を書かない）。
+      prefers-reduced-motion では --t-slow が 0ms になり、アニメーションが
+      走らず**点は出たまま**になる ― 情報は失わない。
+  */
+  animation: comp-busy calc(var(--t-slow) * 4) var(--ease) infinite;
+}
+/*
+  ★消えるところまで振らない。実測で、暗い描画背景では谷（0.2）のあいだ
+    点が完全に見えなくなり、「掴んでも保留になる」合図を落としていた。
+    息をしていると分かる程度に留める。
+*/
+@keyframes comp-busy {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}

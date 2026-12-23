@@ -1,22 +1,11 @@
-/**
- * ワークシート保存ダイアログの計算部分（store/workspaceSave.ts）。
- *
- * ★ここが壊れると、ユーザは「埋め込みあり / なし」をサイズで選べなくなる。
- *   固定すること:
- *     - 拡張子の補完（.fcsws.json）で元の入力を壊さない
- *     - サーバのキー名が違っても見積りを拾える（拾えないときは null で「—」）
- *     - サーバに見積りが無くても **概算で必ず数字を出す**
- *     - 埋め込みありは必ず「なし」より大きい（選択の意味が逆転しない）
- */
+/** ワークシートのファイル名と大きさの扱い（store/workspaceSave.ts）。 */
 import { describe, expect, it } from "vitest";
 import {
   WS_BUNDLE_SUFFIX,
   WS_SUFFIX,
-  estimateLine,
-  estimateLocally,
   formatFileSize,
   normalizeWsPath,
-  pickEstimate,
+  switchWsSuffix,
 } from "./workspaceSave.ts";
 
 describe("normalizeWsPath", () => {
@@ -65,119 +54,16 @@ describe("formatFileSize", () => {
   });
 });
 
-describe("pickEstimate（サーバのキー名の揺れを吸収する）", () => {
-  it("bytes_embedded / bytes_linked", () => {
-    expect(pickEstimate({ bytes_embedded: 100, bytes_linked: 10 }, true)).toEqual({
-      embedded: 100,
-      linked: 10,
-    });
+describe("switchWsSuffix（入れ方を切り替えたとき）", () => {
+  it("付いている拡張子を取り替える", () => {
+    expect(switchWsSuffix("/d/a.facsws", false)).toBe("/d/a.fcsws.json");
+    expect(switchWsSuffix("/d/a.fcsws.json", true)).toBe("/d/a.facsws");
+    expect(switchWsSuffix("/d/a.json", true)).toBe("/d/a.facsws");
   });
 
-  it("embedded / linked（数値でも {bytes} でも）", () => {
-    expect(pickEstimate({ embedded: 100, linked: 10 }, true)).toEqual({
-      embedded: 100,
-      linked: 10,
-    });
-    expect(
-      pickEstimate({ embedded: { bytes: 100 }, linked: { bytes: 10 } }, true),
-    ).toEqual({ embedded: 100, linked: 10 });
-  });
-
-  it("with_events / without_events", () => {
-    expect(pickEstimate({ with_events: 7, without_events: 3 }, true)).toEqual({
-      embedded: 7,
-      linked: 3,
-    });
-  });
-
-  it("bytes 1つしか返さない実装は、聞いた側に入れる", () => {
-    expect(pickEstimate({ bytes: 42 }, true)).toEqual({ embedded: 42, linked: null });
-    expect(pickEstimate({ bytes: 42 }, false)).toEqual({ embedded: null, linked: 42 });
-  });
-
-  it("読めない応答は両方 null（0 と誤解させない）", () => {
-    expect(pickEstimate(null, true)).toEqual({ embedded: null, linked: null });
-    expect(pickEstimate({}, true)).toEqual({ embedded: null, linked: null });
-    expect(pickEstimate({ bytes_embedded: "たくさん" }, true).embedded).toBeNull();
-    expect(pickEstimate({ bytes_embedded: -5 }, true).embedded).toBeNull();
-  });
-
-  // ★実測（.run/worksheet_check）: referenced_bytes=2,274 は「参照のみ ZIP」の
-  //   大きさで、チェックを外して実際に書かれるプレーン JSON は 7,813 B だった。
-  //   容器が違うのに ZIP の数字を出すと、桁で嘘をつくことになる。
-  it("プレーン JSON で書くときの「埋め込みなし」は json_bytes を使う", () => {
-    const res = { embedded_bytes: 3_126_035, referenced_bytes: 2_274, json_bytes: 7_028 };
-    expect(pickEstimate(res, true, true)).toEqual({
-      embedded: 3_126_035,
-      linked: 7_028,
-    });
-    // 参照のみ ZIP（.facsws）で書くときは従来どおり referenced_bytes
-    expect(pickEstimate(res, true, false)).toEqual({
-      embedded: 3_126_035,
-      linked: 2_274,
-    });
-  });
-
-  it("json_bytes が無いサーバでは referenced_bytes に落ちる", () => {
-    expect(pickEstimate({ embedded_bytes: 100, referenced_bytes: 10 }, true, true))
-      .toEqual({ embedded: 100, linked: 10 });
-  });
-});
-
-describe("estimateLocally（サーバに見積りが無いときの概算）", () => {
-  const SAMPLES = [
-    { n_events: 10_000, n_channels: 12 },
-    { n_events: 250_000, n_channels: 12 },
-  ];
-
-  it("埋め込みなしは doc のサイズそのまま", () => {
-    expect(estimateLocally(SAMPLES, 5_000).linked).toBe(5_000);
-  });
-
-  it("埋め込みありは「なし」より必ず大きい", () => {
-    const e = estimateLocally(SAMPLES, 5_000);
-    expect(e.embedded!).toBeGreaterThan(e.linked!);
-  });
-
-  it("イベント数 × チャネル数 × 4byte × base64(4/3) を足す", () => {
-    const e = estimateLocally([{ n_events: 1_000, n_channels: 3 }], 0);
-    expect(e.embedded).toBe(Math.round(1000 * 3 * 4 * (4 / 3)));
-  });
-
-  it("壊れた寸法（0・負・NaN）は数えない（落ちない）", () => {
-    const e = estimateLocally(
-      [
-        { n_events: 0, n_channels: 12 },
-        { n_events: -5, n_channels: 12 },
-        { n_events: Number.NaN, n_channels: 12 },
-        { n_events: 100, n_channels: 0 },
-      ],
-      1_000,
-    );
-    expect(e).toEqual({ embedded: 1_000, linked: 1_000 });
-  });
-
-  it("サンプルが無ければ doc のサイズだけ", () => {
-    expect(estimateLocally([], 800)).toEqual({ embedded: 800, linked: 800 });
-  });
-});
-
-describe("estimateLine（ダイアログの1行）", () => {
-  it("必ず両方を並べる", () => {
-    expect(estimateLine({ embedded: 1024, linked: 512 }, false)).toBe(
-      "埋め込みあり 1.0 KB / 埋め込みなし 512 B",
-    );
-  });
-
-  it("概算のときは「約」を付ける", () => {
-    expect(estimateLine({ embedded: 1024, linked: 512 }, true)).toBe(
-      "埋め込みあり 約 1.0 KB / 埋め込みなし 約 512 B",
-    );
-  });
-
-  it("片方が不明なら「—」（「約 —」にはしない）", () => {
-    expect(estimateLine({ embedded: null, linked: 512 }, true)).toBe(
-      "埋め込みあり — / 埋め込みなし 約 512 B",
-    );
+  it("付いていなければ触らない（名前の途中の点は拡張子ではない）", () => {
+    expect(switchWsSuffix("/d/a", true)).toBe("/d/a");
+    expect(switchWsSuffix("/d/2026.08.01", false)).toBe("/d/2026.08.01");
+    expect(switchWsSuffix("", true)).toBe("");
   });
 });

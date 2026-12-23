@@ -10,9 +10,9 @@
  *   - 送る前に「いま開いているサンプルに実在する $PnN」だけに絞る
  *     （絞らないとサーバが 400 UNKNOWN_CHANNEL で PUT 全体を弾く）
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatAxisLabel } from "../render/axis.ts";
-import { useLabelStore } from "./labels.ts";
+import { lastLabelsFor, useLabelStore } from "./labels.ts";
 import { useSessionStore } from "./session.ts";
 import type { ChannelLabelsPutRequest } from "../api/types.ts";
 
@@ -213,6 +213,16 @@ describe("サーバ同期", () => {
     expect(useLabelStore.getState().global["BV421-A"]).toBe("CD11b");
   });
 
+  it("★溜まっていなければ flush() は送らない（何もしていないのに履歴が増えない）", async () => {
+    useLabelStore.setState({ serverSynced: true });
+    await useLabelStore.getState().flush();
+    expect(putLabels).not.toHaveBeenCalled();
+    // 前に送れなかった分は、溜まっていなくても送り直す
+    useLabelStore.setState({ serverSynced: false });
+    await useLabelStore.getState().flush();
+    expect(putLabels).toHaveBeenCalledTimes(1);
+  });
+
   it("1本も開いていないときは絞らない（サーバ側も素通しする）", async () => {
     setSamples({});
     useLabelStore.getState().setTarget("BV421-A", "CD11b", "global", null);
@@ -249,28 +259,72 @@ describe("load()", () => {
     expect(useLabelStore.getState().targetFor("PerCP-Cy5.5-A", S1)).toBe("CD11b");
   });
 
-  it("既定: サーバが空でローカルに入力済みなら、ローカルを押し上げる（消さない）", async () => {
+  it("★サーバが空なら画面も空にする（名前は書類のもの。前の実験の名前を付けない）", async () => {
     useLabelStore.setState({ global: { "APC-A": "CD4" } });
     getLabels.mockResolvedValueOnce({ global: {}, per_sample: {} });
     await useLabelStore.getState().load();
-    expect(useLabelStore.getState().global).toEqual({ "APC-A": "CD4" });
-    expect(putLabels).toHaveBeenCalledTimes(1);
-  });
-
-  it("★serverWins: ワークスペース読込ではサーバ（＝JSON）が空なら画面も空にする", async () => {
-    useLabelStore.setState({ global: { "APC-A": "CD4" } });
-    getLabels.mockResolvedValueOnce({ global: {}, per_sample: {} });
-    await useLabelStore.getState().load({ serverWins: true });
     expect(useLabelStore.getState().global).toEqual({});
     expect(putLabels).not.toHaveBeenCalled();
   });
 
-  it("サーバに繋がらなければローカルのまま（ローカル保存のみ表示）", async () => {
+  it("サーバに繋がらなければ、いま画面にある名前のまま", async () => {
     useLabelStore.setState({ global: { "APC-A": "CD4" } });
     getLabels.mockRejectedValueOnce(new Error("network") as never);
     await useLabelStore.getState().load();
     expect(useLabelStore.getState().global).toEqual({ "APC-A": "CD4" });
     expect(useLabelStore.getState().serverSynced).toBe(false);
+  });
+});
+
+describe("前に使った名前", () => {
+  const box = new Map<string, string>();
+  beforeEach(() => {
+    vi.useFakeTimers();
+    box.clear();
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => box.get(k) ?? null,
+      setItem: (k: string, v: string) => void box.set(k, v),
+    };
+    putLabels.mockClear();
+    reset();
+    setSamples({ [S1]: ["FSC-A", "APC-A", "PE-A"] });
+  });
+  afterEach(() => {
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+  });
+
+  const nameThem = () => {
+    useLabelStore.getState().setTarget("APC-A", "CD4", "global", null);
+    useLabelStore.getState().setTarget("PE-A", "CD3", "global", null);
+  };
+
+  it("名前を付けたチャネルが全部あるパネルにだけ使える", () => {
+    nameThem();
+    const want = { "APC-A": "CD4", "PE-A": "CD3" };
+    expect(lastLabelsFor(["PE-A", "APC-A", "BV421-A"])).toEqual(want);
+    expect(lastLabelsFor(["APC-A", "BV421-A"])).toBeNull();
+  });
+
+  it("★名前の無い書類を開いても忘れない", async () => {
+    nameThem();
+    getLabels.mockResolvedValueOnce({ global: {}, per_sample: {} });
+    await useLabelStore.getState().load();
+    expect(useLabelStore.getState().global).toEqual({});
+    expect(lastLabelsFor(["APC-A", "PE-A"])).toEqual({ "APC-A": "CD4", "PE-A": "CD3" });
+  });
+
+  it("使うと決めたら、書類の名前として送る", async () => {
+    nameThem();
+    const names = lastLabelsFor(["APC-A", "PE-A"])!;
+    reset();
+    useLabelStore.getState().applyGlobal(names);
+    expect(useLabelStore.getState().labelFor("PE-A", S1)).toBe("CD3 (PE-A)");
+    await useLabelStore.getState().flush();
+    expect(lastPut().global).toEqual(names);
+  });
+
+  it("1つも付けたことが無ければ null", () => {
+    expect(lastLabelsFor(["APC-A"])).toBeNull();
   });
 });
 

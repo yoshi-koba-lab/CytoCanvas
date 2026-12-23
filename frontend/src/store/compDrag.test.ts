@@ -2,12 +2,12 @@
  * ドラッグ補正の確定処理（store/comp.ts の `applyCompDragEntry`）とモード切替。
  *
  * ★確かめること（要件6が本体）
- *   - 触るのは **1エントリだけ**。他のセルも他の provenance も動かさない（§8.2-C17）
+ *   - 触るのは **1エントリだけ**。他のセルも他の provenance も動かさない
  *   - そのセルの出所が **manual（手入力）** になる ＝ 後から判別できる
  *     （論文で「この係数は手で合わせた」と書けること）
  *   - 適用は PUT /api/comp を1回。ドラッグ中に叩かないのは UI 側の責務なので
  *     ここでは「確定で1回だけ行く」ことを固定する
- *   - 残差は行列を手で動かした時点で古いので落とす（§8.2-C16）
+ *   - 残差は行列を手で動かした時点で古いので落とす
  *   - メモは同じ行を積み増さない
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -98,8 +98,8 @@ function seedApplied(): void {
     notes: "単染色から再計算",
     compKey: "oldkey",
     qc: null,
-    residuals: { entries: [], rms_raw: 1, max_raw: 2, rms_comp: 0.07, max_comp: 0.2 },
-    estimate: null,
+    scope: null,
+    groups: [],
     busy: false,
   });
 }
@@ -155,11 +155,11 @@ describe("applyCompDragEntry", () => {
     expect(body.provenance[2][2]).toBe("self");
     expect(body.provenance[0][1]).toBe("measured");
     expect(body.provenance[3][0]).toBe("file");
-    // 残差は持ち越さない（§8.2-C16）
+    // 残差は持ち越さない
     expect(body.qc).toBeNull();
   });
 
-  it("ストアが更新され、古い残差は捨てられる", async () => {
+  it("読み込んである行列も、適用したものに揃う", async () => {
     seedApplied();
     await applyCompDragEntry({
       channels: [...CH],
@@ -174,7 +174,6 @@ describe("applyCompDragEntry", () => {
     expect(s.source).toBe("manual");
     expect(s.matrix[0][1]).toBe(0.61);
     expect(s.provenance?.[0][1]).toBe("manual");
-    expect(s.residuals).toBeNull();
     expect(s.busy).toBe(false);
   });
 
@@ -236,7 +235,8 @@ describe("applyCompDragEntry", () => {
       source: "none",
       notes: "",
       compKey: "raw",
-      residuals: null,
+      scope: null,
+      groups: [],
     });
     await applyCompDragEntry({
       channels: [...CH],
@@ -259,6 +259,22 @@ describe("applyCompDragEntry", () => {
     expect(body.provenance[0][1]).toBe("default");
     const manual = body.provenance.flat().filter((v) => v === "manual");
     expect(manual).toHaveLength(1);
+  });
+
+  it("出所の記録が無くても、ファイルの行列から始めたなら、ほかのマスは「ファイル」", async () => {
+    useCompStore.setState({
+      channels: [...CH],
+      matrix: eye(4),
+      provenance: null,
+      source: "file_spillover",
+      notes: "",
+      compKey: "k",
+      scope: null,
+      groups: [],
+    });
+    await applyCompDragEntry({ channels: [...CH], baseMatrix: eye(4), row: 0, col: 1, value: 0.3, before: 0 });
+    const body = calls.find((c) => c.method === "PUT")!.body as { provenance: string[][] };
+    expect(body.provenance[0]).toEqual(["self", "manual", "file", "file"]);
   });
 
   it("チャネル順が違う provenance は引き継がない（ずれた出所を書かない）", async () => {

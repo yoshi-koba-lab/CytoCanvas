@@ -1,9 +1,9 @@
 /**
  * gating strategy 図の自動組み立て（純粋ロジック / DOM 非依存）。
  *
- * ユーザの要望「2次元プロットを1ページにいくつも並べて、Gating して下流を
- * 順々に表示したい」＝ FlowJo のレイアウトに相当する図を、**ゲート木だけから**
- * 組み立てる。ここは計算だけで、描画・fetch は呼び出し側（UI）が持つ。
+ * 2次元プロットをいくつも並べ、ゲートで絞った下流を順に見せる図（FlowJo の
+ * レイアウトに当たる）を、**ゲート木だけから**組み立てる。ここは計算だけで、
+ * 描画・fetch は呼び出し側（UI）が持つ。
  *
  * ## 基本の考え方
  * 1タイル ＝「**親の母集団を描いて、その上に自分のゲートを重ねる**」。
@@ -23,7 +23,7 @@
  *
  * ## 四分割
  * 四分割は「1つのゲート」ではなく、同じ親・同じ軸・同じ分割点を持つ
- * `quadrant: "Q1".."Q4"` の4ゲートとして保持される（§5.3）。
+ * `quadrant: "Q1".."Q4"` の4ゲートとして保持される。
  * したがって**4つまとめて1タイル**にし、overlays に4象限を並べる。
  *
  * ## 枝分かれ
@@ -39,7 +39,7 @@ export type GateNode = Gate;
 /** ルート母集団（ゲートを1つも通っていない全イベント）の既定名。 */
 export const ROOT_POPULATION_NAME = "All Events";
 
-/** ルートタイルの軸が決められないときの保険。列インデックスは使わない（罠 P6）。 */
+/** ルートの軸を渡されず、ゲートも無いときの保険。 */
 const DEFAULT_ROOT_AXES: [string, string | null] = ["FSC-A", "SSC-A"];
 
 export type TileKind = "dot2d" | "hist1d";
@@ -465,14 +465,3 @@ function collectLeafTiles(a: LeafArgs): void {
   };
   walk(null, 0, [a.rootName]);
 }
-
-// ---------------------------------------------------------------------------
-// ★かつてここに buildLeafLayout / arrangeTiles / toGridRequest /
-//   toHistogramRequest（+ ArrangedTile / TileRequestOptions）があったが、
-//   呼んでいたのは自分のテストだけだった。実物のリクエスト組み立てと整列は
-//   store/layout.ts と components/LayoutView.tsx が別に持っている（そちらが
-//   ズーム区間・サンプル追従・自由配置まで見る）ので、この写しは
-//   「更新されない2つ目の実装」でしかなかった。削除。
-//   末端だけを並べる mode:"leaves" 本体は store/layout.ts の
-//   tilesFromGateTree(opts.mode) から届くので残してある。
-// ---------------------------------------------------------------------------

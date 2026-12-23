@@ -5,7 +5,7 @@
 履歴に載るのは「ドキュメント状態」だけ:
 
 * ゲート（id / name / type / parent / channels / vertices / comp_key / applies_to …）
-* 補正行列（12×12 の float + 出所 + comp_key）
+* 補正行列（12×12 の float + 出所 + comp_key）と、グループ（所属と、グループ別の補正）
 * チャネルのターゲット名（global と per_sample）
 
 生データ（``store.raw`` / ``store.analysis``。このパネルでも 1本 760KB、大きい FCS なら
@@ -53,12 +53,12 @@ from .store import RAW_KEY
 # ---------------------------------------------------------------------------
 # 定数（★上限はここ1箇所で変える）
 # ---------------------------------------------------------------------------
-#: 履歴の深さ。これを超えたら**古い方から捨てる**（ユーザ要望: 5回分）。
+#: 履歴の深さ。これを超えたら**古い方から捨てる**。
 MAX_HISTORY = 5
 
 #: 1スナップショットの上限（符号化後のバイト数）。ドキュメント状態は普通 数KB
 #: なので、これを超えたら「入れてはいけない物が混ざった」と見なして拒否する。
-MAX_SNAPSHOT_BYTES = 2 << 20          # 2 MiB
+MAX_SNAPSHOT_BYTES = 16 << 20         # 16 MiB（1個ずつ選んだ細胞の番号も入る）
 
 #: スナップショットに入れてよい ndarray の要素数の上限（12×12 = 144 が想定）。
 #: これはイベント配列（10^4〜10^7 要素）を弾くための仕掛け。
@@ -71,8 +71,7 @@ _COMP_META_DEFAULTS: dict[str, Any] = {
     "notes": "",
     "provenance": None,
     "qc": None,
-    "controls": {},
-    "unstained": None,
+    "roles": {},
     "estimate_params": None,
 }
 
@@ -180,15 +179,15 @@ def gate_label(action: str, gate: Mapping[str, Any] | None = None,
     return label
 
 
-def comp_label(source: str | None, n_channels: int = 0) -> str:
-    """``"補正を適用: 実測 (12ch)"`` / ``"補正を解除"``。"""
+def comp_label(source: str | None, n_channels: int = 0, group: str | None = None) -> str:
+    """``"補正を適用: 単染色 (12色)"`` / ``"補正を解除"``。``group`` はグループの名前。"""
+    who = f"（{group}）" if group else ""
     if source in (None, "", "none"):
-        return "補正を解除"
-    jp = {"file_spillover": "ファイル同梱の $SPILLOVER",
-          "measured": "実測", "merged": "実測で上書き",
+        return f"補正を解除{who}"
+    jp = {"file_spillover": "ファイルの行列", "measured": "単染色", "merged": "単染色とファイル",
           "manual": "手入力"}.get(str(source), str(source))
-    tail = f" ({n_channels}ch)" if n_channels else ""
-    return f"補正を適用: {jp}{tail}"
+    tail = f" ({n_channels}色)" if n_channels else ""
+    return f"補正を適用{who}: {jp}{tail}"
 
 
 def target_label(channels: Sequence[str], sample_id: str | None = None) -> str:
@@ -215,7 +214,7 @@ def _lock_of(state: Any) -> Any:
 
 def _comp_snapshot(store: Any, state: Any) -> dict[str, Any]:
     """現在の補正。行列は **store が正**（state.comp.matrix は写しなので使わない）。"""
-    key = str(store.comp_key)
+    key = str(store.common_key)
     S, names = store.compensation(key)
     comp_state = getattr(state, "comp", None)
     meta = {k: plain(getattr(comp_state, k, v)) for k, v in _COMP_META_DEFAULTS.items()}
@@ -237,11 +236,15 @@ def snapshot(store: Any, state: Any) -> dict[str, Any]:
     with _lock_of(state):
         gates = [plain(g) for g in state.gates.values()]     # 挿入順を保つ
         comp = _comp_snapshot(store, state)
+        groups = [plain(g.to_workspace()) for g in getattr(state, "groups", [])]
         targets = {
             "global": plain(store.channel_targets()),
             "per_sample": plain(store.per_sample_channel_targets()),
         }
-    return {"v": 1, "gates": gates, "comp": comp, "channel_targets": targets}
+        # 計算で作った列は、どれを使っているかだけ（値は state が持っている）
+        derived = [str(r["id"]) for r in getattr(state, "derived", [])]
+    return {"v": 1, "gates": gates, "comp": comp, "groups": groups, "derived": derived,
+            "comp_token": str(store.comp_key), "channel_targets": targets}
 
 
 def snapshot_summary(snap: Mapping[str, Any]) -> dict[str, Any]:
@@ -308,6 +311,8 @@ def recount(store: Any, state: Any, invalidate: Sequence[str] = (),
         parents = {gid: str(g["parent"]) for gid, g in state.gates.items()
                    if g.get("parent")}
     store.set_gate_parents(parents)
+    # グループ・サンプルごとの違いを反映した形（持たない state なら、全サンプルで同じ）
+    gates_for = getattr(state, "gates_for", lambda _sid: gates)
 
     for meta in store.list():
         for gid in {str(g) for g in invalidate}:
@@ -324,7 +329,7 @@ def recount(store: Any, state: Any, invalidate: Sequence[str] = (),
         sid = meta.sample_id
         masks: dict[str, np.ndarray] | None = None
         try:
-            masks = core_gating.recompute(store, sid, gates, key, only=sel)
+            masks = core_gating.recompute(store, sid, gates_for(sid), key, only=sel)
             counts[sid] = population_counts(store, gates, sid, masks)
         except Exception as exc:            # 1本失敗しても残りは数える
             warnings.append(f"{sid}: ゲートの再計算に失敗した "
@@ -341,9 +346,9 @@ def _restore_comp(store: Any, state: Any, comp: Mapping[str, Any]) -> str:
     channels = [str(c) for c in (comp.get("channels") or [])]
 
     if matrix is None:
-        if store.comp_key != RAW_KEY:
+        if store.common_key != RAW_KEY:
             store.set_compensation(None, [])
-    elif store.comp_key != key:
+    elif store.common_key != key:
         S = np.asarray(matrix, dtype=np.float64)
         try:
             store.set_compensation(S, channels)
@@ -363,12 +368,23 @@ def _restore_comp(store: Any, state: Any, comp: Mapping[str, Any]) -> str:
                     v = type(default)() if isinstance(default, (dict, list)) else default
                 setattr(comp_state, k, plain(v))
             if hasattr(comp_state, "comp_key"):
-                comp_state.comp_key = store.comp_key
+                comp_state.comp_key = store.common_key
             if hasattr(comp_state, "channels"):
                 comp_state.channels = list(channels)
             if hasattr(comp_state, "matrix"):
                 comp_state.matrix = None if matrix is None else plain(matrix)
     return store.comp_key
+
+
+def _drop_closed(state: Any, opened: set[str]) -> None:
+    """記録のあとに閉じたサンプルを、グループと補正の対照から外す。"""
+    with _lock_of(state):
+        for g in state.groups:
+            g.samples = [s for s in g.samples if s in opened]
+        state.groups = [g for g in state.groups if g.samples or not g.panel]
+        for comp in (state.comp, *(g.comp for g in state.groups if g.comp is not None)):
+            for sid in set(comp.roles) - opened:
+                del comp.roles[sid]
 
 
 def restore(store: Any, state: Any, snap: Mapping[str, Any],
@@ -377,9 +393,10 @@ def restore(store: Any, state: Any, snap: Mapping[str, Any],
 
     順番が大事:
       1. 補正（行列が変わると analysis space が変わる → マスクは全部無効）
-      2. ゲート（**snapshot とは別の copy** を入れる。後の編集で履歴が壊れないように）
-      3. ターゲット名
-      4. 件数の再計算
+      2. 計算で作った列（ゲートの軸になっていることがある）
+      3. ゲート（**snapshot とは別の copy** を入れる。後の編集で履歴が壊れないように）
+      4. ターゲット名
+      5. 件数の再計算
     """
     if not isinstance(snap, Mapping):
         raise HistoryError("スナップショットが dict でない")
@@ -389,11 +406,25 @@ def restore(store: Any, state: Any, snap: Mapping[str, Any],
         old_parents = {gid: str(g["parent"]) for gid, g in state.gates.items()
                        if g.get("parent")}
 
-    want_key = str((snap.get("comp") or {}).get("comp_key") or RAW_KEY)
-    comp_changed = want_key != store.comp_key
+    before_key = store.comp_key
+    opened = {m.sample_id for m in store.list()}
     comp_key = _restore_comp(store, state, snap.get("comp") or {})
+    moved = False
+    if hasattr(state, "load_groups"):
+        members = [(g.id, list(g.samples)) for g in state.groups]
+        state.load_groups(plain(snap.get("groups") or []))
+        _drop_closed(state, opened)
+        comp_key = state.apply_groups(store)
+        moved = members != [(g.id, list(g.samples)) for g in state.groups]
+    comp_changed = comp_key != before_key
 
-    gates = snap.get("gates") or []
+    derived_changed = False
+    if hasattr(state, "set_derived"):
+        known = state.derived_known
+        derived_changed = state.set_derived(
+            store, [known[i] for i in snap.get("derived") or [] if i in known])
+
+    gates = core_gating.of_open_samples(snap.get("gates") or [], opened)
     new_fp: dict[str, str] = {}
     with _lock_of(state):
         state.gates.clear()
@@ -410,8 +441,10 @@ def restore(store: Any, state: Any, snap: Mapping[str, Any],
                               targets.get("per_sample") or {})
 
     # 中身が変わった / 増えた / 消えたゲートだけマスクを捨てて計算し直す。
+    # グループの所属が戻ったら、グループごとの違いを持つゲートも数え直す。
     changed = sorted({gid for gid in set(old_fp) | set(new_fp)
-                      if old_fp.get(gid) != new_fp.get(gid)})
+                      if old_fp.get(gid) != new_fp.get(gid)}
+                     | {str(g["id"]) for g in gates if moved and core_gating.depends_on_group(g)})
     counts: dict[str, Any] = {}
     warnings: list[str] = []
     mode = "none"
@@ -436,6 +469,7 @@ def restore(store: Any, state: Any, snap: Mapping[str, Any],
         mode = "deferred"
     return {"comp_key": comp_key, "counts": counts, "warnings": warnings,
             "changed_gates": changed, "comp_changed": bool(comp_changed),
+            "derived_changed": derived_changed,
             "recount": mode, "summary": snapshot_summary(snap)}
 
 

@@ -2,7 +2,7 @@
  * 統合 Undo/Redo（store/history.ts）。
  *
  * ★ここが壊れると「最後にやったこと」が黙って戻らなくなる／二重に戻る。
- *   検証するのは要望どおり:
+ *   検証すること:
  *     1. 深さ5（超えたら古いものから捨てる）
  *     2. 種類混在（server / layout）でも「最後にやったこと」の順で戻る
  *     3. input / textarea / select / contenteditable に入力中はショートカットを無視
@@ -13,9 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HISTORY_LIMIT,
   HISTORY_LOG_LIMIT,
-  approxHistoryBytes,
   capPerKind,
-  formatBytes,
   isTypingTarget,
   labelOfMutation,
   redoEntry,
@@ -24,8 +22,10 @@ import {
   useHistoryStore,
 } from "./history.ts";
 import type { HistoryEntry } from "./history.ts";
-import { DEFAULT_TILE_W, emptyTile, useLayoutStore } from "./layout.ts";
+import { useLayoutStore } from "./layout.ts";
+import { DEFAULT_TILE_W, emptyTile } from "../layout/tiles.ts";
 import { useGateStore } from "./gates.ts";
+import { useSessionStore } from "./session.ts";
 import { useUIStore } from "./ui.ts";
 
 // ---------------------------------------------------------------------------
@@ -88,7 +88,6 @@ beforeEach(() => {
     past: [],
     future: [],
     serverSupported: true,
-    serverBytes: 0,
     busy: false,
   });
   useLayoutStore.setState({
@@ -127,7 +126,7 @@ describe("履歴の深さ", () => {
 
   it("レイアウト側のスナップショットも5段で打ち切る", () => {
     const add = useLayoutStore.getState().addTile;
-    for (let i = 0; i < 9; i += 1) add({ title: `t${i}` });
+    for (let i = 0; i < 9; i += 1) add({ gateId: `t${i}` });
     expect(useLayoutStore.getState().past.length).toBeLessThanOrEqual(HISTORY_LIMIT);
     expect(useHistoryStore.getState().past).toHaveLength(HISTORY_LIMIT);
   });
@@ -155,7 +154,7 @@ describe("種類混在（server / layout）", () => {
 
   it("最後にやったことが種類を問わず1回で戻る（layout → server → layout）", async () => {
     // layout: タイル1枚
-    useLayoutStore.getState().addTile({ title: "T1" });
+    useLayoutStore.getState().addTile({ gateId: "T1" });
     // server: ゲート追加（api/client.ts 経由の通知の代わりに直接積む）
     h().record("server", "ゲート追加 P3");
     // layout: タイルの大きさ
@@ -183,8 +182,24 @@ describe("種類混在（server / layout）", () => {
     expect(undoEntry(h())).toBeNull();
   });
 
+  it("ひとまとまりにした段は、1回で一緒に戻り、一緒にやり直す", async () => {
+    h().record("server", "UMAP");
+    useLayoutStore.getState().addTile({ gateId: "T1" });
+    h().join("UMAP");
+    useLayoutStore.getState().setTileSize(500);
+    const [undos, redos] = ["undo", "redo"].map((k) => () => calls.filter((c) => c.url.endsWith(`/history/${k}`)).length);
+
+    await h().undo(); // タイルの大きさだけ
+    expect([undos!(), labels()]).toEqual([0, ["UMAP", "UMAP"]]);
+    await h().undo();
+    expect([undos!(), h().past.length, useLayoutStore.getState().tiles.length]).toEqual([1, 0, 0]);
+    await h().redo();
+    expect([redos!(), h().past.length, useLayoutStore.getState().tiles.length]).toEqual([1, 2, 1]);
+    expect(useLayoutStore.getState().tileSize).toBe(DEFAULT_TILE_W);
+  });
+
   it("進む（redo）は逆順に同じ種類へ配る", async () => {
-    useLayoutStore.getState().addTile({ title: "T1" });
+    useLayoutStore.getState().addTile({ gateId: "T1" });
     h().record("server", "補正行列の変更");
     await h().undo(); // server
     await h().undo(); // layout
@@ -209,7 +224,7 @@ describe("種類混在（server / layout）", () => {
   });
 
   it("⌘Z 連打（await しない連続呼び出し）でも取りこぼさず1段ずつ処理する", async () => {
-    useLayoutStore.getState().addTile({ title: "T1" });
+    useLayoutStore.getState().addTile({ gateId: "T1" });
     h().record("server", "ゲート追加 P3");
     useLayoutStore.getState().setTileSize(600);
     expect(h().past).toHaveLength(3);
@@ -306,14 +321,12 @@ describe("ショートカット", () => {
 describe("メモリ", () => {
   it("5段ぶん積んでも数KBで収まる（イベントデータを持たない）", () => {
     for (let i = 0; i < 8; i += 1) {
-      useLayoutStore.getState().addTile({ title: `タイル${i}`, xChannel: "FSC-A", yChannel: "SSC-A" });
+      useLayoutStore.getState().addTile({ gateId: `タイル${i}`, xChannel: "FSC-A", yChannel: "SSC-A" });
     }
     const l = useLayoutStore.getState();
-    const bytes = approxHistoryBytes(
-      [...useHistoryStore.getState().past, ...useHistoryStore.getState().future],
-      [...l.past, ...l.future],
-      0,
-    );
+    const bytes = JSON.stringify([
+      useHistoryStore.getState().past, useHistoryStore.getState().future, l.past, l.future,
+    ]).length;
     expect(bytes).toBeGreaterThan(0);
     // 6.8MB のイベントデータが混ざっていれば軽く超える値
     expect(bytes).toBeLessThan(64 * 1024);
@@ -332,7 +345,7 @@ describe("メモリ", () => {
     // ★イベント配列のような余計なフィールドを持つタイルを入れても、
     //   履歴側には写らない（参照を持たない = GC される）。
     const dirty = {
-      ...emptyTile({ title: "x" }),
+      ...emptyTile({ gateId: "x" }),
       events: new Float32Array(1024),
     } as unknown as ReturnType<typeof emptyTile>;
     useLayoutStore.setState({ tiles: [dirty] });
@@ -340,19 +353,6 @@ describe("メモリ", () => {
     const snap = useLayoutStore.getState().past.at(-1);
     expect(snap).toBeTruthy();
     expect(Object.keys(snap!.tiles[0])).not.toContain("events");
-  });
-
-  it("formatBytes は短い表示になる", () => {
-    expect(formatBytes(0)).toBe("0B");
-    expect(formatBytes(512)).toBe("512B");
-    expect(formatBytes(2048)).toBe("2.0KB");
-    expect(formatBytes(3 * 1024 * 1024)).toBe("3.0MB");
-  });
-
-  it("サーバ側の申告バイト数も足す", () => {
-    const e: HistoryEntry = { seq: 1, kind: "server", label: "x", at: 0 };
-    const a = approxHistoryBytes([e], [], 0);
-    expect(approxHistoryBytes([e], [], 1000)).toBe(a + 1000);
   });
 });
 
@@ -377,7 +377,6 @@ describe("起動時の探り（probeServer）", () => {
     expect(labels()).toEqual(["ゲート追加: P1", "補正を適用: 手入力"]);
     expect(kinds()).toEqual(["server", "server"]);
     expect(redoEntry(h())?.label).toBe("ターゲット名: APC-A");
-    expect(h().serverBytes).toBe(2048);
   });
 
   it("すでにログを持っているときは上書きしない（再接続で消さない）", async () => {
@@ -508,13 +507,19 @@ describe("ラベル", () => {
     expect(labelOfMutation({ kind: "gate-edit", path: "/api/gates", name: "P1" })).toBe(
       "ゲート変更 P1",
     );
-    expect(labelOfMutation({ kind: "comp", path: "/api/comp", name: "無補正" })).toBe(
-      "補正行列の変更（無補正）",
+    expect(labelOfMutation({ kind: "comp", path: "/api/comp", name: "補正を解除（A）" })).toBe(
+      "補正を解除（A）",
     );
     expect(labelOfMutation({ kind: "comp", path: "/api/comp" })).toBe("補正行列の変更");
     expect(labelOfMutation({ kind: "labels", path: "/api/channels/labels" })).toBe(
       "ターゲット名の変更",
     );
+  });
+
+  it("操作した側が決めた言葉は、そのまま出す", () => {
+    expect(labelOfMutation({
+      kind: "gate-remove", path: "/api/gates", name: "P1", label: "ゲートを削除 P1",
+    })).toBe("ゲートを削除 P1");
   });
 
   it("名前が分からないゲート削除でも id で表示できる", () => {
@@ -533,7 +538,7 @@ describe("ラベル", () => {
 // ---------------------------------------------------------------------------
 describe("自動処理（record:false）", () => {
   it("replaceTiles({record:false}) は履歴に積まない", () => {
-    useLayoutStore.getState().replaceTiles([emptyTile({ title: "auto" })], { record: false });
+    useLayoutStore.getState().replaceTiles([emptyTile({ gateId: "auto" })], { record: false });
     expect(useLayoutStore.getState().tiles).toHaveLength(1);
     expect(useLayoutStore.getState().past).toHaveLength(0);
     expect(h().past).toHaveLength(0);
@@ -546,7 +551,7 @@ describe("自動処理（record:false）", () => {
   });
 
   it("ユーザ操作（既定）は今までどおり1段積む", () => {
-    useLayoutStore.getState().replaceTiles([emptyTile({ title: "手動" })]);
+    useLayoutStore.getState().replaceTiles([emptyTile({ gateId: "手動" })]);
     expect(h().past).toHaveLength(1);
     expect(undoEntry(h())?.label).toContain("ワークシート再構成");
     useLayoutStore.getState().setTileSize(260);
@@ -588,8 +593,10 @@ describe("undo 後のゲート件数", () => {
     expect(counts().s1.g2).toBeUndefined();
   });
 
-  it("補正が変わったとき（recount:'deferred'）は手元の件数を捨てる", async () => {
+  it("補正が変わったとき（recount:'deferred'）は手元の件数を捨てて、数え直す", async () => {
+    useSessionStore.setState({ samples: [{ sample_id: "s1", channels: [] }] as never });
     routes = {
+      "/api/gates/recompute": { counts: { s1: { g1: { n: 7 } } } },
       ...routes,
       "/api/gates": { gates: [{ id: "g1", name: "P1", type: "rect" }], order: ["g1"] },
       "/api/history/undo": {
@@ -603,8 +610,8 @@ describe("undo 後のゲート件数", () => {
     };
     h().record("server", "補正行列の変更");
     await h().undo();
-    // 嘘の数字を出さない（GateTree は「—」になる）
-    expect(counts()).toEqual({});
+    await vi.waitFor(() => expect(counts()).toEqual({ s1: { g1: { n: 7 } } }));
+    useSessionStore.setState({ samples: [] });
   });
 });
 
@@ -649,7 +656,7 @@ describe("深さは種類ごとに数える", () => {
   it("★サーバ操作2回 + タイル操作4回でも、サーバの段がログから消えない", () => {
     h().record("server", "ゲート追加 P1");
     h().record("server", "ゲート追加 P2");
-    for (let i = 0; i < 4; i += 1) useLayoutStore.getState().addTile({ title: `t${i}` });
+    for (let i = 0; i < 4; i += 1) useLayoutStore.getState().addTile({ gateId: `t${i}` });
     // 混ぜて5段で切っていた頃は "ゲート追加 P1" が押し出されて戻せなくなった
     expect(labels()).toEqual([
       "ゲート追加 P1",
@@ -753,7 +760,7 @@ describe("サーバの申告でログを揃える", () => {
   it("種類混在でも並びが崩れない（layout が server の間に残る）", async () => {
     spast = ["ゲート追加: P1", "補正を適用: 実測"];
     h().record("server", "ゲート追加 P1");
-    useLayoutStore.getState().addTile({ title: "T1" });
+    useLayoutStore.getState().addTile({ gateId: "T1" });
     h().record("server", "補正行列の変更");
     await h().undo();                       // 末尾のサーバ段を戻す
     expect(kinds()).toEqual(["server", "layout"]);
@@ -791,7 +798,7 @@ describe("サーバの申告でログを揃える", () => {
   it("redo は戻した段をログの正しい位置へ戻す", async () => {
     spast = ["ゲート追加: P1"];
     h().record("server", "ゲート追加 P1");
-    useLayoutStore.getState().addTile({ title: "T1" });
+    useLayoutStore.getState().addTile({ gateId: "T1" });
     await h().undo();                        // layout
     await h().undo();                        // server
     expect(h().past).toHaveLength(0);
@@ -808,11 +815,11 @@ describe("サーバの申告でログを揃える", () => {
 // ---------------------------------------------------------------------------
 describe("スナップショットの無いレイアウト段", () => {
   it("反対側へ送らずログから捨て、同じ ⌘Z で次の段を適用する", async () => {
-    useLayoutStore.getState().addTile({ title: "T1" });
+    useLayoutStore.getState().addTile({ gateId: "T1" });
     h().record("layout", "実体の無い段");
     // ワークスペース読込などでレイアウト側だけ捨てられた状況を作る
     useLayoutStore.setState({ past: [], future: [] });
-    useLayoutStore.getState().addTile({ title: "T2" }); // 実体1段ぶんだけ戻せる
+    useLayoutStore.getState().addTile({ gateId: "T2" }); // 実体1段ぶんだけ戻せる
 
     expect(h().past.map((e) => e.label)).toEqual([
       "タイル追加",

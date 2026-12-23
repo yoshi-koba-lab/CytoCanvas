@@ -43,8 +43,8 @@ body {
   scrollbar-color: var(--line-strong) transparent;
 }
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 0.625rem;
+  height: 0.625rem;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -162,15 +162,13 @@ button:disabled {
 }
 
 /* 主ボタン。画面に1つか2つまで。 */
-button.primary,
-button[data-variant="primary"] {
+button.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-fg);
   font-weight: var(--fw-semi);
 }
-button.primary:hover:not(:disabled),
-button[data-variant="primary"]:hover:not(:disabled) {
+button.primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }
@@ -184,29 +182,15 @@ button[aria-pressed="true"] {
 }
 
 /* 枠なし。ツールバーの詰まった場所で使う。 */
-button.ghost,
-button[data-variant="ghost"] {
+button.ghost {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
   color: var(--text-2);
 }
-button.ghost:hover:not(:disabled),
-button[data-variant="ghost"]:hover:not(:disabled) {
+button.ghost:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--text);
-}
-
-/* 破壊的操作。 */
-button.danger,
-button[data-variant="danger"] {
-  color: var(--err);
-  border-color: var(--line);
-}
-button.danger:hover:not(:disabled),
-button[data-variant="danger"]:hover:not(:disabled) {
-  background: var(--err-bg);
-  border-color: var(--err);
 }
 
 /* アイコンだけの正方ボタン。 */
@@ -214,11 +198,12 @@ button.icon {
   width: var(--control-h);
   padding: 0;
 }
-button.icon svg { width: 15px; height: 15px; }
+button.icon svg { flex: none; width: 0.9375rem; height: 0.9375rem; }
 
 button.sm { height: var(--control-h-sm); padding: 0 var(--sp-3); font-size: var(--fs-xs); }
-button.sm.icon { width: var(--control-h-sm); }
-button.lg { height: 32px; padding: 0 var(--sp-6); font-size: var(--fs-md); }
+button.sm.icon { width: var(--control-h-sm); padding: 0; }
+button.xs { height: var(--control-h-xs); padding: 0 var(--sp-2); font-size: var(--fs-2xs); }
+button.xs.icon { width: var(--control-h-xs); padding: 0; }
 
 /* ボタンを隙間なく連結する（配色・背景など択一の並び）。 */
 .btn-group {
@@ -293,7 +278,7 @@ textarea::placeholder {
 /* 数値欄は右揃え＋等幅。桁が揃わないと大小が読み取れない。 */
 input[type="number"] {
   /* ★既定幅。これが無いと幅を指定していない数値欄が UA 既定（~150px）に膨らむ。 */
-  width: 68px;
+  width: 4.25rem;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   text-align: right;
@@ -336,8 +321,8 @@ input[type="radio"] {
   appearance: none;
   -webkit-appearance: none;
   flex: none;
-  width: 14px;
-  height: 14px;
+  width: 0.875rem;
+  height: 0.875rem;
   margin: 0;
   padding: 0;
   border: 1px solid var(--line-strong);
@@ -354,6 +339,7 @@ input[type="radio"]:hover:not(:disabled) {
   border-color: var(--accent);
 }
 input[type="checkbox"]:checked,
+input[type="checkbox"]:indeterminate,
 input[type="radio"]:checked {
   background: var(--accent);
   border-color: var(--accent);
@@ -367,6 +353,15 @@ input[type="checkbox"]:checked::after {
   border: solid var(--accent-fg);
   border-width: 0 2px 2px 0;
   transform: rotate(43deg);
+}
+input[type="checkbox"]:indeterminate::after {
+  content: "";
+  display: block;
+  width: 0.5rem;
+  height: 2px;
+  margin: calc(50% - 1px) auto 0;
+  background: var(--accent-fg);
+  transform: none;
 }
 input[type="radio"]:checked::after {
   content: "";
@@ -415,17 +410,13 @@ label.chk:hover,
   letter-spacing: var(--ls-caps);
   text-transform: uppercase;
 }
-
-.muted { color: var(--text-2); }
-.faint { color: var(--text-3); }
 .mono { font-family: var(--font-mono); }
 
 /* 区切り。縦のツールバー内で使う。 */
-.sep,
-.lay-sep {
+.sep {
   flex: none;
   width: 1px;
-  height: 16px;
+  height: 1rem;
   margin: 0 var(--sp-3);
   background: var(--line);
 }
@@ -483,7 +474,7 @@ label.chk:hover,
   background: var(--surface-2);
 }
 .tabs > button {
-  height: 24px;
+  height: 1.5rem;
   border: none;
   border-radius: var(--r-sm);
   background: transparent;
@@ -510,7 +501,7 @@ label.chk:hover,
 .menu {
   position: absolute;
   z-index: var(--z-menu);
-  min-width: 150px;
+  min-width: 9.375rem;
   padding: var(--sp-2);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-md);
@@ -524,12 +515,19 @@ label.chk:hover,
   from { opacity: 0; translate: 0 -4px; scale: 0.98; }
   to   { opacity: 1; translate: none; scale: none; }
 }
+/* 画面のどこにでも出せる形（置き場所は usePopover が決める） */
+.menu.pop {
+  position: fixed;
+  max-width: 24rem;
+  max-height: min(34rem, 80vh);
+  overflow: auto;
+}
 .menu-item {
   display: flex;
   align-items: center;
   gap: var(--sp-4);
   width: 100%;
-  height: 26px;
+  height: 1.625rem;
   padding: 0 var(--sp-4);
   border: none;
   border-radius: var(--r-sm);
@@ -545,6 +543,31 @@ label.chk:hover,
   color: var(--accent);
 }
 .menu-item:active:not(:disabled) { translate: none; }
+.menu-item > svg { flex: none; color: var(--text-3); }
+.menu-item:hover:not(:disabled) > svg { color: inherit; }
+/* アイコンの無い項目も、文字の左端を揃える */
+.menu-gap { flex: none; width: 0.875rem; }
+.menu-label { flex: 1 1 auto; }
+.menu-note {
+  flex: none;
+  padding-left: var(--sp-6);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+.menu-head {
+  padding: var(--sp-3) var(--sp-4) var(--sp-1);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+/* ボタンと、その真下に出る一覧（components/Menu.tsx） */
+.menu-box { position: relative; flex: none; }
+.menu-box > .menu {
+  top: calc(100% + var(--sp-2));
+  left: 0;
+  min-width: 14.375rem;
+  max-width: 21.25rem;
+}
+.menu-box > .menu.right { left: auto; right: 0; }
 .menu-sep {
   height: 1px;
   margin: var(--sp-2) 0;
@@ -590,31 +613,14 @@ tbody tr:hover { background: var(--surface-hover); }
    ========================================================================== */
 .spinner {
   display: inline-block;
-  width: 13px;
-  height: 13px;
+  width: 0.8125rem;
+  height: 0.8125rem;
   border: 2px solid var(--line-strong);
   border-top-color: var(--accent);
   border-radius: var(--r-full);
   animation: spin 620ms linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-
-/* 内容が来るまでの骨組み。真っ白の箱より待ち時間が短く感じる。 */
-.skeleton {
-  border-radius: var(--r-sm);
-  background: linear-gradient(
-    90deg,
-    var(--surface-2) 25%,
-    var(--surface-3) 37%,
-    var(--surface-2) 63%
-  );
-  background-size: 400% 100%;
-  animation: shimmer 1.4s ease-in-out infinite;
-}
-@keyframes shimmer {
-  from { background-position: 100% 0; }
-  to   { background-position: 0 0; }
-}
 
 /* =============================================================================
    アプリの地
@@ -660,7 +666,6 @@ body::before {
        （direction:rtl の段落で、端の中立文字が RTL に解決されるため）。 */
   content: "\200E";
 }
-
 
 /* =============================================================================
    領域をまたいで使う小物
@@ -710,31 +715,3 @@ button.linklike:hover:not(:disabled) {
   text-decoration: underline;
 }
 
-/* 密な数値表（チャネル表・統計表・補正の候補表）。
-   ★素の table より詰める。19 チャネル×数列を1画面に収めるための密度で、
-     ここを base の table（6px 8px）のままにすると 12×12 の行列が横に溢れる。
-   ★数値列は右揃え・等幅。1列目（名前）だけ左揃え。 */
-.chtable {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  font-size: var(--fs-xs);
-}
-.chtable th {
-  padding: var(--sp-2) var(--sp-3);
-}
-.chtable td {
-  padding: var(--sp-2) var(--sp-3);
-  font-family: var(--font-mono);
-  text-align: right;
-  white-space: nowrap;
-}
-.chtable td:first-child,
-.chtable th:first-child {
-  font-family: var(--font-sans);
-  text-align: left;
-}
-.chtable .stain {
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-}

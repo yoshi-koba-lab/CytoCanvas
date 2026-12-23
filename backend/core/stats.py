@@ -1,7 +1,7 @@
-"""母集団統計（ARCHITECTURE.md §4.7）
+"""母集団統計
 
 ★統計は必ず **analysis space**（蛍光=補正済み・scatter/Time=raw、単位はリニア
-チャネル値）で計算する（§3.1）。display space（logicle 変換後）で median や
+チャネル値）で計算する。display space（logicle 変換後）で median や
 mean を取ると表示パラメータを変えるたびに数字が動く。唯一の例外が gMFI で、
 これは定義上 display space を経由する（下記）。
 
@@ -15,32 +15,46 @@ rCV が定義できない、といった場合は ``None`` を返す。NaN を�
           幾何平均でも算術平均でもなく **中央値** を指す。→ "median" / "mfi"
     CV    100 * SD / |mean|（通常の変動係数）
     rSD   ロバスト SD = 1.4826 * MAD（正規分布で SD に一致するスケーリング）
-    rCV   100 * rSD / |median|  ← §4.7 の契約どおり
+    rCV   100 * ½(P84.13 − P15.87) / |median|（FlowJo の Robust CV と同じ）
+    rCV (MAD)  100 * rSD / |median|
     gMFI  幾何平均の代用（★下記の注意を必ず読むこと）
 
-★gMFI の定義に注意（§4.7）:
-    蛍光chの 9.9〜18.1% が負値（§1.8）なので、生値の幾何平均は定義できない。
-    transform が与えられたときだけ
-        gmfi = transform.inverse(mean(transform.transform(values)))
-    として「display 空間の平均を逆変換した値」を返す。transform=None なら
-    gmfi=None。UI では列名を 'gMFI*' として通常の幾何平均と違うことを明示する。
+★rCV は正規分布なら2つの定義で同じになるが、分布が2つの山に分かれていると
+  2〜13倍違う（実データで確認）。FlowJo と同じ名前で違う値を
+  出さないために、FlowJo の定義を rCV とした。
+
+★gMFI の定義に注意:
+    蛍光chの 9.9〜18.1% が負値なので、生値の幾何平均は定義できない。
+        gmfi = inverse(mean(transform(values)))
+    として「対数に近い目盛りの上での平均を、元の値に戻したもの」を返す。
+    目盛りは **表示の設定に関係なく固定**（logicle: T = 目盛りの上限, W=0.5, M=4.5。
+    対数で保存された列は純粋な対数 = ふつうの幾何平均）。軸の表示を変えても数字は動かない。
+    UI では列名を 'gMFI*' として通常の幾何平均と違うことを明示する。
 """
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Sequence
+import os
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Collection, Sequence
 
 import numpy as np
+
+from . import transforms as core_transforms
 
 __all__ = [
     "population_stats",
     "gate_stats",
-    "saturation_report",
+    "geo_transform",
     "DEFAULT_PNR",
     "MAD_TO_SD",
 ]
 
-# §1.1 / §2-F: $PnR = 262144、飽和値は 262143 = $PnR - 1。混同しないこと。
+_WORKERS = max(1, min(8, (os.cpu_count() or 2)))
+#: 正規分布で中央 ±1 SD にあたる百分位
+_PCT_LO, _PCT_HI = 15.87, 84.13
+
+# $PnR = 262144、飽和値は 262143 = $PnR - 1。混同しないこと。
 DEFAULT_PNR: float = 262144.0
 
 # 正規分布で MAD を SD に合わせる定数 1/Phi^-1(0.75)
@@ -116,26 +130,59 @@ def _mask_count(mask: np.ndarray | None, n_total: int) -> int:
     return int(m.size)
 
 
-def _transform_values(transform: Any, v: np.ndarray) -> np.ndarray | None:
-    """変換を掛けて有限値だけ返す。失敗したら None（gMFI を諦める）。"""
-    if transform is None:
-        return None
-    try:
-        t = np.asarray(transform.transform(v), dtype=np.float64)
-    except Exception:  # pragma: no cover - 変換側の想定外エラーで統計を落とさない
+class LogMean:
+    """純粋な対数（正の値だけの列に使う）。平均を戻すと、ふつうの幾何平均になる。"""
+
+    def transform(self, x: Any) -> np.ndarray:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.log(np.asarray(x, dtype=np.float64))
+
+    def inverse(self, y: Any) -> np.ndarray:
+        return np.exp(np.asarray(y, dtype=np.float64))
+
+
+def geo_transform(ch: Any) -> Any:
+    """gMFI に使う目盛り（列ごとに固定。表示の設定は見ない）。"""
+    if getattr(ch, "decades", None) is not None:
+        return LogMean()
+    top = float(getattr(ch, "top", 0) or getattr(ch, "pnr", 0) or DEFAULT_PNR)
+    return core_transforms.LogicleTransform(T=top, W=0.5, M=4.5, A=0.0)
+
+
+def _back(transform: Any, t: np.ndarray | None) -> float | None:
+    """変換済みの値の平均を、元の値に戻す。"""
+    if transform is None or t is None:
         return None
     t = t[np.isfinite(t)]
-    return t if t.size else None
+    if not t.size:
+        return None
+    try:
+        back = np.asarray(transform.inverse(float(t.mean(dtype=np.float64))), dtype=np.float64)
+    except Exception:  # pragma: no cover - 変換側の想定外エラーで統計を落とさない
+        return None
+    return _f(back.reshape(-1)[0])
+
+
+def _quantiles(v: np.ndarray, qs: Sequence[float]) -> list[float]:
+    """百分位（線形補間）。``np.percentile`` と同じ値を、並べ替えを1回で済ませて出す。"""
+    n = v.size
+    pos = [q / 100.0 * (n - 1) for q in qs]
+    lo = [int(p) for p in pos]
+    hi = [min(i + 1, n - 1) for i in lo]
+    part = np.partition(v, sorted(set(lo + hi)))
+    return [float(part[a]) + (float(part[b]) - float(part[a])) * (p - a)
+            for p, a, b in zip(pos, lo, hi)]
 
 
 # ---------------------------------------------------------------------------
-# §4.7 契約
+# 契約
 # ---------------------------------------------------------------------------
 def population_stats(
     col: np.ndarray,
     mask: np.ndarray | None,
     transform: Any = None,
-    pnr: float = DEFAULT_PNR,
+    pnr: float | None = DEFAULT_PNR,
+    transformed: np.ndarray | None = None,
 ) -> dict:
     """1チャネル×1母集団の統計。
 
@@ -149,20 +196,28 @@ def population_stats(
         呼ぶ前に :func:`_as_index` で index にしておくこと（bool のままだと
         チャネルごとに全長スキャンが走る）。
     transform
-        display 変換オブジェクト（``.transform`` / ``.inverse`` を持つもの）。
-        gMFI の計算にだけ使う。None なら ``gmfi=None``。
+        gMFI に使う目盛り（:func:`geo_transform`）。None なら ``gmfi=None``。
     pnr
-        そのチャネルの ``$PnR``。飽和判定は ``value >= pnr - 1``。
+        そのチャネルの目盛りの上限。飽和判定は ``value >= pnr - 1``。
+        None なら判定しない（値が上限を超える装置では、張り付きが見分けられない）。
+    transformed
+        ``transform.transform(col)`` を先に計算してあれば渡す（ゲートの数だけ
+        同じ列を変換し直さないため）。
 
     Returns
     -------
     dict
         契約キー: ``n, median, mean, rcv, gmfi, pct_negative, pct_saturated``
         追加キー（UI 用。契約を壊さない範囲の追加）:
-        ``mfi``(=median), ``sd``, ``cv``, ``rsd``, ``mad``, ``min``, ``max``,
-        ``n_negative``, ``n_saturated``
+        ``mfi``(=median), ``sd``, ``cv``, ``rcv_mad``, ``rsd``, ``mad``, ``min``,
+        ``max``, ``n_negative``, ``n_saturated``
     """
     v = _select(col, mask)
+    known = np.isfinite(v)                    # 計算で作った列には、値の無い細胞がある
+    if known.all():
+        known = None
+    else:
+        v = v[known]
     n = int(v.size)
     empty = {
         "n": 0,
@@ -172,6 +227,7 @@ def population_stats(
         "sd": None,
         "cv": None,
         "rcv": None,
+        "rcv_mad": None,
         "rsd": None,
         "mad": None,
         "gmfi": None,
@@ -185,29 +241,26 @@ def population_stats(
     if n == 0:
         return empty
 
+    p_lo, median, p_hi = _quantiles(v, (_PCT_LO, 50.0, _PCT_HI))
     v = np.asarray(v, dtype=np.float64)
-
-    median = float(np.median(v))
     mean = float(v.mean())
     sd = float(v.std(ddof=1)) if n > 1 else 0.0
-    mad = float(np.median(np.abs(v - median)))
+    mad = _quantiles(np.abs(v - median), (50.0,))[0]
     rsd = MAD_TO_SD * mad
 
     cv = 100.0 * sd / abs(mean) if mean != 0.0 else None
-    rcv = 100.0 * rsd / abs(median) if median != 0.0 else None
+    rcv = 100.0 * 0.5 * (p_hi - p_lo) / abs(median) if median != 0.0 else None
+    rcv_mad = 100.0 * rsd / abs(median) if median != 0.0 else None
 
-    sat_value = float(pnr) - 1.0
     n_neg = int(np.count_nonzero(v < 0.0))
-    n_sat = int(np.count_nonzero(v >= sat_value))
+    n_sat = int(np.count_nonzero(v >= float(pnr) - 1.0)) if pnr is not None else 0
 
-    gmfi: float | None = None
-    tv = _transform_values(transform, v)
-    if tv is not None:
-        try:
-            back = np.asarray(transform.inverse(float(tv.mean())), dtype=np.float64)
-            gmfi = _f(back.reshape(-1)[0] if back.ndim else back)
-        except Exception:  # pragma: no cover
-            gmfi = None
+    if transform is not None and transformed is None:
+        t = np.asarray(transform.transform(v), dtype=np.float64)
+    else:
+        t = None if transformed is None else _select(transformed, mask)
+        t = t if t is None or known is None else t[known]
+    gmfi = _back(transform, t)
 
     return {
         "n": n,
@@ -217,6 +270,7 @@ def population_stats(
         "sd": _f(sd),
         "cv": _f(cv),
         "rcv": _f(rcv),
+        "rcv_mad": _f(rcv_mad),
         "rsd": _f(rsd),
         "mad": _f(mad),
         "gmfi": gmfi,
@@ -225,7 +279,7 @@ def population_stats(
         "n_negative": n_neg,
         "n_saturated": n_sat,
         "pct_negative": _f(100.0 * n_neg / n),
-        "pct_saturated": _f(100.0 * n_sat / n),
+        "pct_saturated": _f(100.0 * n_sat / n) if pnr is not None else None,
     }
 
 
@@ -268,16 +322,15 @@ def _ordered_gates(gates: Sequence[dict]) -> list[dict]:
     return out
 
 
-def _channel_pnr(store: Any, sample_id: str) -> dict[str, float]:
-    """$PnN → $PnR。store が meta を出せない場合は既定値にフォールバック。"""
-    try:
-        meta = store.meta(sample_id)
-        return {
-            str(ch.name): float(getattr(ch, "pnr", DEFAULT_PNR) or DEFAULT_PNR)
-            for ch in meta.channels
-        }
-    except Exception:  # pragma: no cover
-        return {}
+def _ceiling(store: Any, sample_id: str, name: str, ch: Any) -> float | None:
+    """飽和の判定に使う上限。値が上限を超えて書かれている列は None（判定できない）。
+
+    ★SONY SH800 の面積は $PnR（100万）を何倍も超える。張り付いているのではないので、
+      「飽和 17%」と出すと誤りになる。
+    """
+    top = float(getattr(ch, "top", 0) or getattr(ch, "pnr", 0) or DEFAULT_PNR)
+    v = np.asarray(store.column(sample_id, name, "raw"))
+    return top if not v.size or float(v.max()) <= top * 1.001 else None
 
 
 def _n_total(store: Any, sample_id: str, masks: dict) -> int:
@@ -301,14 +354,15 @@ def gate_stats(
     transforms: dict | None = None,
     include_root: bool = False,
     root_name: str = "All Events",
+    only: Collection[str] | None = None,
 ) -> list[dict]:
-    """ゲート木全体の統計を一括。
+    """ゲート木の統計を一括。``only`` を渡すと、そのゲートの行だけを作る。
 
     Parameters
     ----------
     store
         ``EventStore``。``column(sample_id, ch_name, comp_key)`` と
-        ``meta(sample_id)`` を使う（★列インデックス指定は禁止・§8.1 P6）。
+        ``meta(sample_id)`` を使う（★列インデックス指定は禁止）。
     gates
         ワークスペース JSON の gates 配列（``id`` / ``parent`` / ``name``）。
     masks
@@ -318,7 +372,7 @@ def gate_stats(
     comp_key
         ``store.column`` に渡す補正キー。
     transforms
-        ``{channel_name: transform}``。gMFI の計算にだけ使う。
+        ``{channel_name: transform}``。gMFI の計算にだけ使う（:func:`geo_transform`）。
     include_root
         True なら「全イベント」行を先頭に足す（gate_id=None）。既定 False。
 
@@ -329,15 +383,16 @@ def gate_stats(
         の配列。親→子の順に並ぶ。
 
     ★%parent の分母は親マスクの count。ルート（parent=None）は全イベント。
-    ★チャネル列は1ゲートにつき1回だけ ``store.column`` を呼ぶ
-      （補正済み配列はキャッシュされているが、ここでの再取得も無駄なので
-      チャネル単位でループの外に出してある）。
-    ★マスクも同じ理由で1ゲートにつき1回だけ index 配列に畳む（:func:`_as_index`）。
+    ★チャネルごとに並行して計算する。列の変換（gMFI 用）は1回だけ、マスクは
+      1ゲートにつき1回だけ index 配列に畳む（:func:`_as_index`）。
     """
     transforms = transforms or {}
     channels = list(channels)
     n_total = _n_total(store, sample_id, masks)
-    pnr_map = _channel_pnr(store, sample_id)
+    try:
+        metas = {str(c.name): c for c in store.meta(sample_id).channels}
+    except Exception:  # pragma: no cover - meta を持たない最小の store
+        metas = {}
 
     # チャネル列は全ゲートで共有する（1回だけ取得）
     cols: dict[str, np.ndarray] = {}
@@ -345,18 +400,35 @@ def gate_stats(
         cols[ch] = np.asarray(store.column(sample_id, ch, comp_key))
     n_col = int(next(iter(cols.values())).shape[0]) if cols else None
 
+    index: dict[str | None, np.ndarray | None] = {None: None}
+    for g in gates:
+        gid = _gate_id(g)
+        m = masks.get(gid)
+        if m is not None and (only is None or gid in only):
+            index[gid] = _as_index(m, n_col)
+    wanted = [k for k in index if k is not None or include_root]
+
+    def channel_job(ch: str) -> dict[str | None, dict]:
+        tr = transforms.get(ch)
+        full = None
+        if tr is not None and cols[ch].size:
+            fast = tr if isinstance(tr, LogMean) else \
+                core_transforms.LUTTransform.for_data(tr, cols[ch])
+            full = np.asarray(fast.transform(cols[ch]), dtype=np.float64)
+        pnr = _ceiling(store, sample_id, ch, metas[ch]) if ch in metas else DEFAULT_PNR
+        return {k: population_stats(cols[ch], index[k], transform=tr, pnr=pnr,
+                                    transformed=full)
+                for k in wanted}
+
+    if len(channels) > 1:
+        with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+            by_channel = dict(zip(channels, pool.map(channel_job, channels)))
+    else:
+        by_channel = {ch: channel_job(ch) for ch in channels}
+
     def row_for(gid: str | None, name: str, parent: str | None,
-                mask: np.ndarray | None, n_parent: int | None) -> dict:
-        # 全長を走るのはここの1回だけ。以降のチャネルループは gather になる。
-        idx = _as_index(mask, n_col)
-        n = _mask_count(idx, n_total)
-        ch_stats: dict[str, dict] = {}
-        for ch in channels:
-            ch_stats[ch] = population_stats(
-                cols[ch], idx,
-                transform=transforms.get(ch),
-                pnr=pnr_map.get(ch, DEFAULT_PNR),
-            )
+                n_parent: int | None) -> dict:
+        n = _mask_count(index[gid], n_total)
         return {
             "sample_id": sample_id,
             "gate_id": gid,
@@ -365,18 +437,21 @@ def gate_stats(
             "n": n,
             "pct_parent": _f(100.0 * n / n_parent) if n_parent else None,
             "pct_total": _f(100.0 * n / n_total) if n_total else None,
-            "channels": ch_stats,
+            "channels": {ch: by_channel[ch][gid] for ch in channels},
         }
 
     rows: list[dict] = []
     if include_root:
-        rows.append(row_for(None, root_name, None, None, n_total))
+        rows.append(row_for(None, root_name, None, n_total))
 
     counts: dict[str, int] = {}
     for g in _ordered_gates(gates):
         gid = _gate_id(g)
-        mask = masks.get(gid)
-        if mask is None:
+        if only is not None and gid not in only:
+            if gid in masks:
+                counts[gid] = _mask_count(masks[gid], n_total)
+            continue
+        if gid not in index:
             # マスク未計算のゲートは統計を出さない（黙って0にしない）
             rows.append({
                 "sample_id": sample_id,
@@ -395,62 +470,7 @@ def gate_stats(
         # 親の n が取れないときは %parent を None にする。
         # ★n_total で代用すると「親に対する割合」を騙ることになる。
         n_parent = counts.get(parent) if parent else n_total
-        row = row_for(gid, g.get("name", gid), parent, mask, n_parent)
+        row = row_for(gid, g.get("name", gid), parent, n_parent)
         counts[gid] = row["n"]
         rows.append(row)
     return rows
-
-
-def saturation_report(store: Any, sample_id: str,
-                      channels: Iterable[str] | None = None) -> dict:
-    """チャネルごとの飽和率・負値率。★UI に常時表示する（§8.5 R9）。
-
-    実データ All.fcs: FSC-A 21.19% / SSC-A 16.16% / APC-Cy7-A 4.43% が
-    262143 に張り付いている（§1.8）。黙って通すと分画比率が歪む。
-
-    ★raw space（未補正）で測る。補正後は値が動いて「上限に張り付いている」
-    という取得時の事実が見えなくなるため。
-
-    Returns
-    -------
-    ``{ch_name: {"pct_at_max": float, "pct_negative": float, "pnr": float,
-                 "n_at_max": int, "n_negative": int, "max": float, "min": float}}``
-    """
-    meta = store.meta(sample_id)
-    metas = {str(c.name): c for c in meta.channels}
-    names = list(channels) if channels is not None else list(metas.keys())
-
-    data = None
-    try:
-        data = np.asarray(store.raw(sample_id))
-    except Exception:  # pragma: no cover - raw が無い store でも動くように
-        data = None
-
-    out: dict[str, dict] = {}
-    for name in names:
-        cm = metas.get(name)
-        if cm is None:
-            continue
-        pnr = float(getattr(cm, "pnr", DEFAULT_PNR) or DEFAULT_PNR)
-        if data is not None:
-            v = np.asarray(data[:, int(cm.index)], dtype=np.float64)
-        else:
-            v = np.asarray(store.column(sample_id, name, "raw"), dtype=np.float64)
-        n = int(v.size)
-        if n == 0:
-            continue
-        sat_value = pnr - 1.0
-        n_max = int(np.count_nonzero(v >= sat_value))
-        n_neg = int(np.count_nonzero(v < 0.0))
-        out[name] = {
-            "pct_at_max": _f(100.0 * n_max / n),
-            "pct_negative": _f(100.0 * n_neg / n),
-            "pnr": pnr,
-            "saturation_value": sat_value,
-            "n": n,
-            "n_at_max": n_max,
-            "n_negative": n_neg,
-            "min": _f(v.min()),
-            "max": _f(v.max()),
-        }
-    return out

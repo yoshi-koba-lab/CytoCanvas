@@ -1,6 +1,6 @@
 """undo / redo（サーバ側のドキュメント状態）の受入テスト。
 
-固定する要件（ユーザ要望と ★メモリ制約）:
+固定する要件:
 
 1. 履歴の深さは 5。6回目を積むと**古い方から落ちる**（定数は
    ``core.history.MAX_HISTORY`` 1箇所）
@@ -143,7 +143,7 @@ def _reachable(root: Any, limit: int = 200_000) -> list[Any]:
 # core.history 単体（FCS も API も要らない）
 # ---------------------------------------------------------------------------
 def test_limit_constant_is_five_in_one_place():
-    """★上限は定数1箇所（ユーザ要望: 5回分）。"""
+    """★上限は定数1箇所。"""
     assert core_history.MAX_HISTORY == 5
 
 
@@ -202,7 +202,8 @@ def test_snapshot_holds_no_event_arrays(client):
         "履歴から ndarray に到達できてはいけない"
 
     raw = deps.get_store().raw("syn")
-    raw_ids = {id(raw), id(raw.base) if raw.base is not None else 0}
+    cols = [raw.col(j) for j in raw.loaded]
+    raw_ids = {id(raw)} | {id(c) for c in cols} | {id(c.base) for c in cols if c.base is not None}
     assert not (raw_ids & {id(o) for o in objs}), \
         "履歴が EventStore のイベント配列を参照している"
 
@@ -234,13 +235,19 @@ def test_approx_bytes_is_kilobytes_not_megabytes(client, capsys):
           f"entries={h['n_entries']}")
 
 
+def _memory() -> dict[str, Any]:
+    from api import deps
+
+    return deps.get_store().memory_report()
+
+
 def test_history_does_not_grow_event_memory(client):
-    """★undo しても /api/session/memory のイベント側が増えない。"""
-    before = _ok(client.get("/api/session/memory")).json()
+    """★undo しても、イベントのメモリは増えない。"""
+    before = _memory()
     for i in range(1, 4):
         _create(client, _rect(f"g{i}", 0, 60_000, 0, 60_000))
     _ok(client.post("/api/history/undo"))
-    after = _ok(client.get("/api/session/memory")).json()
+    after = _memory()
     assert after["raw_bytes"] == before["raw_bytes"] == SYN_RAW_BYTES
     assert after["comped_bytes"] == before["comped_bytes"]
     assert after["n_samples"] == before["n_samples"]
@@ -312,15 +319,6 @@ def test_new_change_clears_future(client):
     r = client.post("/api/history/redo")
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "NOTHING_TO_REDO"
-
-
-def test_clear_endpoint_empties_history(client):
-    _create(client, _rect("g1", 0, 60_000, 0, 60_000))
-    d = _ok(client.post("/api/history/clear")).json()
-    assert d["cleared"] >= 1
-    h = _hist(client)
-    assert h["can_undo"] is False and h["can_redo"] is False
-    assert h["approx_bytes"] < 1_000
 
 
 # ---------------------------------------------------------------------------
@@ -425,10 +423,10 @@ def test_undo_restores_compensation_matrix(client):
                                           "notes": "test"}), "PUT /api/comp").json()
     key = r["comp_key"]
     assert key != "raw"
-    assert _hist(client)["past"][-1] == "補正を適用: 手入力 (3ch)"
+    assert _hist(client)["past"][-1] == r["label"] == "補正を適用: 手入力 (3色)"
 
     d = _ok(client.post("/api/history/undo")).json()
-    assert d["label"] == "補正を適用: 手入力 (3ch)"
+    assert d["label"] == "補正を適用: 手入力 (3色)"
     assert d["state"]["comp_key"] == "raw"
     got = _ok(client.get("/api/comp")).json()
     assert got["comp_key"] == "raw" and got["matrix"] is None
@@ -451,11 +449,11 @@ def test_undo_gate_does_not_touch_compensation_cache(client):
                                       "source": "manual"}))
     _create(client, _rect("g1", 0, 200_000, 0, 200_000))
     _create(client, _rect("g2", 0, 100_000, 0, 100_000))
-    before = _ok(client.get("/api/session/memory")).json()
+    before = _memory()
     assert before["comped_bytes"] > 0           # 補正済み配列が乗っている
 
     _ok(client.post("/api/history/undo"))       # g2 の追加を戻す
-    after = _ok(client.get("/api/session/memory")).json()
+    after = _memory()
     assert after["comp_key"] == before["comp_key"]
     assert after["comped_bytes"] == before["comped_bytes"], \
         "ゲートの undo で補正済み配列を捨ててはいけない（再計算が無駄）"
@@ -615,8 +613,8 @@ def test_workspace_load_then_new_gate_is_undoable(client, tmp_path):
     assert ids == ["base"], ids
 
 
-def test_bdimport_clears_history_only_when_it_changes_state(client, monkeypatch):
-    """取込がゲート／行列を差し替えたときだけ履歴を捨てる。
+def test_bdimport_is_one_undoable_step(client, monkeypatch):
+    """取込は1段として積まれ、戻すと取り込む前になる（前からの段も残る）。
 
     ``.Experiment`` の実ファイルに依存しないよう、取込の読み取り部分だけ差し替える
     （履歴フックの有無を見るテストなので、中身は最小限の1ゲートでよい）。
@@ -644,20 +642,23 @@ def test_bdimport_clears_history_only_when_it_changes_state(client, monkeypatch)
                               "import_gates": True, "import_spillover": False,
                               "import_fcs": False}), "import").json()
     assert r["gate_ids"] == ["imported"], r
-    assert r["history_cleared"] == 1, r
-    assert _hist(client)["past"] == []
-    assert client.post("/api/history/undo").status_code == 400
+    assert r["undoable"] is True, r
+    assert len(_hist(client)["past"]) == 2
+    _ok(client.post("/api/history/undo"), "undo import")
+    ids = [g["id"] for g in _ok(client.get("/api/gates")).json()["gates"]]
+    assert ids == ["before"], ids
+    _ok(client.post("/api/history/redo"), "redo import")
     ids = sorted(g["id"] for g in _ok(client.get("/api/gates")).json()["gates"])
     assert ids == ["before", "imported"], ids
 
-    # 何も差し替えない取込（読むだけ）では履歴を消さない
+    # 何も差し替えない取込（読むだけ）は積まない
     _create(client, _rect("after", 0, 70_000, 0, 70_000))
     r2 = _ok(client.post("/api/import/bdexperiment",
                          json={"path": "/dev/null/fake.Experiment",
                                "import_gates": False, "import_spillover": False,
                                "import_fcs": False})).json()
-    assert r2["history_cleared"] == 0, r2
-    assert len(_hist(client)["past"]) == 1
+    assert r2["undoable"] is False, r2
+    assert len(_hist(client)["past"]) == 3
     _ok(client.post("/api/history/undo"), "undo after read-only import")
     ids = sorted(g["id"] for g in _ok(client.get("/api/gates")).json()["gates"])
     assert ids == ["before", "imported"], ids

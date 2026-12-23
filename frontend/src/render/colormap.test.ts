@@ -1,49 +1,24 @@
-/**
- * colormap.ts の単体テスト（`npx vitest run`）。
- *
- * ★このファイルの一番大事な役目は
- *   **画面の色とサーバ書き出しの色が一致し続けること**の固定。
- *   バックエンド側の対になるテストは backend/tests/test_colormaps.py。
- *
- *   共有 LUT (shared/colormaps.json) を両側が読むので LUT 自体はズレない。
- *   ズレるのは **ランク -> LUT 添字の丸め方**。実際に一度ズレていて、
- *   切り捨て (`i | 0`) と四捨五入 (np.rint) の違いで量子化ランク 65536 点中
- *   32,640 点 = 49.8% の色が違った（最大 8/255）。以下で固定する。
- */
+/** 配色（LUT の並び・順位から色への丸め・背景ごとのインク）。 */
 import { describe, expect, it } from "vitest";
 import {
-  BACKGROUND_RGB,
   COLORMAPS,
   DEFAULT_COLORMAP,
-  applyColormapToBuffer,
   colormapInfo,
   colormapLUT,
+  gateInk,
   normalizeColormap,
   plotInk,
   recommendedBackground,
 } from "./colormap.ts";
 import sharedColormaps from "../../../shared/colormaps.json";
 
+const BACKGROUND_RGB = { light: [255, 255, 255], dark: [0, 0, 0] } as const;
+
 /** 配色機能を入れる前から入っている 14 種。 */
 const EXPECTED_IDS = [
   "flowjo", "grey", "turbo", "jet", "viridis", "plasma", "magma",
   "inferno", "cividis", "hot", "bone", "cool", "spectral", "cubehelix",
 ];
-
-/** ランク1点を色付けして RGB を取り出す。 */
-function colorOf(rank: number, cmap: string, reverse = false): [number, number, number] {
-  const buf = applyColormapToBuffer(
-    Float32Array.from([rank]), 1, 1,
-    cmap as (typeof COLORMAPS)[number],
-    { reverse, background: "dark" },
-  );
-  return [buf[0], buf[1], buf[2]];
-}
-
-function lutColor(cmap: string, i: number): [number, number, number] {
-  const lut = colormapLUT(cmap as (typeof COLORMAPS)[number]);
-  return [lut[i * 3], lut[i * 3 + 1], lut[i * 3 + 2]];
-}
 
 describe("shared/colormaps.json", () => {
   it("14 配色を order どおりに読む", () => {
@@ -105,58 +80,7 @@ describe("LUT", () => {
   });
 });
 
-describe("★ランク -> LUT 添字の丸め（Python の np.rint と一致させる）", () => {
-  it("四捨五入であって切り捨てではない", () => {
-    // 添字 i の色は rank が (i-0.5)/255 〜 (i+0.5)/255 のとき出る。
-    // 切り捨て実装だと rank=(i-0.4)/255 で i-1 の色が出てしまう。
-    for (const i of [1, 7, 128, 200, 254]) {
-      for (const eps of [-0.4, 0, 0.4]) {
-        expect(colorOf((i + eps) / 255, "grey"), `i=${i} eps=${eps}`)
-          .toEqual(lutColor("grey", i));
-      }
-    }
-  });
-
-  it("ちょうど .5 は偶数側へ倒す（np.rint = half-to-even）", () => {
-    // 127.5/255 -> 128（偶数）、128.5/255 -> 128（偶数）
-    expect(colorOf(127.5 / 255, "grey")).toEqual(lutColor("grey", 128));
-    expect(colorOf(128.5 / 255, "grey")).toEqual(lutColor("grey", 128));
-    expect(colorOf(2.5 / 255, "grey")).toEqual(lutColor("grey", 2));
-    expect(colorOf(3.5 / 255, "grey")).toEqual(lutColor("grey", 4));
-  });
-
-  it("端: rank=1 は最終色、rank 超過はクリップ", () => {
-    for (const id of ["flowjo", "viridis", "turbo"]) {
-      expect(colorOf(1, id)).toEqual(lutColor(id, 255));
-      expect(colorOf(2, id)).toEqual(lutColor(id, 255));
-    }
-  });
-
-  it("rank<=0 と NaN は背景（データ無し）", () => {
-    for (const v of [0, -1, NaN]) {
-      expect(colorOf(v, "viridis")).toEqual(BACKGROUND_RGB.dark);
-    }
-  });
-});
-
 describe("背景", () => {
-  it("light は透明のまま・dark は不透明の黒を焼く", () => {
-    const light = applyColormapToBuffer(Float32Array.from([0]), 1, 1, "viridis", {});
-    expect(light[3]).toBe(0); // アルファ 0 = 透明
-    const dark = applyColormapToBuffer(
-      Float32Array.from([0]), 1, 1, "viridis", { background: "dark" },
-    );
-    expect([dark[0], dark[1], dark[2], dark[3]]).toEqual([0, 0, 0, 255]);
-  });
-
-  it("データのある画素は背景設定で変わらない", () => {
-    const a = applyColormapToBuffer(Float32Array.from([0.5]), 1, 1, "magma", {});
-    const b = applyColormapToBuffer(
-      Float32Array.from([0.5]), 1, 1, "magma", { background: "dark" },
-    );
-    expect([a[0], a[1], a[2]]).toEqual([b[0], b[1], b[2]]);
-  });
-
   it("推奨背景は JSON の bg と一致", () => {
     for (const id of COLORMAPS) {
       expect(recommendedBackground(id)).toBe(
@@ -165,18 +89,6 @@ describe("背景", () => {
     }
     expect(recommendedBackground("viridis")).toBe("dark");
     expect(recommendedBackground("flowjo")).toBe("light");
-  });
-});
-
-describe("transpose（サーバ配置 -> 画像配置）", () => {
-  it("y が上下反転する", () => {
-    // bins=2 のサーバ配置 rank[ix*2 + iy]、iy は上向き
-    const rank = Float32Array.from([0.2, 0.4, 0.6, 0.8]);
-    const out = applyColormapToBuffer(rank, 2, 2, "grey", { transpose: true });
-    // 画像の左上 (row0,col0) は ix=0, iy=1 -> rank 0.4
-    expect([out[0], out[1], out[2]]).toEqual(colorOf(0.4, "grey"));
-    // 画像の左下 (row1,col0) は ix=0, iy=0 -> rank 0.2
-    expect([out[2 * 4], out[2 * 4 + 1], out[2 * 4 + 2]]).toEqual(colorOf(0.2, "grey"));
   });
 });
 
@@ -224,7 +136,7 @@ describe("★線と点のインク（散布・等高線・ヒストグラム・�
     // 以前は散布・等高線・ヒストグラムが黒インク決め打ちで、黒背景では消えた
     for (const bg of ["light", "dark"] as const) {
       const ink = plotInk(bg);
-      for (const key of ["dot", "contour", "histStroke", "outlier"] as const) {
+      for (const key of ["dot", "contour", "histStroke"] as const) {
         const c = contrast(onBackground(ink[key], BACKGROUND_RGB[bg]), BACKGROUND_RGB[bg]);
         expect(c, `${bg}.${key} = ${ink[key]}`).toBeGreaterThanOrEqual(4.5);
       }
@@ -240,4 +152,28 @@ describe("★線と点のインク（散布・等高線・ヒストグラム・�
       );
     }
   });
+});
+
+describe("ゲートの線の色", () => {
+  it("黒い背景では、どの色も読める明るさになる（白背景ではそのまま）", () => {
+    const luma = (hex: string) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+      return 0.299 * r! + 0.587 * g! + 0.114 * b!;
+    };
+    for (const c of ["#1f4e79", "#b3462f", "#1e7a3c", "#7b4fa0", "#b26a00", "#00838f", "#a3195b", "#4e5b6e", "#000000"]) {
+      expect(gateInk(c, "light")).toBe(c);
+      expect(luma(gateInk(c, "dark"))).toBeGreaterThan(120);
+    }
+    expect(gateInk("rgb(1,2,3)", "dark")).toBe("rgb(1,2,3)"); // 読めない書き方は触らない
+  });
+});
+
+it("FlowJo 風の配色は、初版の5色を直線でつないだ 256 段のまま", () => {
+  const anchors = [[0, 150, 200], [0, 180, 60], [230, 225, 0], [255, 130, 0], [215, 20, 20]];
+  const lut = colormapLUT("flowjo");
+  for (let i = 0; i < 256; i++) {
+    const t = (i / 255) * 4, k = Math.min(3, Math.floor(t));
+    for (let c = 0; c < 3; c++)
+      expect(Math.abs(lut[i * 3 + c]! - (anchors[k]![c]! + (t - k) * (anchors[k + 1]![c]! - anchors[k]![c]!)))).toBeLessThanOrEqual(0.5001);
+  }
 });

@@ -23,7 +23,7 @@ from api import fs
 @pytest.fixture(autouse=True)
 def _clean_recent(tmp_path_factory, monkeypatch):
     # ★「最近使った場所」はディスクに残るようになったので、テストは必ず
-    #   捨てて良い場所へ逃がす（本番の ~/.cytocanvas を汚さない）。
+    #   捨てて良い場所へ逃がす（本番の記録を汚さない）。
     monkeypatch.setenv("FACS_STATE_DIR", str(tmp_path_factory.mktemp("state")))
     fs._recent_loaded = False
     fs.clear_recent()
@@ -187,6 +187,19 @@ def test_list_exts_filter(api_client, tmp_path: Path):
     assert "memo.txt" not in names2
 
 
+def test_image_sources_are_listed_only_when_asked(api_client, tmp_path: Path):
+    """細胞画像の出所（.zip / .cvw）は exts で頼んだときだけ出す（FCS を開く画面には出さない）。"""
+    for name in ("Tube A.cvw", "Tube A_images_1.zip", "Tube A.fcs"):
+        (tmp_path / name).write_bytes(b"x")
+
+    def files(params: dict) -> list[str]:
+        body = api_client.get("/api/fs/list", params=params).json()
+        return sorted(e["name"] for e in body["entries"] if e["kind"] == "file")
+
+    assert files({"path": str(tmp_path)}) == ["Tube A.fcs"]
+    assert files({"path": str(tmp_path), "exts": ".zip,.cvw"}) == ["Tube A.cvw", "Tube A_images_1.zip"]
+
+
 @pytest.mark.parametrize("n_files, want_truncated, want_entries",
                          [(4, False, 4), (5, False, 5), (6, True, 5)])
 def test_truncated_only_when_entries_were_actually_dropped(
@@ -283,3 +296,54 @@ def test_symlink_loop_does_not_hang(api_client, tmp_path: Path):
     # 潜っても深さ上限で必ず止まる
     r = api_client.get("/api/fs/list", params={"path": str(d / "self" / "self")})
     assert r.status_code in (200, 400, 404)
+
+
+def test_numbers_in_names_are_ordered_as_numbers(api_client, tmp_path: Path):
+    for n in (10, 2, 1):
+        (tmp_path / f"Tube_{n}.fcs").write_bytes(b"x")
+        (tmp_path / f"Day {n}").mkdir()
+    body = api_client.get("/api/fs/list", params={"path": str(tmp_path)}).json()
+    assert [e["name"] for e in body["entries"]] == [
+        "..", "Day 1", "Day 2", "Day 10", "Tube_1.fcs", "Tube_2.fcs", "Tube_10.fcs"]
+    # 数字だけの名前・数字の無い名前・大文字小文字が混ざっても比べられる
+    names = ["b", "10", "A2", "a10", "2", "", "a"]
+    assert sorted(names, key=fs.natural_key) == ["", "2", "10", "a", "A2", "a10", "b"]
+
+
+def test_files_that_are_only_in_the_cloud_are_marked(api_client, tmp_path: Path, monkeypatch):
+    """クラウドにだけ在るファイルは、開くまで待たされる。一覧で分かるようにする。"""
+    (tmp_path / "near.fcs").write_bytes(b"x")
+    (tmp_path / "away.fcs").write_bytes(b"xyz")
+    away = os.stat(tmp_path / "away.fcs").st_ino
+    monkeypatch.setattr(fs, "is_online_only", lambda st: st.st_ino == away)
+    body = api_client.get("/api/fs/list", params={"path": str(tmp_path)}).json()
+    got = {e["name"]: (e["online_only"], e["size"]) for e in body["entries"] if e["kind"] == "file"}
+    assert got == {"near.fcs": (False, 1), "away.fcs": (True, 3)}
+
+
+def test_the_cloud_mark_is_the_macos_flag():
+    class St:
+        st_flags = 0x40000000 | 0x20
+    assert fs.is_online_only(St()) is True
+    St.st_flags = 0x20
+    assert fs.is_online_only(St()) is False
+    assert fs.is_online_only(object()) is False          # この印が無い OS
+
+
+def test_the_first_place_to_save_is_not_next_to_the_raw_data(api_client, tmp_path: Path, monkeypatch):
+    home = tmp_path / "home"
+    (home / "Documents").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    data = tmp_path / "usb"
+    data.mkdir()
+    fs.remember(str(data))                                # FCS を開いた場所
+    assert fs.default_save_dir() == str(home / "Documents")
+    out = tmp_path / "解析"
+    out.mkdir()
+    fs.remember_worksheet(str(out / "a.facsws"))          # 前に保存した場所
+    assert fs.default_save_dir() == str(out)
+    assert api_client.get("/api/session/start").json()["save_dir"] == str(out)
+    out.rmdir()
+    assert fs.default_save_dir() == str(home / "Documents")
+    (home / "Documents").rmdir()
+    assert fs.default_save_dir() == str(home)

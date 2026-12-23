@@ -1,0 +1,105 @@
+{
+  "name": "cytocanvas",
+  "productName": "CytoCanvas",
+  "version": "1.0.0",
+  "private": true,
+  "description": "フローサイトメトリーの解析",
+  "author": "Yoshihiko Kobayashi",
+  "license": "MIT",
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test 'e2e/*.test.js'"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "playwright-core": "1.66.1"
+  },
+  "build": {
+    "appId": "jp.ykobayashi.cytocanvas",
+    "directories": {
+      "output": "../out",
+      "buildResources": "."
+    },
+    "files": [
+      "*.js",
+      "*.cjs",
+      "loading.html"
+    ],
+    "extraResources": [
+      {
+        "from": "../server/cytocanvas-server",
+        "to": "server"
+      },
+      {
+        "from": "../frontend/dist",
+        "to": "web"
+      },
+      {
+        "from": "../licenses",
+        "to": "licenses"
+      }
+    ],
+    "electronLanguages": [
+      "ja",
+      "en"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "onlyLoadAppFromAsar": true
+    },
+    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "mac": {
+      "icon": "icon.png",
+      "category": "public.app-category.education",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "extendInfo": {
+        "CFBundleDevelopmentRegion": "ja",
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "CytoCanvas ワークシート",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Owner",
+            "LSItemContentTypes": [
+              "jp.ykobayashi.cytocanvas.worksheet"
+            ]
+          },
+          {
+            "CFBundleTypeName": "フローサイトメトリーのデータ",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "CFBundleTypeExtensions": [
+              "fcs",
+              "lmd"
+            ]
+          }
+        ],
+        "UTExportedTypeDeclarations": [
+          {
+            "UTTypeIdentifier": "jp.ykobayashi.cytocanvas.worksheet",
+            "UTTypeDescription": "CytoCanvas ワークシート",
+            "UTTypeConformsTo": [
+              "public.data",
+              "public.content"
+            ],
+            "UTTypeTagSpecification": {
+              "public.filename-extension": [
+                "facsws"
+              ]
+            }
+          }
+        ],
+        "NSDesktopFolderUsageDescription": "選んだ測定ファイルを開き、ワークシートや図を保存するために使います。",
+        "NSDocumentsFolderUsageDescription": "選んだ測定ファイルを開き、ワークシートや図を保存するために使います。",
+        "NSDownloadsFolderUsageDescription": "選んだ測定ファイルを開き、ワークシートや図を保存するために使います。",
+        "NSRemovableVolumesUsageDescription": "選んだ測定ファイルを開き、ワークシートや図を保存するために使います。",
+        "NSNetworkVolumesUsageDescription": "選んだ測定ファイルを開き、ワークシートや図を保存するために使います。",
+        "NSFileProviderDomainUsageDescription": "選んだ測定ファイルを開き、ワークシートや図を保存するために使います。"
+      }
+    }
+  }
+}

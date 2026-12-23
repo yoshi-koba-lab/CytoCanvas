@@ -1,0 +1,86 @@
+/* =============================================================================
+   CytoCanvas — 開始画面（components/StartScreen.tsx）
+   ========================================================================== */
+.start {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  padding: clamp(var(--sp-8), 9vh, 96px) var(--sp-8) var(--sp-9);
+}
+.st-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-9);
+  width: min(35rem, 100%);
+}
+/* 初めて使うとき（並べるものがまだ無い） */
+.st-col.empty {
+  align-self: center;
+  align-items: center;
+}
+.st-col.empty button.st-main { align-self: center; }
+button.st-main {
+  align-self: flex-start;
+  height: 2.5rem;
+  padding: 0 var(--sp-7);
+  gap: var(--sp-4);
+  border-radius: var(--r-md);
+  font-size: var(--fs-md);
+}
+.st-col h2 {
+  margin: 0 0 var(--sp-3) var(--sp-4);
+}
+.st-col ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.st-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.st-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  min-height: 2.75rem;
+  justify-content: flex-start;
+  gap: var(--sp-5);
+  padding: var(--sp-3) var(--sp-4);
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  font-weight: var(--fw-normal);
+}
+.st-open > svg { flex: none; color: var(--text-3); }
+.st-open:hover:not(:disabled) { background: var(--surface-2); }
+.st-open:active:not(:disabled) { translate: none; }
+/* 見つからないものも、名前は読める明るさで残す */
+.st-open:disabled { opacity: 1; color: var(--text-3); }
+.st-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: var(--lh-tight);
+  gap: var(--sp-1);
+}
+.st-title { font-size: var(--fs-md); font-weight: var(--fw-medium); }
+.st-sub { font-size: var(--fs-xs); color: var(--text-3); }
+.st-when {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.st-del {
+  flex: none;
+  opacity: 0;
+}
+.st-row:hover .st-del,
+.st-del:focus-visible { opacity: 1; }
+.st-more { margin: var(--sp-3) 0 0 var(--sp-4); font-size: var(--fs-sm); }

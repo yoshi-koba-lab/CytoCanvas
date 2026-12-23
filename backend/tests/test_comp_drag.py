@@ -12,7 +12,7 @@
 新しい値と上の式を突き合わせる（フロントの render/compPreview.ts が
 同じ式を使っている）。
 
-罠の回帰
+過去の不具合の再発防止
   * 蛍光×蛍光でない組み合わせ（散乱）を黙って受けない
   * comp_key='raw' でも「これから作る単位行列」の順を返す（詰まらせない）
   * プレビューの間引きは**プレビューだけ**。n_total は必ず本当の件数を返す
@@ -30,7 +30,7 @@ pytestmark = [pytest.mark.realdata]
 
 DISK_FCS = ["All.fcs", "CD45PerCP-Cy5_5.fcs", "CD19A488.fcs"]
 
-#: §2-A の実測値が入るペア（PerCP-Cy5.5 → BV711 = 2.86）。
+#: 実測値が入るペア（PerCP-Cy5.5 → BV711 = 2.86）。
 X_CH = "PerCP-Cy5.5-A"
 Y_CH = "BV711-A"
 
@@ -204,35 +204,45 @@ def test_reverse_shear_reproduces_recomputed_compensation(
     S = np.asarray(d["matrix"], dtype=float)
     assert d["s_yx"] == pytest.approx(S[b, a], rel=1e-9)
 
-    for delta in (-0.2, 0.35, 1.4):
-        k = delta / (1.0 + delta * d["sinv_xy"])
-        pred_y = y0 * (1.0 - k * d["sinv_xy"])
-        pred_x = x0 - k * d["sinv_xx"] * y0
+    # ★減らす側は「いまの係数の9割を引く」。決め打ちの -0.2 だと、係数がそれより
+    #   小さいファイルで負になり、アプリが（正しく）断る。
+    assert S[b, a] > 0
+    try:
+        for delta in (-0.9 * float(S[b, a]), 0.35, 1.4):
+            k = delta / (1.0 + delta * d["sinv_xy"])
+            pred_y = y0 * (1.0 - k * d["sinv_xy"])
+            pred_x = x0 - k * d["sinv_xx"] * y0
 
-        S2 = S.copy()
-        S2[b, a] += delta
-        _ok(api_client.put("/api/comp", json={
-            "channels": names,
-            "matrix": S2.tolist(),
-            "source": "manual",
-            "notes": f"drag test reverse delta={delta}",
-        }), f"put reverse delta={delta}")
+            S2 = S.copy()
+            S2[b, a] += delta
+            _ok(api_client.put("/api/comp", json={
+                "channels": names,
+                "matrix": S2.tolist(),
+                "source": "manual",
+                "notes": f"drag test reverse delta={delta}",
+            }), f"put reverse delta={delta}")
 
-        d2 = _ok(_drag(api_client)).json()
-        got_x = _f32(d2["x"]).astype(np.float64)
-        got_y = _f32(d2["y"]).astype(np.float64)
-        assert d2["s_yx"] == pytest.approx(S[b, a] + delta, rel=1e-9)
+            d2 = _ok(_drag(api_client)).json()
+            got_x = _f32(d2["x"]).astype(np.float64)
+            got_y = _f32(d2["y"]).astype(np.float64)
+            assert d2["s_yx"] == pytest.approx(S[b, a] + delta, rel=1e-9)
 
-        scale_y = np.maximum(np.abs(got_y), 1.0)
-        assert np.max(np.abs(pred_y - got_y) / scale_y) < 1e-4
-        scale_x = np.maximum(np.abs(got_x), 1.0)
-        assert np.max(np.abs(pred_x - got_x) / scale_x) < 1e-4
+            # ★誤差は「引き算に入る値の大きさ」で割る。x0, y0 は float32 で届くので、
+            #   大きい値どうしの差がたまたま 0 付近になる点では、結果の大きさで
+            #   割った誤差がいくらでも大きく見える。
+            one = np.ones_like(x0)
+            scale_y = np.maximum.reduce([np.abs(got_y), np.abs(y0), one])
+            assert np.max(np.abs(pred_y - got_y) / scale_y) < 1e-6
+            scale_x = np.maximum.reduce([np.abs(got_x), np.abs(x0),
+                                         np.abs(k * d["sinv_xx"] * y0), one])
+            assert np.max(np.abs(pred_x - got_x) / scale_x) < 1e-6
 
-        _ok(api_client.put("/api/comp", json={
-            "channels": names, "matrix": S.tolist(),
-            "source": "file_spillover", "notes": "drag test base (reverse)"}))
-
-    _ok(api_client.put("/api/comp", json={"source": "none"}))
+            _ok(api_client.put("/api/comp", json={
+                "channels": names, "matrix": S.tolist(),
+                "source": "file_spillover", "notes": "drag test base (reverse)"}))
+    finally:
+        # ★途中で落ちても補正を残さない（後ろのテストが巻き添えで落ちる）
+        _ok(api_client.put("/api/comp", json={"source": "none"}))
 
 
 def test_positive_population_lies_down_when_coefficient_grows(api_client, drag_session):
@@ -249,7 +259,7 @@ def test_positive_population_lies_down_when_coefficient_grows(api_client, drag_s
     neg0 = float(np.median(y0[neg]))
     pos0 = float(np.median(y0[pos]))
 
-    # δ = 実測の 2.86（§2-A）。raw なので k = δ
+    # δ = 実測の 2.86。raw なので k = δ
     k = 2.8612
     y1 = y0 - k * d["sinv_yy"] * x0
     neg1 = float(np.median(y1[neg]))

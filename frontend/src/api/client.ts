@@ -1,15 +1,22 @@
 /**
- * §5 の全エンドポイントに対応する型付き fetch ラッパ。
+ * 全エンドポイントに対応する型付き fetch ラッパ。
  *
  * 方針:
  *  - バックエンドが落ちていても **例外で画面を壊さない**。全ての失敗は
  *    `APIError` に正規化して呼び出し側（zustand ストア）が state に積む。
- *  - localhost 専用なので認証ヘッダも CSRF も無い（§5）。
+ *  - localhost 専用なので認証ヘッダも CSRF も無い。
  *  - 既定の baseURL は空文字＝同一オリジンの `/api`。vite dev では
  *    vite.config.ts のプロキシが 127.0.0.1:8777 に転送する。
  *    `VITE_API_BASE` で上書きできる（別ポートのバックエンドに直接繋ぐ場合）。
  */
 import type {
+  AnalysisApplied,
+  AnalysisJob,
+  AnalysisRecord,
+  AnalysisRequest,
+  AutoGateRequest,
+  AutoGateResponse,
+  AutosaveInfo,
   BDImportRequest,
   BDImportResponse,
   CompDragSourceRequest,
@@ -17,50 +24,66 @@ import type {
   CompEstimateRequest,
   CompEstimateResponse,
   CompGetResponse,
+  CompPreviewResponse,
   CompPutRequest,
   CompPutResponse,
   CompResidualsRequest,
   CompResidualsResponse,
   CompValidateRequest,
-  CompValidateResponse,
   ChannelLabelsPutRequest,
   ChannelLabelsResponse,
+  ClientStateRequest,
   DisplaySpec,
   ExportCsvRequest,
   ExportFcsRequest,
-  ExportPageRequest,
-  ExportPngRequest,
-  ExportStatsRequest,
+  PdfScene,
+  FitStatsRequest,
+  FitStatsResponse,
   FsListResponse,
   FsRootsResponse,
   Gate,
-  GateDeleteResponse,
   GateListResponse,
+  GateBatchRequest,
   GateBatchResponse,
-  GateMutationResponse,
   GateRecomputeRequest,
   GateRecomputeResponse,
   HealthResponse,
   HistoryActionResponse,
   HistoryStateResponse,
-  LayoutListResponse,
-  LayoutSaveRequest,
-  QCRequest,
-  QCResponse,
-  SaturationReport,
+  ImagesAttachRequest,
+  ImagesEventsRequest,
+  ImagesEventsResponse,
+  ImagesLocateRequest,
+  ImagesLocateResponse,
+  ImagesNearestRequest,
+  ImagesNearestResponse,
+  ImagesPixelsRequest,
+  ImagesPixelsResponse,
+  ImagesStatus,
+  RestoreResponse,
+  ScanFile,
   SessionStateResponse,
+  SessionStatus,
+  StartInfo,
   GridRequest,
   GridResponse,
+  GridsResponse,
+  GroupSpec,
+  GroupsPayload,
   HistogramRequest,
   HistogramResponse,
-  MemoryReport,
+  HeatRequest,
+  HeatResponse,
+  PlateRequest,
+  PlateResponse,
   SamplesResponse,
   SessionOpenRequest,
   SessionOpenResponse,
   StatsRequest,
   StatsResponse,
-  TransformSuggestRequest,
-  TransformSuggestResponse,
+  TransformFitRequest,
+  OffAxisRequest,
+  OffAxisResponse,
   WorkspaceDoc,
   WorkspaceEstimateResponse,
   WorkspaceLoadRequest,
@@ -75,6 +98,9 @@ export type APIErrorKind =
   | "http" // 4xx/5xx
   | "parse" // JSON でない応答
   | "aborted";
+
+/** 処理を受け持つ側（Python）に届かないときの1行。 */
+export const OFFLINE_MESSAGE = "CytoCanvas の処理部分に接続できません。";
 
 export class APIError extends Error {
   readonly kind: APIErrorKind;
@@ -107,18 +133,25 @@ export class APIError extends Error {
     return this.kind === "http" && (this.status === 502 || this.status === 503 || this.status === 504);
   }
 
+  /** 別の画面が書類を替えた後の、前の書類への変更（api/guard.py）。 */
+  get isStale(): boolean {
+    return this.status === 409 && (this.detail ?? "").startsWith("STALE_PAGE");
+  }
+
   /** 画面にそのまま出せる日本語1行。 */
   get userMessage(): string {
-    if (this.kind === "http" && this.isBackendDown) {
-      return `バックエンドに接続できません（HTTP ${this.status}）。uvicorn を起動してください: ${this.detail ?? ""}`;
-    }
+    if (this.kind === "http" && this.isBackendDown) return OFFLINE_MESSAGE;
     switch (this.kind) {
       case "network":
-        return `バックエンドに接続できません（${API_BASE || "同一オリジン"}${this.path}）。uvicorn を起動してください。`;
+        return OFFLINE_MESSAGE;
       case "timeout":
         return `応答がありません（タイムアウト）: ${this.path}`;
       case "http":
-        return `サーバエラー ${this.status}: ${this.detail ?? this.message}`;
+        // ★サーバの本文は「CODE: 日本語」。画面には日本語だけを出す
+        //   （コードは通知の詳細 = detail に残る）。
+        return this.detail
+          ? this.detail.replace(/^[A-Z][A-Z0-9_]*:\s*/, "")
+          : `サーバエラー ${this.status}: ${this.message}`;
       case "parse":
         return `応答を解釈できません: ${this.path}`;
       case "aborted":
@@ -139,6 +172,8 @@ export const DEFAULT_TIMEOUT_MS = 120_000; // 10^7 イベントの補正で ~1s�
 export interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** ページを閉じても送り切る（本文は合計 64KB まで。ブラウザの制限）。 */
+  keepalive?: boolean;
 }
 
 function joinUrl(path: string): string {
@@ -173,6 +208,30 @@ async function readDetail(res: Response): Promise<string | null> {
   }
 }
 
+/** この画面（タブ）の印。 */
+const PAGE_ID = Math.random().toString(36).slice(2, 12);
+let sessionId: string | null = null;
+let staleListener: (() => void) | null = null;
+
+/** いま映している書類。違う書類への変更をサーバに断ってもらうために付ける。 */
+export function setSessionId(id: string | null): void {
+  sessionId = id;
+}
+
+/** 断られた（＝映している書類が古い）ときに呼ぶもの。 */
+export function onStale(fn: (() => void) | null): void {
+  staleListener = fn;
+}
+
+function headersFor(body: unknown): Record<string, string> {
+  const type = body instanceof Blob ? "application/octet-stream" : "application/json";
+  return {
+    ...(body === undefined ? {} : { "Content-Type": type }),
+    "X-Page": PAGE_ID,
+    ...(sessionId ? { "X-Session": sessionId } : {}),
+  };
+}
+
 async function raw(
   method: string,
   path: string,
@@ -189,13 +248,16 @@ async function raw(
   try {
     const res = await fetch(joinUrl(path), {
       method,
-      headers: body === undefined ? {} : { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: headersFor(body),
+      body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
       signal: ctrl.signal,
+      ...(opts.keepalive ? { keepalive: true } : {}),
     });
     if (!res.ok) {
       const detail = await readDetail(res);
-      throw new APIError("http", path, `HTTP ${res.status}`, res.status, detail);
+      const err = new APIError("http", path, `HTTP ${res.status}`, res.status, detail);
+      if (err.isStale) staleListener?.();
+      throw err;
     }
     return res;
   } catch (e) {
@@ -226,7 +288,7 @@ async function json<T>(
   } catch (e) {
     // ★ヘッダは届いたがボディ読み出し中に中断された場合、ここに AbortError が来る。
     //   これを "parse" にすると、軸を連打しただけで「応答を解釈できません」の
-    //   赤帯が出てしまう（中断は ui.ts / PlotView が黙って捨てる約束）。
+    //   赤帯が出てしまう（中断は ui.ts が黙って捨てる約束）。
     const err = e as { name?: string };
     if (err?.name === "AbortError" || opts?.signal?.aborted) {
       throw new APIError("aborted", path, "aborted");
@@ -260,7 +322,9 @@ export type DocMutationKind =
   | "gate-edit"
   | "gate-remove"
   | "comp"
+  | "groups"
   | "labels"
+  | "import"
   /**
    * ★履歴そのものが無効になった（サーバが履歴を捨てた）。
    *   backend/api/session.py が新しいサンプルを開いたとき・初期化したときに
@@ -275,6 +339,8 @@ export interface DocMutation {
   id?: string | null;
   /** 分かっている範囲での表示名（ゲート名など）。 */
   name?: string | null;
+  /** 「戻す」に出す言葉。あれば、そのまま使う。 */
+  label?: string | null;
 }
 
 export type DocMutationListener = (m: DocMutation) => void;
@@ -286,12 +352,22 @@ export function setDocMutationListener(fn: DocMutationListener | null): void {
   docMutationListener = fn;
 }
 
+const extraListeners = new Set<DocMutationListener>();
+
+/** 履歴以外の聞き手（「未保存」の印を更新する store/document.ts）。戻り値で解除。 */
+export function onDocMutation(fn: DocMutationListener): () => void {
+  extraListeners.add(fn);
+  return () => extraListeners.delete(fn);
+}
+
 /** 成功した変更を1件通知する。ここで例外を漏らして API 呼び出しを壊さない。 */
 export function emitDocMutation(m: DocMutation): void {
-  try {
-    docMutationListener?.(m);
-  } catch {
-    /* 履歴の記録に失敗しても API の結果は返す */
+  for (const fn of [docMutationListener, ...extraListeners]) {
+    try {
+      fn?.(m);
+    } catch {
+      /* 履歴の記録に失敗しても API の結果は返す */
+    }
   }
 }
 
@@ -304,7 +380,7 @@ function recorded<T>(m: DocMutation): (res: T) => T {
 }
 
 // ---------------------------------------------------------------------------
-// §5.1 セッション
+// セッション
 // ---------------------------------------------------------------------------
 export const session = {
   open: (req: SessionOpenRequest, o?: RequestOptions) =>
@@ -318,11 +394,40 @@ export const session = {
       }
       return res;
     }),
+  /** 開くことになる FCS を並べる（まだ開かない）。クラウドにだけ在る分は先に取り寄せる。 */
+  scan: (req: { paths: string[]; recursive?: boolean }, o?: RequestOptions) =>
+    json<{ files: ScanFile[] }>("POST", "/api/session/scan", req, o),
+  /** ファイルの中身を渡して、開ける場所に写しを置いてもらう。 */
+  upload: (file: File, o?: RequestOptions) =>
+    json<{ path: string; size: number }>(
+      "POST", `/api/session/upload?name=${encodeURIComponent(file.name)}`, file, o),
   samples: (o?: RequestOptions) =>
     json<SamplesResponse>("GET", "/api/session/samples", undefined, o),
-  /** UI 復帰用スナップショット（ゲート木・補正・表示設定）。 */
+  /** 画面を開き直したときに要るもの（ゲート木・補正・軸・配置・見た目）。 */
   state: (o?: RequestOptions) =>
     json<SessionStateResponse>("GET", "/api/session/state", undefined, o),
+  status: (o?: RequestOptions) =>
+    json<SessionStatus>("GET", "/api/session/status", undefined, { timeoutMs: 5000, ...o }),
+  /** 画面だけが持つ状態を預ける（履歴には積まれない）。 */
+  putClient: (req: ClientStateRequest, o?: RequestOptions) =>
+    json<SessionStatus>("PUT", "/api/session/client", req, { timeoutMs: 15_000, ...o }),
+  /** 開始画面の材料（前回の続き・最近のワークシート・最近のフォルダ）。 */
+  start: (o?: RequestOptions) =>
+    json<StartInfo>("GET", "/api/session/start", undefined, { timeoutMs: 15_000, ...o }),
+  restore: (id: string, o?: RequestOptions) =>
+    json<RestoreResponse>(
+      "POST",
+      `/api/session/autosaves/${encodeURIComponent(id)}/restore`,
+      undefined,
+      { timeoutMs: 600_000, ...o },
+    ).then(recorded({ kind: "reset", path: "/api/session/autosaves" })),
+  forget: (id: string, o?: RequestOptions) =>
+    json<{ ok: boolean }>(
+      "DELETE",
+      `/api/session/autosaves/${encodeURIComponent(id)}`,
+      undefined,
+      o,
+    ),
   reset: (closeSamples = false, o?: RequestOptions) =>
     json<{ ok: boolean }>(
       "POST",
@@ -331,179 +436,144 @@ export const session = {
       o,
     ).then(recorded({ kind: "reset", path: "/api/session/reset" })),
   close: (sampleId: string, o?: RequestOptions) =>
-    json<{ ok: boolean }>(
+    json<{ ok: boolean } & GroupsPayload>(
       "DELETE",
       `/api/session/samples/${encodeURIComponent(sampleId)}`,
       undefined,
       o,
     ),
-  memory: (o?: RequestOptions) =>
-    json<MemoryReport>("GET", "/api/session/memory", undefined, o),
 };
 
 // ---------------------------------------------------------------------------
-// チャネルのターゲット名（$PnN -> "CD4"）
-//
-// ★このエンドポイントはまだサーバに無いことがある。ストア側（store/labels.ts）は
-//   404/未接続を握りつぶして localStorage のローカル状態だけで動く。
-//   ここが結線点なので、サーバが生えたらストアを触らずに繋がる。
+// チャネルのターゲット名（$PnN -> 抗体の名前）
 // ---------------------------------------------------------------------------
 export const channels = {
   labels: (o?: RequestOptions) =>
     json<ChannelLabelsResponse>("GET", "/api/channels/labels", undefined, o),
   putLabels: (req: ChannelLabelsPutRequest, o?: RequestOptions) =>
-    json<ChannelLabelsResponse>("PUT", "/api/channels/labels", req, o).then((res) => {
-      // ★sync:true は「起動時に手元の名前をサーバへ押し上げただけ」なので
-      //   履歴に積まない（ユーザは何もしていない。押しても意味の無い段を作らない）。
-      //   サーバ側も同じフラグを見て記録しない（backend/api/session.py）。
-      if (req.sync !== true) emitDocMutation({ kind: "labels", path: "/api/channels/labels" });
-      return res;
-    }),
+    json<ChannelLabelsResponse>("PUT", "/api/channels/labels", req, o).then(
+      recorded({ kind: "labels", path: "/api/channels/labels" }),
+    ),
 };
 
 // ---------------------------------------------------------------------------
-// §5.2 描画
+// 描画
 // ---------------------------------------------------------------------------
 export const plot = {
   grid: (req: GridRequest, o?: RequestOptions) =>
     json<GridResponse>("POST", "/api/plot/grid", req, o),
+  /** N 枚まとめて。1枚の失敗は、その要素だけ `ok: false` で返る。 */
+  grids: (req: { items: GridRequest[] }, o?: RequestOptions) =>
+    json<GridsResponse>("POST", "/api/plot/grids", req, o),
   histogram: (req: HistogramRequest, o?: RequestOptions) =>
     json<HistogramResponse>("POST", "/api/plot/histogram", req, o),
+  plate: (req: PlateRequest, o?: RequestOptions) =>
+    json<PlateResponse>("POST", "/api/plot/plate", req, o),
+  heat: (req: HeatRequest, o?: RequestOptions) =>
+    json<HeatResponse>("POST", "/api/plot/heat", req, o),
 };
 
 // ---------------------------------------------------------------------------
-// §5.3 ゲート
+// ゲート
 // ---------------------------------------------------------------------------
 export const gates = {
-  /** ★ゲート木はサーバが保持している。UI 起動時はこれで取り直す。 */
-  list: (o?: RequestOptions) =>
-    json<GateListResponse>("GET", "/api/gates", undefined, o),
-  create: (
-    gate: Gate,
-    compKey: string | null,
-    sampleIds: string[] | null = null,
-    o?: RequestOptions,
-  ) =>
-    json<GateMutationResponse>(
-      "POST",
-      "/api/gates",
-      { gate, comp_key: compKey, sample_ids: sampleIds },
-      o,
-    ).then(
+  /** ゲート木はサーバが保持している。起動時はこれで取り直す。 */
+  list: (o?: RequestOptions) => json<GateListResponse>("GET", "/api/gates", undefined, o),
+  /** 作成・変更・削除を、まとめて1つの操作として行う（全部通るか、1枚も変わらない）。 */
+  apply: (req: GateBatchRequest, o?: RequestOptions) => {
+    const first = req.create?.[0] ?? req.gates?.[0];
+    return json<GateBatchResponse>("PUT", "/api/gates/batch", req, o).then(
       recorded({
-        kind: "gate-add",
+        kind: req.create?.length ? "gate-add" : req.gates?.length ? "gate-edit" : "gate-remove",
         path: "/api/gates",
-        id: gate.id,
-        name: gate.name,
+        id: first?.id ?? req.remove?.[0],
+        name: first?.name,
+        label: req.label,
       }),
-    ),
-  update: (
-    gate: Gate,
-    compKey: string | null,
-    sampleIds: string[] | null = null,
-    o?: RequestOptions,
-  ) =>
-    json<GateMutationResponse>(
-      "PUT",
-      `/api/gates/${encodeURIComponent(gate.id)}`,
-      { gate, comp_key: compKey, sample_ids: sampleIds },
-      o,
-    ).then(
-      recorded({
-        kind: "gate-edit",
-        path: "/api/gates",
-        id: gate.id,
-        name: gate.name,
-      }),
-    ),
-  /**
-   * 複数ゲートを1回の要求で差し替える（サーバ側で全部通るか1枚も変えないか）。
-   * ★DocMutation も **1つだけ** 出す。ここで gate ごとに出すと、統合履歴
-   *   （store/history.ts）が4段積んでしまい、サーバを1段にした意味が消える。
-   */
-  updateMany: (
-    gates: Gate[],
-    compKey: string | null,
-    sampleIds: string[] | null = null,
-    label?: string,
-    o?: RequestOptions,
-  ) =>
-    json<GateBatchResponse>(
-      "PUT",
-      "/api/gates/batch",
-      { gates, comp_key: compKey, sample_ids: sampleIds, label },
-      o,
-    ).then(
-      recorded({
-        kind: "gate-edit",
-        path: "/api/gates",
-        id: gates[0]?.id ?? "",
-        name: gates[0]?.name,
-      }),
-    ),
-  remove: (gateId: string, o?: RequestOptions) =>
-    json<GateDeleteResponse>(
-      "DELETE",
-      `/api/gates/${encodeURIComponent(gateId)}`,
-      undefined,
-      o,
-    ).then(recorded({ kind: "gate-remove", path: "/api/gates", id: gateId })),
+    );
+  },
   recompute: (req: GateRecomputeRequest, o?: RequestOptions) =>
     json<GateRecomputeResponse>("POST", "/api/gates/recompute", req, o),
 };
 
+/** 細胞の集まり方から形を決める。返るのは形だけで、ゲートはまだ作られない。 */
+export const auto = {
+  gate: (req: AutoGateRequest, o?: RequestOptions) =>
+    json<AutoGateResponse>("POST", "/api/auto/gate", req, { timeoutMs: 120_000, ...o }),
+  /** コントロールの同じ集団で、上に `percent` % だけが残る値。 */
+  threshold: (
+    req: { sample_id: string; gate_id: string | null; channels: string[]; percent: number; comp_key: string | null },
+    o?: RequestOptions,
+  ) => json<{ values: Record<string, number>; n: number }>("POST", "/api/auto/threshold", req, o),
+  /** `sample_id` での形を見本に、集団がずれている分だけ動かした形（動かすサンプルだけ）。 */
+  align: (req: { gate_id: string; sample_id: string; pool: string[] | null; comp_key: string | null }, o?: RequestOptions) =>
+    json<{ shapes: Record<string, Partial<Gate>>; looked: string[] }>(
+      "POST", "/api/auto/align", req, { timeoutMs: 120_000, ...o }),
+};
+
+/** UMAP・FlowSOM。計算は裏で進む。`apply` で、列とゲートが書類に加わる。 */
+export const analysis = {
+  get: (o?: RequestOptions) =>
+    json<{ job: AnalysisJob | null; records: AnalysisRecord[] }>("GET", "/api/analysis", undefined, o),
+  start: (req: AnalysisRequest, o?: RequestOptions) =>
+    json<{ job: AnalysisJob }>("POST", "/api/analysis/start", req, { timeoutMs: 120_000, ...o }),
+  cancel: (o?: RequestOptions) => json<{ ok: boolean }>("POST", "/api/analysis/cancel", undefined, o),
+  apply: (label: string, o?: RequestOptions) =>
+    json<AnalysisApplied>("POST", "/api/analysis/apply", undefined, { timeoutMs: 120_000, ...o }).then(
+      recorded({ kind: "gate-add", path: "/api/analysis/apply", label })),
+  remove: (id: string, label: string, o?: RequestOptions) =>
+    json<{ ok: boolean; deleted: string[] }>(
+      "DELETE", `/api/analysis/${encodeURIComponent(id)}`, undefined, o,
+    ).then(recorded({ kind: "gate-remove", path: "/api/analysis", label })),
+};
+
 // ---------------------------------------------------------------------------
-// §5.4 統計
+// 統計
 // ---------------------------------------------------------------------------
 export const stats = {
   query: (req: StatsRequest, o?: RequestOptions) =>
     json<StatsResponse>("POST", "/api/stats", req, o),
-  /**
-   * 飽和レポート（このデータでは FSC-A 21.2% / SSC-A 16.2%。§8.5 R9）。
-   * ★**いまどの画面からも呼んでいない**。QC タブを畳んだときに呼び出し口が
-   *   無くなった（サーバ側の /api/stats/saturation は §1.8 の受入テスト付きで
-   *   生きている）。「常時表示している」と読める説明が付いたままだと、
-   *   飽和が画面に出ていると誤解するのでここに明記しておく。
-   */
-  saturation: (sampleId: string, o?: RequestOptions) =>
-    json<SaturationReport>(
+  /** 細胞周期か分裂回数の値を、サンプルごとに。 */
+  fits: (req: FitStatsRequest, o?: RequestOptions) =>
+    json<FitStatsResponse>("POST", "/api/stats/fits", req, o),
+};
+
+// ---------------------------------------------------------------------------
+// 補正
+// ---------------------------------------------------------------------------
+/** サンプルのグループ。並び・名前・所属・補正を分けるかを、まとめて差し替える。 */
+export const groups = {
+  get: (o?: RequestOptions) => json<GroupsPayload>("GET", "/api/groups", undefined, o),
+  put: (req: { groups: GroupSpec[]; label: string }, o?: RequestOptions) =>
+    json<GroupsPayload>("PUT", "/api/groups", req, o).then(
+      recorded({ kind: "groups", path: "/api/groups", name: req.label }),
+    ),
+};
+
+export const comp = {
+  /** `group` を省くと共通の補正。 */
+  get: (group: string | null = null, o?: RequestOptions) =>
+    json<CompGetResponse>(
       "GET",
-      `/api/stats/saturation/${encodeURIComponent(sampleId)}`,
+      group ? `/api/comp?group=${encodeURIComponent(group)}` : "/api/comp",
       undefined,
       o,
     ),
-};
-
-export const qc = {
-  get: (o?: RequestOptions) => json<QCResponse>("GET", "/api/qc", undefined, o),
-  run: (req: QCRequest, o?: RequestOptions) =>
-    json<QCResponse>("POST", "/api/qc", req, o),
-};
-
-// ---------------------------------------------------------------------------
-// §5.5 補正
-// ---------------------------------------------------------------------------
-export const comp = {
-  get: (o?: RequestOptions) =>
-    json<CompGetResponse>("GET", "/api/comp", undefined, o),
   put: (req: CompPutRequest, o?: RequestOptions) =>
-    json<CompPutResponse>("PUT", "/api/comp", req, o).then(
-      recorded({
-        kind: "comp",
-        path: "/api/comp",
-        // matrix:null = 無補正に戻す（§5.5）。ラベルで区別できるようにしておく。
-        name: req.matrix == null ? "無補正" : (req.source ?? null),
-      }),
-    ),
-  validate: (req: CompValidateRequest, o?: RequestOptions) =>
-    json<CompValidateResponse>("POST", "/api/comp/validate", req, o),
+    json<CompPutResponse>("PUT", "/api/comp", req, o).then((res) => {
+      emitDocMutation({ kind: "comp", path: "/api/comp", name: res.label ?? null });
+      return res;
+    }),
+  /** 適用せずに試すための鍵を取る（図・統計・残差の要求にそのまま使える）。 */
+  preview: (req: CompValidateRequest, o?: RequestOptions) =>
+    json<CompPreviewResponse>("POST", "/api/comp/preview", req, o),
   estimate: (req: CompEstimateRequest, o?: RequestOptions) =>
     json<CompEstimateResponse>("POST", "/api/comp/estimate", req, o).then((res) => {
       // ★apply=true のときだけサーバが行列を適用し、履歴に1段積む
       //   （backend/api/comp.py の _apply_matrix）。comp_key が返ってきたのが目印。
       //   ここで通知しないとサーバの段だけが増えてクライアントのログとずれる。
       if (res?.comp_key) {
-        emitDocMutation({ kind: "comp", path: "/api/comp/estimate", name: "実測" });
+        emitDocMutation({ kind: "comp", path: "/api/comp/estimate", name: "補正を適用: 単染色" });
       }
       return res;
     }),
@@ -518,61 +588,35 @@ export const comp = {
 };
 
 // ---------------------------------------------------------------------------
-// §5.6 変換 / 取込 / 保存 / 書き出し
+// 変換 / 取込 / 保存 / 書き出し
 // ---------------------------------------------------------------------------
 export const transform = {
-  suggest: (req: TransformSuggestRequest, o?: RequestOptions) =>
-    json<TransformSuggestResponse>("POST", "/api/transform/suggest", req, o),
-  /**
-   * セッションの display spec を差し替える（PUT /api/transform/current）。
-   * ★ワークスペース保存の直前に呼ぶ。サーバは `channels[].display` を
-   *   自分の state から作るので、押し上げないと画面で選んだ変換が JSON に載らない。
-   */
-  setCurrent: (
-    displays: Record<string, DisplaySpec>,
-    o?: RequestOptions,
-  ) =>
-    json<{ ok: boolean; displays: Record<string, DisplaySpec> }>(
-      "PUT",
-      "/api/transform/current",
-      displays,
-      o,
-    ),
+  offAxis: (req: OffAxisRequest, o?: RequestOptions) =>
+    json<OffAxisResponse>("POST", "/api/transform/offaxis", req, o),
+  /** 値の分布（補正後・複数サンプルをまとめて）から軸を決める。 */
+  fit: (req: TransformFitRequest, o?: RequestOptions) =>
+    json<Record<string, DisplaySpec>>("POST", "/api/transform/fit", req, o),
 };
 
 export const bdimport = {
   experiment: (req: BDImportRequest, o?: RequestOptions) =>
     json<BDImportResponse>("POST", "/api/import/bdexperiment", req, o).then((res) => {
-      // ★取込はゲート・補正を丸ごと差し替えるのでサーバは履歴を捨てる
-      //   （backend/api/bdimport.py の history_cleared）。クライアントのログも
-      //   同時に空にしないと、⌘Z 一回で「取込前」に戻る段が残ってしまう。
-      //   判定条件はサーバ側（clear_history を呼ぶ条件）と同じにしてある。
-      const r = res as { gate_ids?: unknown; comp_key?: unknown; imported_fcs?: unknown };
-      const n = (v: unknown) => (Array.isArray(v) ? v.length : 0);
-      if (n(r.gate_ids) > 0 || !!r.comp_key || n(r.imported_fcs) > 0) {
-        emitDocMutation({ kind: "reset", path: "/api/import/bdexperiment" });
+      // サーバが履歴に1段積んだときだけ、こちらの並びにも積む
+      if ((res as { undoable?: boolean }).undoable) {
+        emitDocMutation({ kind: "import", path: "/api/import/bdexperiment" });
       }
       return res;
     }),
 };
 
-
-/**
- * テスト・再接続用。
- * ★以前はここで「estimate があるか」を覚えて embed_fcs を送るかどうかを
- *   決めていた。サーバ既定が **埋め込む** 側なので、送らない判断が
- *   そのまま「参照のみと言いながら全部埋め込む」に化けていた。いまは
- *   保存のたびに必ず明示的に送るため、覚えておく状態は無い。
- */
-export function resetWorkspaceCapabilities(): void {
-  /* 覚えている状態は無い（呼び出し側の互換のために残す） */
-}
-
 export const workspace = {
   save: (req: WorkspaceSaveRequest, o?: RequestOptions) =>
-    json<WorkspaceSaveResponse>("POST", "/api/workspace/save", req, o),
+    json<WorkspaceSaveResponse>("POST", "/api/workspace/save", req, { timeoutMs: 600_000, ...o }),
   load: (req: WorkspaceLoadRequest, o?: RequestOptions) =>
-    json<WorkspaceLoadResponse>("POST", "/api/workspace/load", req, o).then((res) => {
+    json<WorkspaceLoadResponse>("POST", "/api/workspace/load", req, {
+      timeoutMs: 600_000,
+      ...o,
+    }).then((res) => {
       // ★apply=true の読込はゲート・補正・ターゲット名を丸ごと差し替える
       //   （サーバも履歴を捨てる: backend/api/workspace.py の apply_doc）。
       if ((res as { applied?: unknown }).applied) {
@@ -580,98 +624,19 @@ export const workspace = {
       }
       return res;
     }),
-  doc: (o?: RequestOptions) =>
-    json<{ doc: WorkspaceDoc; errors: string[]; lint: string[] }>(
-      "GET",
-      "/api/workspace/doc",
-      undefined,
-      o,
-    ),
-
-  /**
-   * 保存前の見積り。**1回で埋め込みあり / なしの両方**が返る
-   *   （embedded_bytes / referenced_bytes）。
-   *
-   * ★GET を先に試し、405（メソッド違い）なら POST でもう一度だけ試す。
-   *   404 は「この機能が無い」なので null を返す（呼び出し側はクライアント側の
-   *   概算に落ちる）。**画面は必ず何か数字を出す**という約束を守るため、
-   *   ここで例外を投げ上げない。
-   * ★通れば `embed_fcs` を保存リクエストに載せてよい印にもなる。
-   */
-  estimate: async (
-    o?: RequestOptions,
-  ): Promise<WorkspaceEstimateResponse | null> => {
-    try {
-      const res = await json<WorkspaceEstimateResponse>(
-        "GET",
-        "/api/workspace/estimate",
-        undefined,
-        o,
-      );
-      return res;
-    } catch (e) {
-      const status = e instanceof APIError ? e.status : null;
-      if (status === 404) {
-        return null;
-      }
-      if (status !== 405 && status !== 422) throw e;
-    }
-    try {
-      const res = await json<WorkspaceEstimateResponse>(
-        "POST",
-        "/api/workspace/estimate",
-        {},
-        o,
-      );
-      return res;
-    } catch (e) {
-      if (e instanceof APIError && (e.status === 404 || e.status === 405)) {
-        return null;
-      }
-      throw e;
-    }
-  },
-
+  /** 保存前の見積り。1回で埋め込みあり / なしの両方が返る。 */
+  estimate: (o?: RequestOptions) =>
+    json<WorkspaceEstimateResponse>("GET", "/api/workspace/estimate", undefined, o),
 };
 
 export const exports = {
   csv: (req: ExportCsvRequest, o?: RequestOptions) =>
     blob("POST", "/api/export/csv", req, o),
-  png: (req: ExportPngRequest, o?: RequestOptions) =>
-    blob("POST", "/api/export/png", req, o),
-  statsCsv: (req: ExportStatsRequest, o?: RequestOptions) =>
-    blob("POST", "/api/export/stats", req, o),
   fcs: (req: ExportFcsRequest, o?: RequestOptions) =>
     blob("POST", "/api/export/fcs", req, o),
-  /** 1ページぶんの gating strategy 図（PNG / SVG / PDF）。サーバ側で合成する。 */
-  page: (req: ExportPageRequest, o?: RequestOptions) =>
-    blob("POST", "/api/export/page", req, o),
-};
-
-// ---------------------------------------------------------------------------
-// レイアウト（gating strategy 図）
-//
-// ★ここで保存した内容がそのまま POST /api/workspace/save の layouts[] になる。
-//   読込は GET /api/layout/list（ワークスペース読込がサーバ側の state に載せる）。
-// ---------------------------------------------------------------------------
-export const layout = {
-  list: (o?: RequestOptions) =>
-    json<LayoutListResponse>("GET", "/api/layout/list", undefined, o),
-  /**
-   * いま画面にあるワークシートをサーバ state.layouts へ書き戻す。
-   * ★これを呼ばないと、ワークスペース保存の layouts[] が空のままになる
-   *   （build_doc はサーバ状態からしか作らない）。実際にそうなっていて、
-   *   保存したはずのタイル配置が丸ごと消えていた。
-   */
-  save: (req: LayoutSaveRequest, o?: RequestOptions) =>
-    json<LayoutListResponse>("POST", "/api/layout/save", req, o),
-  remove: (layoutId: string, o?: RequestOptions) =>
-    json<LayoutListResponse>(
-      "DELETE",
-      `/api/layout/${encodeURIComponent(layoutId)}`,
-      undefined,
-      o,
-    ),
+  /** 画面が組み立てた図を PDF にする（書体の埋め込みはサーバがする）。 */
+  pdf: (scene: PdfScene, o?: RequestOptions) =>
+    blob("POST", "/api/export/pdf", scene, { timeoutMs: 120_000, ...o }),
 };
 
 // ---------------------------------------------------------------------------
@@ -699,13 +664,6 @@ export const historyApi = {
       timeoutMs: 30_000,
       ...o,
     }),
-  clear: (o?: RequestOptions) =>
-    json<HistoryStateResponse & { dropped?: number }>(
-      "POST",
-      "/api/history/clear",
-      undefined,
-      { timeoutMs: 8000, ...o },
-    ),
 };
 
 /**
@@ -730,6 +688,43 @@ export const fsApi = {
 };
 
 /**
+ * /api/images/* — 細胞画像（BD FACSDiscover S8 / A8 の CellView）。
+ * ★画素は生の値で来る。明るさ・色・重ね合わせは render/cellImage.ts がやる。
+ */
+export const imagesApi = {
+  /** 出所・チャネル・表示の既定・全幅。初回は FCS の隣を探す（数十万枚だと数秒かかる）。 */
+  status: (sampleId: string, rescan = false, o?: RequestOptions) =>
+    json<ImagesStatus>(
+      "GET",
+      `/api/images/${encodeURIComponent(sampleId)}${rescan ? "?rescan=true" : ""}`,
+      undefined,
+      { timeoutMs: 120_000, ...o },
+    ),
+  attach: (sampleId: string, req: ImagesAttachRequest, o?: RequestOptions) =>
+    json<ImagesStatus>(
+      "POST",
+      `/api/images/${encodeURIComponent(sampleId)}/attach`,
+      req,
+      { timeoutMs: 120_000, ...o },
+    ),
+  detach: (sampleId: string, o?: RequestOptions) =>
+    json<{ ok: boolean }>(
+      "DELETE",
+      `/api/images/${encodeURIComponent(sampleId)}/attach`,
+      undefined,
+      o,
+    ),
+  events: (req: ImagesEventsRequest, o?: RequestOptions) =>
+    json<ImagesEventsResponse>("POST", "/api/images/events", req, o),
+  pixels: (req: ImagesPixelsRequest, o?: RequestOptions) =>
+    json<ImagesPixelsResponse>("POST", "/api/images/pixels", req, { timeoutMs: 60_000, ...o }),
+  nearest: (req: ImagesNearestRequest, o?: RequestOptions) =>
+    json<ImagesNearestResponse>("POST", "/api/images/nearest", req, o),
+  locate: (req: ImagesLocateRequest, o?: RequestOptions) =>
+    json<ImagesLocateResponse>("POST", "/api/images/locate", req, o),
+};
+
+/**
  * 「これ以上戻せない」か（400 NOTHING_TO_UNDO / NOTHING_TO_REDO）。
  * ★エラーではなくクライアント側のログとのずれ。赤帯を出さずに揃える。
  */
@@ -743,58 +738,32 @@ export function isNothingToApply(e: unknown): boolean {
 export const health = (o?: RequestOptions) =>
   json<HealthResponse>("GET", "/api/health", undefined, o);
 
-/**
- * バックエンドの生存確認。落ちていても例外を投げずに false を返す
- * （起動直後のポーリング用）。
- */
-export async function ping(timeoutMs = 3000): Promise<boolean> {
-  try {
-    await health({ timeoutMs });
-    return true;
-  } catch (e) {
-    // 4xx でも応答があるなら生きている。502/503/504 は落ちている扱い。
-    if (e instanceof APIError && e.kind === "http" && !e.isBackendDown) return true;
-    return false;
-  }
-}
-
-/** ブラウザにファイルとして保存させる（エクスポート用）。 */
-export function downloadBlob(b: Blob, filename: string): void {
-  const url = URL.createObjectURL(b);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export function toAPIError(e: unknown, path = ""): APIError {
   if (e instanceof APIError) return e;
   const msg = e instanceof Error ? e.message : String(e);
   return new APIError("network", path, msg);
 }
 
-export type { WorkspaceDoc };
+export type { AutosaveInfo, WorkspaceDoc };
 
 export const api = {
   session,
   channels,
   plot,
   gates,
+  auto,
+  analysis,
   stats,
-  qc,
   health,
+  groups,
   comp,
   transform,
   bdimport,
   workspace,
-  layout,
   exports,
   history: historyApi,
   fs: fsApi,
-  ping,
+  images: imagesApi,
 };
 
 export default api;

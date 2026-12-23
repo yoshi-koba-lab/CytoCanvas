@@ -3,12 +3,12 @@
 読み込みは `core/fcs.py`（flowio とビット一致検証済み）が担当。ここは
 **書き出し専用**の最小実装で、core は一切変更しない。
 
-守る規約（§8.1 の罠の裏返し）:
-- オフセットは終端バイトを **含む**（`end - begin + 1` が長さ。罠 P3）
+守る規約:
+- オフセットは終端バイトを **含む**（`end - begin + 1` が長さ）
 - HEADER の8桁欄に入らないオフセットは `0` にして `$BEGINDATA`/`$ENDDATA` に載せる
-  （FCS3.1 の規定。ref_fcs のテストヘルパが踏んだのと同じ罠）
-- 区切り文字が値に含まれる場合は2連続にしてリテラル化する（罠 P2）
-- `APPLY COMPENSATION` は **書かない**（罠 C1。読み手を誤らせる）
+  （FCS3.1 の規定）
+- 区切り文字が値に含まれる場合は2連続にしてリテラル化する
+- `APPLY COMPENSATION` は **書かない**（読み手を誤らせる）
 """
 
 from __future__ import annotations
@@ -37,13 +37,19 @@ def _text_bytes(pairs: Sequence[tuple[str, Any]], delim: str) -> bytes:
 
 
 def _spillover_string(names: Sequence[str], S: np.ndarray) -> str:
-    """$SPILLOVER 文字列。★カンマのみで区切る（ラベルが空白を含む。罠 P1）。"""
+    """$SPILLOVER 文字列。★カンマのみで区切る（ラベルが空白を含む）。"""
     n = len(names)
     parts = [str(n)] + list(names)
     for i in range(n):
         for j in range(n):
             parts.append(f"{float(S[i, j]):.6g}")
     return ",".join(parts)
+
+
+def _plain(v: Any) -> str:
+    """桁を落とさずに数を書く（``:g`` は 2^32 を 4.29497e+09 にしてしまう）。"""
+    v = float(v)
+    return str(int(v)) if v.is_integer() else repr(v)
 
 
 def write_fcs(data: np.ndarray,
@@ -81,7 +87,7 @@ def write_fcs(data: np.ndarray,
         pairs.append((f"$P{i}N", ch.get("name", f"P{i}")))
         pairs.append((f"$P{i}B", "32"))
         pairs.append((f"$P{i}E", "0,0"))
-        pairs.append((f"$P{i}R", f"{float(ch.get('pnr', 262144.0)):g}"))
+        pairs.append((f"$P{i}R", _plain(ch.get("pnr", 262144.0))))
         stain = ch.get("stain") or ch.get("pns")
         if stain:
             pairs.append((f"$P{i}S", stain))
@@ -99,7 +105,7 @@ def write_fcs(data: np.ndarray,
             continue
         ku = str(k).upper()
         if ku == "APPLY COMPENSATION" or ku == "$APPLY COMPENSATION":
-            continue                      # ★書かない（罠 C1）
+            continue                      # ★書かない
         pairs.append((str(k), v))
 
     def build(begin: int, end: int) -> bytes:
@@ -134,8 +140,9 @@ def write_fcs(data: np.ndarray,
 
 
 def channels_from_meta(channels: Iterable[Any]) -> list[dict[str, Any]]:
-    """`core.fcs.ChannelMeta` の列 → write_fcs の channels 形式。"""
+    """`core.channels.ChannelMeta` の列 → write_fcs の channels 形式。"""
     out = []
     for c in channels:
-        out.append({"name": c.name, "stain": c.stain, "pnr": c.pnr, "pnv": c.pnv})
+        # ★書くのはリニアに直した値なので、$PnR も目盛りの上限（リニア値）を書く
+        out.append({"name": c.name, "stain": c.stain, "pnr": c.top, "pnv": c.pnv})
     return out

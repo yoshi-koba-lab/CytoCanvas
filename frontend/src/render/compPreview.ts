@@ -7,7 +7,7 @@
  *   1度だけ取っておけば、あとはローカルで完結する。
  *
  * ★数式（Sherman–Morrison。厳密であって近似ではない）
- *   補正は `TRUE = OBS @ inv(S)`（§1.5）。S の1エントリだけを
+ *   補正は `TRUE = OBS @ inv(S)`。S の1エントリだけを
  *   `S[a,b] -> S[a,b] + δ` に動かすと
  *
  *       k          = δ / (1 + δ · inv(S)[b,a])
@@ -175,60 +175,32 @@ export function binCounts(
  * 可分ガウス平滑。境界は `reflect`（= numpy の `symmetric`）で、
  * backend/core/binning.py の `smooth()` と同じ意味にしてある（総和を保存する）。
  */
-export function smoothGrid(
-  counts: Uint32Array,
-  bins: number,
-  sigma: number,
-): Float64Array {
-  const src = new Float64Array(counts.length);
-  for (let i = 0; i < counts.length; i++) src[i] = counts[i];
-  if (!(sigma > 0)) return src;
-
-  const radius = Math.trunc(4.0 * sigma + 0.5);
+export function smoothGrid(counts: ArrayLike<number>, bins: number, sigma: number): Float64Array {
+  let src = Float64Array.from(counts);
+  const radius = sigma > 0 ? Math.trunc(4 * sigma + 0.5) : 0;
   if (radius < 1) return src;
-  const kern = new Float64Array(2 * radius + 1);
-  let sum = 0;
-  for (let i = -radius; i <= radius; i++) {
-    const v = Math.exp(-(i * i) / (2 * sigma * sigma));
-    kern[i + radius] = v;
-    sum += v;
-  }
-  for (let i = 0; i < kern.length; i++) kern[i] /= sum;
+  const kern = Float64Array.from({ length: 2 * radius + 1 }, (_, i) =>
+    Math.exp(-((i - radius) ** 2) / (2 * sigma * sigma)));
+  const sum = kern.reduce((a, b) => a + b, 0);
 
-  /** reflect（symmetric）: -1 -> 0, -2 -> 1, n -> n-1, n+1 -> n-2 */
-  const refl = (i: number, n: number): number => {
-    let v = i;
-    while (v < 0 || v >= n) {
-      if (v < 0) v = -v - 1;
-      if (v >= n) v = 2 * n - v - 1;
-    }
-    return v;
-  };
-
-  const tmp = new Float64Array(src.length);
-  // 軸0（ix 方向）
-  for (let iy = 0; iy < bins; iy++) {
-    for (let ix = 0; ix < bins; ix++) {
-      let acc = 0;
-      for (let t = -radius; t <= radius; t++) {
-        acc += kern[t + radius] * src[refl(ix + t, bins) * bins + iy];
+  // 1行ずつ、端を折り返した控えに写してから畳み込む。縦横を入れ替えながら2回で両方向
+  const line = new Float64Array(bins + 2 * radius);
+  for (let pass = 0; pass < 2; pass++) {
+    const out = new Float64Array(src.length);
+    for (let a = 0; a < bins; a++) {
+      for (let i = 0; i < line.length; i++) {
+        const k = (((i - radius) % (2 * bins)) + 2 * bins) % (2 * bins);
+        line[i] = src[(k < bins ? k : 2 * bins - 1 - k) * bins + a]!;
       }
-      tmp[ix * bins + iy] = acc;
-    }
-  }
-  const out = new Float64Array(src.length);
-  // 軸1（iy 方向）
-  for (let ix = 0; ix < bins; ix++) {
-    const base = ix * bins;
-    for (let iy = 0; iy < bins; iy++) {
-      let acc = 0;
-      for (let t = -radius; t <= radius; t++) {
-        acc += kern[t + radius] * tmp[base + refl(iy + t, bins)];
+      for (let b = 0; b < bins; b++) {
+        let acc = 0;
+        for (let t = 0; t < kern.length; t++) acc += kern[t]! * line[b + t]!;
+        out[a * bins + b] = acc / sum;
       }
-      out[base + iy] = acc;
     }
+    src = out;
   }
-  return out;
+  return src;
 }
 
 /**
@@ -269,17 +241,6 @@ export function densityRank(
     out[idx[m]] = last > 0 ? ranks[m] / last : 1;
   }
   return out;
-}
-
-/**
- * イベント数からビン数（backend の `suggest_bins` と同じ式）。
- * 1ビンあたり約 0.6 イベントを狙って 2 の冪に丸め、[64, 512] にクリップ。
- */
-export function suggestBins(nEvents: number, maxBins = 512, minBins = 64): number {
-  const n = Math.max(Math.trunc(nEvents), 1);
-  const ideal = Math.sqrt(n / 0.6);
-  const b = 2 ** Math.round(Math.log2(Math.max(ideal, 1)));
-  return Math.min(maxBins, Math.max(minBins, b));
 }
 
 /**
@@ -363,7 +324,7 @@ export function kFromDrag(
  *
  * ★これが要る理由（実測で見つけた落とし穴）
  *   log 軸の `transform()` は **0 以下を軸の下端（display 0）にクリップ**する
- *   （-Inf にはならない。render/axis.ts の罠 T9）。そのため「有限か」だけを
+ *   （-Inf にはならない。render/axis.ts）。そのため「有限か」だけを
  *   見て線を引くと、行き過ぎて中央値が負に振れたときに
  *   **線が下端に貼り付いたまま動かなくなる**。
  *   実測: 陽性中央値が -889 でも -2143 でも同じ位置（実線の 81px 下）に出た。

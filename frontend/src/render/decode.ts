@@ -1,10 +1,10 @@
 /**
- * サーバから来る base64(zlib(uint16 LE)) の復号（§5.2）。
+ * サーバから来る base64(zlib(uint16 LE)) の復号。
  *
- * 512² のグリッドで 144KB 前後・**イベント数に依存しない定数**（§8.5 R5）。
+ * 512² のグリッドで 144KB 前後・**イベント数に依存しない定数**。
  * 展開は標準の `DecompressionStream("deflate")` を使う。zlib ヘッダ付き
  * （Python の `zlib.compress`）なので "deflate"（"deflate-raw" ではない）。
- * ライブラリ（pako 等）は入れない（§10）。
+ * ライブラリ（pako 等）は入れない。
  */
 
 function base64ToBytes(b64: string): Uint8Array {

@@ -1,20 +1,14 @@
 /**
- * 非線形軸の tick 計算（§4.10）。
+ * 非線形軸の tick 計算。
  *
- * ★d3-scale では asinh/logicle 軸の tick は出せないので自前で書く（§10）。
+ * ★d3-scale では asinh/logicle 軸の tick は出せないので自前で書く。
  *   - 線形部分（0 まわりの線形化領域）は **等間隔**
  *   - 対数部分は **10^k**、隙間が広ければ **2·10^k / 5·10^k**
  *
- * ---------------------------------------------------------------------------
- * ★刻みの梯子・目標本数・major/minor のラベル方針は
- *   **shared/axis-ticks.json / shared/page-layout.json が唯一の出所**（backend/api/axis.py も同じものを読む）。
- *   ここに数値を書き戻してはいけない。実際に書き戻されていて、フロントの梯子だけ
- *   2.5 を欠いていたため display span 131072 で刻みが 50000（[0,50K,100K]）、
- *   サーバは 25000（[0,25K,…,125K]）と、画面と /api/export/page で軸が違っていた。
- * ---------------------------------------------------------------------------
+ * ★画面も、書き出した図も、ここで決めた目盛りを使う（サーバは目盛りを返さない）。
  *
  * 変換そのものも TS に移植してある。理由は tick の `pos` が
- * `transform(value)`（= display space 座標）だから（§5.2 のレスポンス例で
+ * `transform(value)`（= display space 座標）だから（のレスポンス例で
  * value=0 のとき pos=0.111 = logicle の x1 と一致する）。
  * サーバ実装は backend/core/transforms.py で、こちらはその逐語移植。
  * 評価回数は tick 数ぶん（数十回）なのでスカラ実装で十分。
@@ -23,10 +17,8 @@
  *   ここで 10^6 点を変換することはない。
  */
 
-import RENDER_SPEC from "./spec.ts";
-
 // ---------------------------------------------------------------------------
-// 契約（§4.10）
+// 契約
 // ---------------------------------------------------------------------------
 export interface AxisSpec {
   type: "logicle" | "asinh" | "linear" | "log" | "hyperlog";
@@ -43,29 +35,27 @@ export interface AxisTick {
   /** display space の座標（= transform(value)）。 */
   pos: number;
   label: string;
-  /**
-   * 上付き文字を描けない出力（サーバ PNG の PIL 既定フォント）向けの ASCII ラベル。
-   * ★キー名はサーバの Tick と同じ snake_case にしてある。layout/exportPage.ts は
-   *   「サーバが返した tick」と「ここで計算した tick」を同じコードで読むので、
-   *   キーが違うと片方だけラベルが消える。
-   */
-  label_plain: string;
   /** 2·10^k / 5·10^k。目盛り線を短くし、**ラベルは出さない**（線だけ）。 */
   minor: boolean;
 }
 
 // ---------------------------------------------------------------------------
-// 共有仕様（shared/axis-ticks.json / shared/page-layout.json）— backend/api/axis.py と同じ値
+// 目盛りの決まり
 // ---------------------------------------------------------------------------
-const TICK_SPEC = RENDER_SPEC.axis_ticks;
-/** nice step の梯子（1 / 2 / 2.5 / 5 / 10）。 */
-const LINEAR_STEPS: number[] = TICK_SPEC.linear.steps;
-/** 線形軸の目標本数。★画素長から決めない（画面の大きさで書き出しと食い違う）。 */
-const LINEAR_TARGET: number = TICK_SPEC.linear.target;
-const DECADE_MULTS: { mult: number; minor: boolean }[] = TICK_SPEC.decade.multipliers;
-const SUP_FROM: number = TICK_SPEC.decade.label.superscript_from;
-const SUP_DIGITS: string = TICK_SPEC.decade.label.superscript_digits;
-const SUP_MINUS: string = TICK_SPEC.decade.label.superscript_minus;
+/** 線形軸の刻み = どれか × 10^k。★2.5 を抜くと、FSC / SSC の半分のレンジ（131072）で6本が3本に減る。 */
+const LINEAR_STEPS = [1, 2, 2.5, 5, 10];
+/** 線形軸の目標本数。★画素長から決めない（同じ軸なのに、図の大きさで目盛りが変わる）。 */
+const LINEAR_TARGET = 6;
+/** 対数の側の目盛り。2·10^k と 5·10^k は線だけ（数字まで出すと 10² と 10⁵ の間が埋まる）。 */
+const DECADE_MULTS = [
+  { mult: 1, minor: false },
+  { mult: 2, minor: true },
+  { mult: 5, minor: true },
+];
+/** ここから上の桁は 10³ の形で書く（それより下は 1 / 10 / 100）。 */
+const SUP_FROM = 3;
+const SUP_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+const SUP_MINUS = "⁻";
 
 const LN10 = Math.LN10;
 const TAYLOR_LENGTH = 16;
@@ -121,7 +111,7 @@ class LogAxis implements AxisTransform {
     this.spec = { type: "log", T, M };
   }
   transform(x: number): number {
-    if (!(x > 0)) return 0; // 軸下端にクリップ（罠 T9: log10 は負値を描けない）
+    if (!(x > 0)) return 0; // 軸下端にクリップ（log10 は負値を描けない）
     return Math.log10(x / this.T) / this.M + 1;
   }
   inverse(y: number): number {
@@ -273,7 +263,7 @@ class LogicleAxis extends BiexpAxis {
     if (T <= 0) throw new Error("T must be positive");
     if (W < 0) throw new Error("W must be non-negative");
     if (M <= 0) throw new Error("M must be positive");
-    if (2 * W > M) throw new Error("W is too large (2W > M)"); // 罠 T7
+    if (2 * W > M) throw new Error("W is too large (2W > M)");
     if (-A > W || A + W > M - W) throw new Error("A is out of range");
     this.spec = { type: "logicle", T, W, M, A };
 
@@ -301,7 +291,7 @@ class LogicleAxis extends BiexpAxis {
       negT *= -this.d / (i + 1);
       this.taylor[i] = pos + negT;
     }
-    this.taylor[1] = 0; // 厳密: logicle の条件 S''(x1) = 0（罠 T1 の反射条件）
+    this.taylor[1] = 0; // 厳密: logicle の条件 S''(x1) = 0（の反射条件）
     this.slope0 = this.taylor[0];
   }
 
@@ -435,7 +425,6 @@ function trimNum(v: number, digits = 3): string {
 
 /**
  * 10^k の major ラベル（backend の `_fmt_decade` の逐語移植）。
- * 上付きは shared/axis-ticks.json / shared/page-layout.json の文字を使う（"10^3" と "10³" が混ざらないように）。
  */
 export function formatDecadeLabel(k: number, negative = false): string {
   let body: string;
@@ -454,7 +443,7 @@ export function formatDecadeLabel(k: number, negative = false): string {
   return negative ? `-${body}` : body;
 }
 
-/** 50000 -> "50K"、262144 -> "262K"、1e6 -> "1M"、0 -> "0"（§5.2 の例に合わせる）。 */
+/** 50000 -> "50K"、262144 -> "262K"、1e6 -> "1M"、0 -> "0"（の例に合わせる）。 */
 export function formatTickLabel(v: number): string {
   if (v === 0) return "0";
   const a = Math.abs(v);
@@ -478,7 +467,6 @@ interface Candidate {
 
 /**
  * span/target 以上になる最小の `steps[i] * 10^k`。
- * ★梯子は shared/axis-ticks.json / shared/page-layout.json（backend の `_nice_step` と同じ並び）。
  *   比較は `rough <= m * mag`（正規化してから比べると最後の1桁で Python とズレる）。
  */
 function niceStep(span: number, target: number): number {
@@ -516,7 +504,6 @@ function decadeCandidates(lo: number, hi: number, minAbs: number): Candidate[] {
   const kLo = Math.floor(Math.log10(Math.max(minAbs, 1e-12)));
   for (let k = kLo; k <= kHi; k++) {
     const p = Math.pow(10, k);
-    // 倍率と major/minor の別は共有仕様から（2·10^k / 5·10^k にラベルを出さないのが規約）
     for (const m of DECADE_MULTS) {
       add(m.mult * p, m.minor, k);
       add(-m.mult * p, m.minor, k);
@@ -526,7 +513,7 @@ function decadeCandidates(lo: number, hi: number, minAbs: number): Candidate[] {
 }
 
 /**
- * ★§4.10 の契約関数。
+ * ★契約関数。
  *
  * @param spec      軸の表示変換
  * @param dataMin   軸下端のデータ値（**analysis space**）
@@ -556,7 +543,6 @@ export function ticks(
 
   let cands: Candidate[];
   if (isLinear) {
-    // ★目標本数は共有仕様の固定値。画素長から決めるとサーバ（target 固定）と食い違う
     cands = linearCandidates(dataMin, dataMax, LINEAR_TARGET);
   } else if (isLog) {
     cands = decadeCandidates(Math.max(dataMin, tr.inverse(0)), dataMax, 0);
@@ -567,9 +553,8 @@ export function ticks(
     if (dataMin <= 0 && dataMax >= 0) {
       cands.push({ value: 0, priority: 0, minor: false, decade: null });
     }
-    // 線形部分は等間隔（§4.10）。0 と最初の decade の間が空くのを埋める。
-    // ★これはフロントにしか無い（サーバは decade だけ）。広い軸でしか出ない
-    //   （linPx > 60）ので書き出しサイズでは発火しないが、発火したら画面にだけ出る。
+    // 線形部分は等間隔。0 と最初の decade の間が空くのを埋める。
+    // 広い軸でしか出さない（linPx > 60）
     const linLo = Math.max(dataMin, -lin);
     const linHi = Math.min(dataMax, lin);
     if (linHi > linLo) {
@@ -611,24 +596,15 @@ export function ticks(
 }
 
 /**
- * 候補1つ → tick。ラベルの出し方は共有仕様（backend/api/axis.py と同じ規約）:
+ * 候補1つ → tick。
  *   - minor（2·10^k / 5·10^k）… ラベル無し（線だけ）
- *   - 10^k … 上付きの "10³"（label）と ASCII の "100K"（label_plain）
- *   - 0 と線形目盛 … どちらも "0" / "50K" 形式
+ *   - 10^k … "10³"
+ *   - 0 と線形目盛 … "0" / "50K"
  */
 function tickOf(value: number, pos: number, c: Candidate): AxisTick {
-  if (c.minor) return { value, pos, label: "", label_plain: "", minor: true };
-  if (c.decade !== null && value !== 0) {
-    return {
-      value,
-      pos,
-      label: formatDecadeLabel(c.decade, value < 0),
-      label_plain: formatTickLabel(value),
-      minor: false,
-    };
-  }
-  const lab = formatTickLabel(value);
-  return { value, pos, label: lab, label_plain: lab, minor: false };
+  if (c.minor) return { value, pos, label: "", minor: true };
+  const label = c.decade !== null && value !== 0 ? formatDecadeLabel(c.decade, value < 0) : formatTickLabel(value);
+  return { value, pos, label, minor: false };
 }
 
 /**
@@ -646,14 +622,4 @@ export function ticksForDisplayRange(
   const lo = tr.inverse(displayLo);
   const hi = tr.inverse(displayHi);
   return ticks(spec, lo, hi, pxLength);
-}
-
-/** display 座標 -> 画素（左→右 / 下→上）。 */
-export function displayToPx(
-  pos: number,
-  displayLo: number,
-  displayHi: number,
-  pxLength: number,
-): number {
-  return ((pos - displayLo) / (displayHi - displayLo)) * pxLength;
 }

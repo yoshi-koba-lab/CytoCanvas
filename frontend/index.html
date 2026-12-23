@@ -16,6 +16,7 @@
       /* ★React より先に当てる。あとから当てると、明るい既定色が一瞬見えて
          「白くフラッシュする」（暗いテーマでは特に目立つ）。 */
       (function () {
+        if (window.cytocanvas) document.documentElement.classList.add("in-app");
         try {
           var t = localStorage.getItem("cytocanvas.theme");
           document.documentElement.setAttribute(

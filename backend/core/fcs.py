@@ -1,23 +1,8 @@
 """
 core/fcs.py -- FCS (Flow Cytometry Standard) parser.
 
-reference/ref_fcs.py の**無変更移植**（ARCHITECTURE.md §4.1 / 付録）。
-flowio 1.4.0 と実データ17ファイルでビット完全一致まで検証済みのコードなので、
-パース本体には手を入れない。移植で加えたのは以下のみ:
-
-  * `FCSDataset.data_md5` / `FCSDataset.source_path` フィールドの追加
-    （二重エクスポート検出に DATA セグメントの MD5 が要る。§8.1 P8/P9）
-  * §4.1 のアダプタ層 `keyword` / `ChannelMeta` / `classify_channels` /
-    `file_sha256` / `data_segment_md5` の追加
-  * `parse_all_datasets` の `$NEXTDATA` 解釈の修正（`_next_base`）。
-    ref_fcs.py は絶対オフセットとして読んでいたが、標準は「現在のデータセットの
-    先頭からの相対」。★ここだけは意図的に移植元と挙動が違う（3本以上の連鎖で
-    ref_fcs.py は壊れる）。単一データセット（実データ17本は全て $NEXTDATA=0）
-    では結果は完全に同一。
-
-パース挙動（デコード結果）は、上の $NEXTDATA 連鎖を除いて移植前後で同一。
-
-Dependencies: numpy only (stdlib otherwise).
+読んだ値は、別の実装（flowio）とビット単位で同じになることを確かめてある
+（tests/test_fcs.py）。★読み方を変えるときは、必ずそのテストを実データで通すこと。
 
 Supports:
   * FCS2.0 / FCS3.0 / FCS3.1
@@ -35,10 +20,10 @@ Supports:
   * $SPILLOVER / $SPILL / SPILL parsing into (labels, matrix)
 
 Public API:
-    parse_fcs(path_or_bytes, dataset=0)        -> FCSDataset
+    parse_fcs(path_or_bytes, dataset=0)        -> FCSDataset（全データを float64 で展開）
     parse_all_datasets(path_or_bytes)          -> list[FCSDataset]
+    parse_head(read, size, base=0)             -> FCSDataset（見出しだけ。data=None）
     keyword(text, name)                        -> str | None
-    classify_channels(ds)                      -> list[ChannelMeta]
     file_sha256(path)                          -> str
     data_segment_md5(ds)                       -> str
 """
@@ -46,10 +31,8 @@ Public API:
 from __future__ import annotations
 
 import hashlib
-import io
 import os
 import re
-import struct
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -66,16 +49,18 @@ class FCSDataset:
     text_primary: dict
     text_supplemental: dict
     analysis: dict
-    data: np.ndarray                # shape (n_events, n_par), float64
+    data: np.ndarray | None         # shape (n_events, n_par), float64（parse_head では None）
     channels: list                  # list of dicts per parameter
     header: dict
     offsets: dict
     nextdata: int
     raw_data_bytes: int             # actual byte length of the DATA segment used
     warnings: list = field(default_factory=list)
-    # --- 移植時に追加（§8.1 P8/P9: 二重エクスポート検出） -------------------
+    # --- 移植時に追加（二重エクスポート検出） -------------------
     data_md5: str = ""              # DATA セグメント "生バイト" の MD5
     source_path: str | None = None  # パス由来なら絶対パス、bytes 由来なら None
+    base: int = 0                   # このデータセットの先頭（ファイル内のバイト位置）
+    data_range: tuple = (0, 0)      # DATA の [開始, 終端の次)（ファイル内のバイト位置）
 
     # --- convenience ---------------------------------------------------
     @property
@@ -99,12 +84,22 @@ class FCSDataset:
         """$PnS if present else $PnN."""
         return [c["stain"] or c["name"] for c in self.channels]
 
-    def spillover(self):
-        """Return (labels, matrix ndarray) or None."""
+    def spillover_raw(self):
+        """書かれているままの (labels, matrix ndarray) か None。"""
         for key in ("$SPILLOVER", "SPILLOVER", "$SPILL", "SPILL"):
             if key in self.text:
                 return _parse_spillover(self.text[key])
         return None
+
+    def spillover(self):
+        """(labels, matrix ndarray) か None。ラベルは $PnN に読み替えてある。
+
+        ★MoFlo XDP（FCS3.0）はラベルをパラメータ番号（"10,12,14…"）で書く。
+        """
+        sp = self.spillover_raw()
+        if sp is None or not sp[0]:
+            return sp
+        return resolve_spill_labels(sp[0], self.channels), sp[1]
 
 
 # --------------------------------------------------------------------------
@@ -144,6 +139,26 @@ def _parse_header(buf: bytes, base: int = 0) -> dict:
     return hdr
 
 
+def decode_text(b: bytes) -> str:
+    """TEXT の値を文字列にする。UTF-8 → Shift-JIS → Latin-1 の順に試す。
+
+    ★FCS 3.1 は UTF-8 だが、日本語版 Windows の古いソフトは Shift-JIS で書く。
+      Shift-JIS は 0xA1–0xDF を半角カナとして何でも読めてしまうので、
+      半角カナしか出てこないとき（"µm" など）は Latin-1 とみなす。
+    """
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        s = b.decode("cp932")
+        if any(ord(c) > 0xFF and not 0xFF61 <= ord(c) <= 0xFF9F for c in s):
+            return s
+    except UnicodeDecodeError:
+        pass
+    return b.decode("latin-1")
+
+
 def _split_text(segment: bytes) -> dict:
     """Parse a TEXT segment honouring doubled-delimiter escaping."""
     if not segment:
@@ -180,13 +195,13 @@ def _split_text(segment: bytes) -> dict:
 
     out = {}
     for k, v in zip(tokens[0::2], tokens[1::2]):
-        key = k.decode("utf-8", "replace").strip()
-        val = v.decode("utf-8", "replace")
+        key = decode_text(k).strip()
+        val = decode_text(v)
         if key:
             out[key] = val
     if len(tokens) % 2:
         # dangling key with no value -- record it as empty rather than lose it
-        last = tokens[-1].decode("utf-8", "replace").strip()
+        last = decode_text(tokens[-1]).strip()
         if last:
             out.setdefault(last, "")
     return out
@@ -224,6 +239,31 @@ def _parse_spillover(raw: str):
     if len(vals) != n * n:
         return labels, None
     return labels, np.array(vals, dtype=np.float64).reshape(n, n)
+
+
+def resolve_spill_labels(labels, channels) -> list:
+    """$SPILLOVER のラベルを $PnN に読み替える。読み替えられない物はそのまま返す。
+
+    そのまま一致 → パラメータ番号（1 始まり）→ $PnS → 大文字小文字だけの違い、の順。
+    """
+    names = [str(c["name"]).strip() for c in channels]
+    have = set(names)
+    folded = {n.casefold(): n for n in names}
+    stains: dict[str, str | None] = {}
+    for c, n in zip(channels, names):
+        s = str(c.get("stain") or "").strip()
+        if s:
+            stains[s] = None if s in stains else n      # 同じ $PnS が2つあれば使わない
+    out = []
+    for raw in labels:
+        s = str(raw).strip()
+        if s in have:
+            out.append(s)
+        elif s.isdigit() and 1 <= int(s) <= len(names):
+            out.append(names[int(s) - 1])
+        else:
+            out.append(stains.get(s) or folded.get(s.casefold()) or s)
+    return out
 
 
 def _pne(raw: str):
@@ -339,7 +379,38 @@ def _decode_data(seg: bytes, text: dict, par: int, tot: int,
         warnings.append("DATA length %d is not a multiple of event size %d"
                         % (len(seg), row))
     arr = np.frombuffer(seg[:n_ev * row], dtype=dt).reshape(n_ev, par)
-    return arr.astype(np.float64)
+    out = arr.astype(np.float64)
+    _apply_param_datatypes(out, arr, text, par, itemsize, little, warnings)
+    return out
+
+
+def _apply_param_datatypes(out: np.ndarray, arr: np.ndarray, text: dict, par: int,
+                           itemsize: int, little: bool, warnings: list) -> None:
+    """FCS 3.2 の **$PnDATATYPE**（列ごとの型）に従って、整数の列を読み直す。
+
+    ★BD FACSChorus（S8 / A8）の FCS は $DATATYPE=F のまま、WaveformPresent・
+      EventNumber0・PlateLocationX などを $PnDATATYPE=I（符号なし整数）で書く
+      （公開データ Zenodo 15726118 / 19221995 で確認）。float として読むと
+      1 が 1.4e-45 になり、0/1 の列が全部 0 に見える。
+    ★幅が同じ（$PnB = 列の幅）ものだけ読み直す。違う幅の混在は行の長さが
+      変わるので、ここでは扱わない（警告だけ出す）。
+    """
+    want: list[int] = []
+    for j in range(par):
+        t = str(text.get("$P%dDATATYPE" % (j + 1), "")).strip().upper()
+        if t != "I":
+            continue
+        b = int(float(text.get("$P%dB" % (j + 1), itemsize * 8)))
+        if b != itemsize * 8:
+            warnings.append("$P%dDATATYPE=I だが $P%dB=%d（列の幅 %d と違う）。読み直さない"
+                            % (j + 1, j + 1, b, itemsize * 8))
+            continue
+        want.append(j)
+    if not want:
+        return
+    udt = np.dtype("%su%d" % ("<" if little else ">", itemsize))
+    for j in want:
+        out[:, j] = np.ascontiguousarray(arr[:, j]).view(udt).astype(np.float64)
 
 
 def _apply_log_scale(arr: np.ndarray, channels: list) -> np.ndarray:
@@ -363,20 +434,22 @@ def _apply_log_scale(arr: np.ndarray, channels: list) -> np.ndarray:
 # main entry points
 # --------------------------------------------------------------------------
 
-def _read_segment(buf: bytes, begin: int, end: int) -> bytes:
-    """FCS offsets are inclusive of the last byte."""
-    if end < begin:
-        return b""
-    return buf[begin:end + 1]
+def parse_head(read, size: int, base: int = 0) -> FCSDataset:
+    """見出し（HEADER・TEXT・ANALYSIS）だけを読む。イベントは読まない。
 
+    ``read(a, b)`` は [a, b) のバイト列を返す関数（ファイルの終わりを越えた分は無い）。
+    返り値の ``data`` は None、``data_range`` が DATA の場所。
+    """
+    def segment(begin: int, end: int) -> bytes:
+        """FCS offsets are inclusive of the last byte."""
+        return b"" if end < begin else read(begin, end + 1)
 
-def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
-    hdr = _parse_header(buf, base)
+    hdr = _parse_header(read(base, base + 58))
     version = hdr["version"]
 
     t_begin = base + hdr["text_begin"]
     t_end = base + hdr["text_end"]
-    text_primary = _split_text(_read_segment(buf, t_begin, t_end))
+    text_primary = _split_text(segment(t_begin, t_end))
 
     # supplemental TEXT
     text_supp = {}
@@ -387,7 +460,7 @@ def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
     except (TypeError, ValueError):
         sb_i = se_i = 0
     if sb_i and se_i and se_i > sb_i:
-        text_supp = _split_text(_read_segment(buf, base + sb_i, base + se_i))
+        text_supp = _split_text(segment(base + sb_i, base + se_i))
 
     text = dict(text_primary)
     text.update(text_supp)
@@ -420,8 +493,7 @@ def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
         raise ValueError("no usable DATA offsets (begin=%d end=%d)" % (d_begin, d_end))
 
     par = int(float(text["$PAR"]))
-    tot = int(float(text.get("$TOT", 0)))
-    data_seg = _read_segment(buf, base + d_begin, base + d_end)
+    data_range = (min(base + d_begin, size), min(base + d_end + 1, size))
 
     # ---- ANALYSIS --------------------------------------------------------
     a_begin, a_end = hdr["analysis_begin"], hdr["analysis_end"]
@@ -433,7 +505,7 @@ def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
             a_begin = a_end = 0
     analysis = {}
     if a_end > a_begin > 0:
-        analysis = _split_text(_read_segment(buf, base + a_begin, base + a_end))
+        analysis = _split_text(segment(base + a_begin, base + a_end))
 
     # ---- channel metadata ------------------------------------------------
     channels = []
@@ -441,7 +513,7 @@ def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
         p = i + 1
         channels.append({
             "index": p,
-            "name": text.get("$P%dN" % p, "P%d" % p),
+            "name": text.get("$P%dN" % p, "").strip() or "P%d" % p,
             "stain": text.get("$P%dS" % p, ""),
             "B": int(float(text.get("$P%dB" % p, 32))),
             "R": _num(text.get("$P%dR" % p), None),
@@ -450,27 +522,20 @@ def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
             "V": text.get("$P%dV" % p, ""),
             "D": text.get("P%dDISPLAY" % p, text.get("$P%dD" % p, "")),
         })
-
-    arr = _decode_data(data_seg, text, par, tot, warnings)
-    if apply_log:
-        arr = _apply_log_scale(arr, channels)
-    if apply_gain:
-        g = np.array([c["G"] if c["G"] else 1.0 for c in channels], dtype=np.float64)
-        if not np.allclose(g, 1.0):
-            arr = arr / g
+    _dedupe_names(channels, warnings)
 
     try:
         nextdata = int(text.get("$NEXTDATA", "0").strip())
     except ValueError:
         nextdata = 0
 
-    ds = FCSDataset(
+    return FCSDataset(
         version=version,
         text=text,
         text_primary=text_primary,
         text_supplemental=text_supp,
         analysis=analysis,
-        data=arr,
+        data=None,
         channels=channels,
         header=hdr,
         offsets={"text": (t_begin, t_end),
@@ -479,12 +544,49 @@ def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
                  "data_offset_source": src,
                  "analysis": (base + a_begin, base + a_end) if a_end > a_begin else None},
         nextdata=nextdata,
-        raw_data_bytes=len(data_seg),
+        raw_data_bytes=data_range[1] - data_range[0],
         warnings=warnings,
-        # data_seg はここでしか手元に無いので、この場でハッシュを取る。
-        # デコード結果ではなく "生バイト" を見るのが要点（§8.1 P9）。
-        data_md5=hashlib.md5(data_seg).hexdigest(),
+        base=base,
+        data_range=data_range,
     )
+
+
+def _dedupe_names(channels: list, warnings: list) -> None:
+    """同じ $PnN が2回出てきたら、後の方に番号を足す。
+
+    ★列は名前で引く。同じ名前のままだと後の列しか選べず、しかも気付けない。
+    """
+    seen: dict[str, int] = {}
+    used = {c["name"] for c in channels}
+    for c in channels:
+        n = c["name"]
+        seen[n] = seen.get(n, 0) + 1
+        if seen[n] == 1:
+            continue
+        k = seen[n]
+        while f"{n} ({k})" in used:
+            k += 1
+        c["name"] = f"{n} ({k})"
+        used.add(c["name"])
+        warnings.append("列の名前 %r が2つ以上あるので、%d 列目を %r とした"
+                        % (n, c["index"], c["name"]))
+
+
+def _parse_one(buf: bytes, base: int, apply_log: bool, apply_gain: bool):
+    ds = parse_head(lambda a, b: buf[a:b], len(buf), base)
+    data_seg = buf[ds.data_range[0]:ds.data_range[1]]
+    par, tot = len(ds.channels), int(float(ds.text.get("$TOT", 0)))
+    arr = _decode_data(data_seg, ds.text, par, tot, ds.warnings)
+    if apply_log:
+        arr = _apply_log_scale(arr, ds.channels)
+    if apply_gain:
+        g = np.array([c["G"] if c["G"] else 1.0 for c in ds.channels], dtype=np.float64)
+        if not np.allclose(g, 1.0):
+            arr = arr / g
+    ds.data = arr
+    # data_seg はここでしか手元に無いので、この場でハッシュを取る。
+    # デコード結果ではなく "生バイト" を見るのが要点。
+    ds.data_md5 = hashlib.md5(data_seg).hexdigest()
     return ds
 
 
@@ -498,18 +600,18 @@ def _source_path(src) -> str | None:
         return None
 
 
-def _looks_like_header(buf: bytes, base: int) -> bool:
+def _looks_like_header(read, size: int, base: int) -> bool:
     """``base`` から FCS の HEADER が始まっているか。magic だけを見る。
 
     ``_parse_header`` が受け付ける条件（58 バイト以上あって 'FCS' で始まる）と
     同じ判定にしてある。
     """
-    if base < 0 or base + 58 > len(buf):
+    if base < 0 or base + 58 > size:
         return False
-    return buf[base:base + 3].upper() == b"FCS"
+    return read(base, base + 3).upper() == b"FCS"
 
 
-def _next_base(buf: bytes, base: int, ds: FCSDataset) -> int | None:
+def next_base(read, size: int, base: int, ds: FCSDataset) -> int | None:
     """``$NEXTDATA`` から次のデータセットの先頭オフセットを出す（無ければ None）。
 
     ★``$NEXTDATA`` は「**今のデータセットの先頭からの**相対バイト数」であって
@@ -524,14 +626,14 @@ def _next_base(buf: bytes, base: int, ds: FCSDataset) -> int | None:
     """
     nxt = int(ds.nextdata)
     rel = base + nxt
-    if _looks_like_header(buf, rel):
+    if _looks_like_header(read, size, rel):
         return rel
-    if nxt != rel and _looks_like_header(buf, nxt):
+    if nxt != rel and _looks_like_header(read, size, nxt):
         ds.warnings.append(
             "$NEXTDATA=%d: 相対オフセット (%d) に HEADER が無いので"
             "絶対オフセットとして読んだ" % (nxt, rel))
         return nxt
-    if rel >= len(buf):
+    if rel >= size:
         ds.warnings.append("$NEXTDATA=%d beyond EOF" % nxt)
     else:
         ds.warnings.append("$NEXTDATA=%d: 次のデータセットが見つからない"
@@ -555,7 +657,7 @@ def parse_all_datasets(src, apply_log: bool = True, apply_gain: bool = False,
         out.append(ds)
         if ds.nextdata <= 0 or len(out) >= max_datasets:
             break
-        nxt = _next_base(buf, base, ds)
+        nxt = next_base(lambda a, b: buf[a:b], len(buf), base, ds)
         if nxt is None:
             break
         base = nxt
@@ -573,30 +675,11 @@ def parse_fcs(src, dataset: int = 0, apply_log: bool = True,
 
 
 # --------------------------------------------------------------------------
-# §4.1 アダプタ層（移植で新規に追加した部分。ここから下がアプリ固有）
+# アダプタ層（移植で新規に追加した部分。ここから下がアプリ固有）
 # --------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class ChannelMeta:
-    """1チャネルの正規化メタデータ（ARCHITECTURE.md §4.1）。
-
-    index は **data 配列の 0 始まり列インデックス**。
-    FCS の $PnN の n（1始まり）とは違うので注意（index + 1 == n）。
-    """
-    index: int                      # data の列インデックス（0始まり）
-    name: str                       # $PnN
-    stain: str | None               # $PnS（空文字は None に正規化）
-    pnr: float                      # $PnR = 262144.0（飽和値は 262143 = PnR-1）
-    pnb: int                        # $PnB = 32
-    pne: tuple[float, float]        # $PnE = (0.0, 0.0) ならリニア保存
-    pnv: float | None               # $PnV 検出器電圧
-    is_scatter: bool
-    is_time: bool
-    is_fluor: bool
-
-
 def keyword(text: dict, name: str, default: str | None = None) -> str | None:
-    """TEXT からキーワードを引く。'$' の有無を両方見る（§8.1 P5）。
+    """TEXT からキーワードを引く。'$' の有無を両方見る。
 
     BD FACSuite の 'TUBE NAME' / 'GUID' / 'APPLY COMPENSATION' は非標準キーワードで
     '$' が付かない。逆に他社が '$TUBE NAME' で書く可能性もあるので両方試す。
@@ -614,51 +697,6 @@ def keyword(text: dict, name: str, default: str | None = None) -> str | None:
     return default
 
 
-def classify_channels(ds: FCSDataset) -> list[ChannelMeta]:
-    """$PnN からスキャッタ / 蛍光 / Time を判定する（§4.1）。
-
-    is_time   : 名前が 'Time'（大小無視）
-    is_scatter: 名前が FSC/SSC で始まる
-    is_fluor  : それ以外。ただし $SPILLOVER のラベルに載っていればそれを正とする
-
-    ★列インデックスのハードコードは禁止（§8.1 P6）。列の解決は必ずこの関数と
-      $PnN 名を通すこと。実データは 0-5 が scatter / 6-17 が蛍光 / 18 が Time
-      という並びだが、これに依存したコードを書かない。
-    """
-    sp = ds.spillover()
-    sp_labels: set[str] = set()
-    if sp is not None and sp[0]:
-        sp_labels = {str(x).strip() for x in sp[0]}
-
-    out: list[ChannelMeta] = []
-    for j, ch in enumerate(ds.channels):
-        name = str(ch["name"]).strip()
-        is_time = name.lower() == "time"
-        upper = name.upper()
-        is_scatter = upper.startswith("FSC") or upper.startswith("SSC")
-        is_fluor = not (is_time or is_scatter)
-        # $SPILLOVER のラベルに載っているチャネルは無条件に蛍光とみなす。
-        # （ラベルは 'Alexa 488-A' のように空白を含むので strip 一致で見る）
-        if name in sp_labels:
-            is_fluor, is_scatter, is_time = True, False, False
-        stain = ch.get("stain") or None
-        pnv = _num(ch.get("V"), None)
-        pnr = ch.get("R")
-        out.append(ChannelMeta(
-            index=j,
-            name=name,
-            stain=stain.strip() if isinstance(stain, str) else stain,
-            pnr=float(pnr) if pnr is not None else 0.0,
-            pnb=int(ch.get("B", 32)),
-            pne=(float(ch["E"][0]), float(ch["E"][1])),
-            pnv=pnv,
-            is_scatter=is_scatter,
-            is_time=is_time,
-            is_fluor=is_fluor,
-        ))
-    return out
-
-
 def file_sha256(path: str, chunk: int = 1 << 20) -> str:
     """ファイル全体の SHA-256（ワークスペースの同一性検証用）。読み取り専用。"""
     h = hashlib.sha256()
@@ -672,7 +710,7 @@ def file_sha256(path: str, chunk: int = 1 << 20) -> str:
 
 
 def data_segment_md5(ds: FCSDataset) -> str:
-    """DATA セグメント **生バイト** のみの MD5（§8.1 P8/P9）。
+    """DATA セグメント **生バイト** のみの MD5。
 
     二重エクスポート検出用。TEXT が違っても（$BEGINDATA / $FIL /
     'APPLY COMPENSATION' の TRUE vs True など）データが同じなら一致する。
@@ -686,231 +724,5 @@ def data_segment_md5(ds: FCSDataset) -> str:
     begin, end = ds.offsets["data"]
     with open(ds.source_path, "rb") as fh:
         fh.seek(begin)
-        seg = fh.read(end - begin + 1)      # オフセットは終端を含む（§8.1 P3）
+        seg = fh.read(end - begin + 1)      # オフセットは終端を含む
     return hashlib.md5(seg).hexdigest()
-
-
-# --------------------------------------------------------------------------
-# self-test: round-trip synthetic files for every supported code path
-# --------------------------------------------------------------------------
-
-def _build_fcs(version, datatype, byteord, arr, pnb=None, pnr=None, pne=None,
-               delim=b"/", extra=None, zero_header_offsets=False,
-               use_stext=False, nextdata_payload=None):
-    """Construct a minimal but standards-conformant FCS file in memory."""
-    n_ev, par = arr.shape
-    pnb = pnb or [{"F": 32, "D": 64}.get(datatype, 32)] * par
-    pnr = pnr or [262144] * par
-    pne = pne or [(0, 0)] * par
-    little = _byteord_is_little(byteord)
-
-    kv = {"$BEGINANALYSIS": "0", "$ENDANALYSIS": "0",
-          "$BYTEORD": byteord, "$DATATYPE": datatype, "$MODE": "L",
-          "$NEXTDATA": "0", "$PAR": str(par), "$TOT": str(n_ev)}
-    for i in range(par):
-        kv["$P%dN" % (i + 1)] = "CH%d" % (i + 1)
-        kv["$P%dB" % (i + 1)] = str(pnb[i])
-        kv["$P%dR" % (i + 1)] = str(pnr[i])
-        kv["$P%dE" % (i + 1)] = "%g,%g" % pne[i]
-    if extra:
-        kv.update(extra)
-
-    # encode DATA
-    if datatype == "F":
-        payload = arr.astype("<f4" if little else ">f4").tobytes()
-    elif datatype == "D":
-        payload = arr.astype("<f8" if little else ">f8").tobytes()
-    elif datatype == "I":
-        chunks = []
-        for r in range(n_ev):
-            for j in range(par):
-                b = pnb[j]
-                v = int(arr[r, j])
-                nb = b // 8
-                chunks.append(v.to_bytes(nb, "little" if little else "big"))
-        payload = b"".join(chunks)
-    elif datatype == "A":
-        payload = b",".join(b"%g" % v for v in arr.ravel())
-    else:
-        raise ValueError(datatype)
-
-    # iterate to a fixed point on offsets
-    text_begin = 256
-    stext_kv = {}
-    if use_stext:
-        stext_kv = {"$SUPPKEY": "suppvalue", "$SUPPKEY2": "another"}
-
-    for _ in range(8):
-        def render(d):
-            out = bytearray(delim)
-            for k, v in d.items():
-                out += k.encode().replace(delim, delim * 2) + delim
-                out += v.encode().replace(delim, delim * 2) + delim
-            return bytes(out)
-
-        prim = render(kv)
-        text_end = text_begin + len(prim) - 1
-        stext = render(stext_kv) if stext_kv else b""
-        stext_begin = text_end + 1 if stext else 0
-        stext_end = stext_begin + len(stext) - 1 if stext else 0
-        data_begin = (stext_end + 1) if stext else (text_end + 1)
-        data_end = data_begin + len(payload) - 1
-        newkv = dict(kv)
-        newkv["$BEGINDATA"] = str(data_begin)
-        newkv["$ENDDATA"] = str(data_end)
-        newkv["$BEGINSTEXT"] = str(stext_begin)
-        newkv["$ENDSTEXT"] = str(stext_end)
-        if nextdata_payload is not None:
-            newkv["$NEXTDATA"] = str(data_end + 1)
-        if newkv == kv:
-            break
-        kv = newkv
-
-    hdr = bytearray(b" " * text_begin)
-    hdr[0:6] = version.ljust(6).encode()
-    def put(v, a, b):
-        hdr[a:b] = str(v).rjust(b - a).encode()
-    put(text_begin, 10, 18)
-    put(text_end, 18, 26)
-    put(0 if zero_header_offsets else data_begin, 26, 34)
-    put(0 if zero_header_offsets else data_end, 34, 42)
-    put(0, 42, 50)
-    put(0, 50, 58)
-
-    out = bytes(hdr) + prim + stext + payload
-    assert len(out) == data_end + 1, (len(out), data_end + 1)
-    if nextdata_payload is not None:
-        out = out + nextdata_payload
-    return out
-
-
-def _selftest():
-    rng = np.random.default_rng(7)
-    ok = 0
-
-    # 1. float32 little / big endian, FCS3.1
-    a = (rng.random((50, 6)) * 1000 - 200).astype(np.float32).astype(np.float64)
-    for bo in ("1,2,3,4", "4,3,2,1"):
-        b = _build_fcs("FCS3.1", "F", bo, a)
-        d = parse_fcs(b)
-        assert d.data.shape == (50, 6)
-        assert np.allclose(d.data, a, atol=1e-4), bo
-        ok += 1
-
-    # 2. float64
-    a2 = rng.random((30, 4)) * 1e5 - 5e4
-    for bo in ("1,2,3,4,5,6,7,8", "8,7,6,5,4,3,2,1"):
-        d = parse_fcs(_build_fcs("FCS3.0", "D", bo, a2))
-        assert np.allclose(d.data, a2), bo
-        ok += 1
-
-    # 3. integer, uniform 16-bit, both endians, with $PnR mask (R=1024 -> 10 bits)
-    ai = rng.integers(0, 1024, size=(40, 5)).astype(np.float64)
-    for bo in ("1,2,3,4", "4,3,2,1"):
-        d = parse_fcs(_build_fcs("FCS2.0", "I", bo, ai, pnb=[16] * 5,
-                                 pnr=[1024] * 5))
-        assert np.array_equal(d.data, ai), bo
-        ok += 1
-    # masking actually bites: store 1023+2048 but R=1024 -> low 10 bits kept
-    big = np.full((5, 2), 3071.0)
-    d = parse_fcs(_build_fcs("FCS3.0", "I", "1,2,3,4", big, pnb=[16] * 2,
-                             pnr=[1024] * 2))
-    assert np.all(d.data == 1023.0), d.data[:1]
-    ok += 1
-
-    # 4. integer, mixed bit widths (8/16/32), both endians
-    mixed = np.stack([rng.integers(0, 256, 25),
-                      rng.integers(0, 65536, 25),
-                      rng.integers(0, 2 ** 20, 25)], axis=1).astype(np.float64)
-    for bo in ("1,2,3,4", "4,3,2,1"):
-        d = parse_fcs(_build_fcs("FCS3.1", "I", bo, mixed, pnb=[8, 16, 32],
-                                 pnr=[256, 65536, 2 ** 20]))
-        assert np.array_equal(d.data, mixed), (bo, d.data[:2], mixed[:2])
-        ok += 1
-
-    # 5. ASCII datatype
-    aa = np.round(rng.random((12, 3)) * 100, 0)
-    d = parse_fcs(_build_fcs("FCS3.0", "A", "1,2,3,4", aa))
-    assert np.allclose(d.data, aa)
-    ok += 1
-
-    # 6. HEADER offsets zeroed -> $BEGINDATA/$ENDDATA fallback
-    d = parse_fcs(_build_fcs("FCS3.1", "F", "1,2,3,4", a, zero_header_offsets=True))
-    assert np.allclose(d.data, a, atol=1e-4)
-    assert d.offsets["data_offset_source"] == "$BEGINDATA/$ENDDATA"
-    ok += 1
-
-    # 7. supplemental TEXT
-    d = parse_fcs(_build_fcs("FCS3.1", "F", "1,2,3,4", a, use_stext=True))
-    assert d.text["$SUPPKEY"] == "suppvalue" and d.text_supplemental
-    assert "$SUPPKEY" not in d.text_primary
-    ok += 1
-
-    # 8. delimiter escaping: value containing the delimiter, doubled
-    d = parse_fcs(_build_fcs("FCS3.1", "F", "1,2,3,4", a, delim=b"/",
-                             extra={"$CYT": "A/B/C", "WEIRD/KEY": "x"}))
-    assert d.text["$CYT"] == "A/B/C", d.text["$CYT"]
-    assert d.text["WEIRD/KEY"] == "x"
-    ok += 1
-    # non-'/' delimiter too
-    d = parse_fcs(_build_fcs("FCS3.0", "F", "1,2,3,4", a, delim=b"\x0c",
-                             extra={"$CYT": "form\x0cfeed"}))
-    assert d.text["$CYT"] == "form\x0cfeed"
-    ok += 1
-
-    # 9. $PnE log storage round trip: stored x -> 10**(f1*x/R)*f2
-    f1, f2, R = 4.0, 1.0, 1024.0
-    stored = rng.integers(0, 1024, size=(20, 2)).astype(np.float64)
-    expect = 10.0 ** (f1 * stored / R) * f2
-    d = parse_fcs(_build_fcs("FCS2.0", "I", "1,2,3,4", stored, pnb=[16] * 2,
-                             pnr=[int(R)] * 2, pne=[(f1, f2)] * 2))
-    assert np.allclose(d.data, expect), (d.data[:2], expect[:2])
-    # f2 == 0 must be treated as 1.0
-    d = parse_fcs(_build_fcs("FCS2.0", "I", "1,2,3,4", stored, pnb=[16] * 2,
-                             pnr=[int(R)] * 2, pne=[(f1, 0)] * 2))
-    assert np.allclose(d.data, expect)
-    # apply_log=False leaves raw
-    d = parse_fcs(_build_fcs("FCS2.0", "I", "1,2,3,4", stored, pnb=[16] * 2,
-                             pnr=[int(R)] * 2, pne=[(f1, f2)] * 2), apply_log=False)
-    assert np.array_equal(d.data, stored)
-    ok += 1
-
-    # 10. $NEXTDATA chaining
-    # ★3本つなぐ。2本だと base=0 のせいで $NEXTDATA を絶対と誤読しても通って
-    #   しまい、_next_base の相対解釈を検証できない（3本目で初めて差が出る）。
-    a3 = (rng.random((17, 6)) * 500).astype(np.float32).astype(np.float64)
-    third = _build_fcs("FCS3.1", "F", "1,2,3,4", a3)
-    second = _build_fcs("FCS3.1", "F", "1,2,3,4", a2.astype(np.float32).astype(np.float64),
-                        nextdata_payload=third)
-    first = _build_fcs("FCS3.1", "F", "1,2,3,4", a, nextdata_payload=second)
-    dss = parse_all_datasets(first)
-    assert len(dss) == 3, len(dss)
-    assert np.allclose(dss[0].data, a, atol=1e-4)
-    assert np.allclose(dss[1].data, a2, atol=1e-1)
-    assert np.allclose(dss[2].data, a3, atol=1e-4)
-    assert all(not d.warnings for d in dss), [d.warnings for d in dss]
-    ok += 1
-
-    # 11. spillover parsing
-    sp = "3,A,B,C,1,0.1,0.02,0,1,0.05,0,0,1"
-    d = parse_fcs(_build_fcs("FCS3.1", "F", "1,2,3,4", a, extra={"$SPILLOVER": sp}))
-    labels, M = d.spillover()
-    assert labels == ["A", "B", "C"] and M.shape == (3, 3) and M[0, 1] == 0.1
-    ok += 1
-    # labels containing spaces + E-notation values (real BD FACSuite form)
-    sp2 = ("2,Alexa 488-A,V500-C-A,1,1.08321637480827E-05,"
-           "2.66715651378036E-05,1")
-    labels, M = _parse_spillover(sp2)
-    assert labels == ["Alexa 488-A", "V500-C-A"], labels
-    assert M.shape == (2, 2) and abs(M[0, 1] - 1.08321637480827e-05) < 1e-18
-    ok += 1
-    # whitespace-separated fallback (no commas anywhere)
-    labels, M = _parse_spillover("2 A B 1 0.5 0.25 1")
-    assert labels == ["A", "B"] and M[1, 0] == 0.25
-    ok += 1
-
-    print("ref_fcs self-test: %d checks passed" % ok)
-
-
-if __name__ == "__main__":
-    _selftest()

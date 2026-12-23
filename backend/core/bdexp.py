@@ -1,4 +1,4 @@
-"""BD FACSuite ``.Experiment`` 取込（ARCHITECTURE.md §4.8）。
+"""BD FACSuite ``.Experiment`` 取込。
 
 ``.Experiment`` は拡張子が違うだけの **OPC(ZIP)** パッケージで、中身は
 
@@ -8,19 +8,19 @@
 
 このモジュールは ``ExperimentMethodDocument`` から
 **ゲート階層 / プロット定義 / チューブ名⇔FCS(GUID) 対応 / スピルオーバー行列**
-を取り出す。docs/experiment_format.md の解読結果に基づく。
+を取り出す。
 
-読むだけ。``.Experiment`` に書き戻す機能は作らない（罠 R14 / §9.1）。
+読むだけ。``.Experiment`` に書き戻す機能は作らない。
 
-主な罠（docs/ARCHITECTURE.md §8.4）
-----------------------------------
-- E1 型名は初出時のみ書かれる → 型名を数えてレコードを数えない。毎回現れる構造をアンカーにする。
-- E2 ファイル後半は Undo/Redo 履歴 → :func:`_model_region_end` で切る。0x243DD をハードコードしない。
-- E3 kind=1 payload の型名有無は「サイズがぴったり合うか」で判定する。
-- E4 4バイトハッシュが付くのは kind=1 のみ。
-- E5 payload は4バイト境界パディング。size をそのままデータ長にしない。
-- E7 ゲート頂点はリニアチャネル値。変換せずに analysis space でそのまま使う。
-- C5 EMD の行列は FCS ``$SPILLOVER`` の **転置** → 返す前に ``.T`` して FCS 向きに正規化する。
+気をつけること
+--------------
+- 型名は初出時のみ書かれる → 型名を数えてレコードを数えない。毎回現れる構造をアンカーにする。
+- ファイル後半は Undo/Redo 履歴 → :func:`model_region_end` で切る。0x243DD をハードコードしない。
+- kind=1 payload の型名有無は「サイズがぴったり合うか」で判定する。
+- 4バイトハッシュが付くのは kind=1 のみ。
+- payload は4バイト境界パディング。size をそのままデータ長にしない。
+- ゲート頂点はリニアチャネル値。変換せずに analysis space でそのまま使う。
+- EMD の行列は FCS ``$SPILLOVER`` の **転置** → 返す前に ``.T`` して FCS 向きに正規化する。
 """
 
 from __future__ import annotations
@@ -32,41 +32,11 @@ import struct
 import zipfile
 from typing import Any, Iterator
 
-__all__ = [
-    "MAGIC",
-    "KIND_OBJECT",
-    "KIND_BOOL",
-    "KIND_INT32",
-    "KIND_UINT32",
-    "KIND_FLOAT32",
-    "KIND_FLOAT64",
-    "KIND_STRING",
-    "read_experiment",
-    "read_method_document",
-    "list_parts",
-    "to_workspace_gates",
-]
+from .bdbin import (IDENT_RE, KIND_BOOL, KIND_OBJECT, KIND_STRING, MAGIC, find_type,
+                    model_region_end, object_extent, payload_body, read_field_list,
+                    read_printable_string, typename_table, u16, u32)
 
-MAGIC: bytes = b"BDISMETHDOC"
-
-# フィールドの kind コード（docs/experiment_format.md §3.2）
-KIND_OBJECT = 1
-KIND_BOOL = 3
-KIND_INT32 = 9
-KIND_UINT32 = 10
-KIND_FLOAT32 = 13
-KIND_FLOAT64 = 14
-KIND_STRING = 18
-
-_FIXED_KIND_SIZE: dict[int, int] = {
-    KIND_BOOL: 1,
-    KIND_INT32: 4,
-    KIND_UINT32: 4,
-    KIND_FLOAT32: 4,
-    KIND_FLOAT64: 8,
-}
-
-# ゲート種別（EMD の文字列）→ ワークスペース JSON の type（§6 / §4.5）
+# ゲート種別（EMD の文字列）→ ワークスペース JSON の type
 GATE_TYPE_MAP: dict[str, str] = {
     "polygon": "polygon",
     "rectangle": "rect",
@@ -87,257 +57,6 @@ _GUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-_TYPENAME_RE = re.compile(rb"[A-Za-z][A-Za-z0-9_.]{1,63}")
-_HISTORY_TYPE_RE = re.compile(rb"(?:Command|Action)(?:_aem)?_v[0-9]{1,3}")
-_IDENT_RE = re.compile(rb"^[A-Za-z_][A-Za-z0-9_.]*$")
-
-
-# --------------------------------------------------------------------------
-# 低レベル読み出し
-# --------------------------------------------------------------------------
-def _u16(buf: bytes, off: int) -> int:
-    return struct.unpack_from("<H", buf, off)[0]
-
-
-def _u32(buf: bytes, off: int) -> int:
-    return struct.unpack_from("<I", buf, off)[0]
-
-
-def _i32(buf: bytes, off: int) -> int:
-    return struct.unpack_from("<i", buf, off)[0]
-
-
-def _f32(buf: bytes, off: int) -> float:
-    return struct.unpack_from("<f", buf, off)[0]
-
-
-def _f64(buf: bytes, off: int) -> float:
-    return struct.unpack_from("<d", buf, off)[0]
-
-
-def _read_string(buf: bytes, off: int, limit: int | None = None,
-                 max_len: int = 4096) -> tuple[str, int] | None:
-    """``uint32 len + ASCII`` を読む。読めなければ ``None``。
-
-    返り値は ``(文字列, 次のオフセット)``。NUL 終端は無い。
-    """
-    hi = len(buf) if limit is None else limit
-    if off < 0 or off + 4 > hi:
-        return None
-    n = _u32(buf, off)
-    if n > max_len or off + 4 + n > hi:
-        return None
-    raw = buf[off + 4:off + 4 + n]
-    try:
-        s = raw.decode("ascii")
-    except UnicodeDecodeError:
-        try:
-            s = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-    return s, off + 4 + n
-
-
-def _read_printable_string(buf: bytes, off: int, limit: int | None = None,
-                           min_len: int = 1, max_len: int = 4096
-                           ) -> tuple[str, int] | None:
-    """印字可能文字だけからなる長さ前置文字列を読む（罠 E6 の偽陽性よけ）。"""
-    got = _read_string(buf, off, limit, max_len)
-    if got is None:
-        return None
-    s, nxt = got
-    if len(s) < min_len:
-        return None
-    if any(ord(c) < 32 or ord(c) == 127 for c in s):
-        return None
-    return s, nxt
-
-
-def _object_extent(buf: bytes, off: int, limit: int) -> tuple[int, int, int] | None:
-    """``uint32 size | payload[size] | uint32 hash`` を読む。
-
-    返り値 ``(payload_start, payload_end, next_off)``。
-    """
-    if off < 0 or off + 8 > limit:
-        return None
-    size = _u32(buf, off)
-    if size < 4 or off + 8 + size > limit:
-        return None
-    return off + 4, off + 4 + size, off + 8 + size
-
-
-def _payload_body(buf: bytes, p0: int, p1: int,
-                  type_name: str | None) -> tuple[int, int, str | None]:
-    """Object payload の先頭を解いて ``(type_code, body_off, 見つけた型名)`` を返す。
-
-    ``payload := uint32 typeCode | [初出時のみ uint32 typeNameLen + typeName] | 値 | pad(4)``
-    型名の有無は「後続が期待どおりに読めるか」で判定する（罠 E3）。
-    ここでは *型名らしき文字列が実際に置かれているか* だけを見て、
-    最終的な整合はサイズ検算を行う呼び出し側に任せる。
-    """
-    code = _u32(buf, p0)
-    body = p0 + 4
-    if body + 4 <= p1:
-        n = _u32(buf, body)
-        if 2 <= n <= 64 and body + 4 + n <= p1:
-            cand = buf[body + 4:body + 4 + n]
-            if _IDENT_RE.match(cand):
-                name = cand.decode("ascii")
-                if type_name is None or name == type_name:
-                    return code, body + 4 + n, name
-    return code, body, None
-
-
-def _read_fields(buf: bytes, off: int,
-                 limit: int | None = None) -> Iterator[tuple[str, int, Any]]:
-    """``field := uint32 nameLen | name | uint32 kind | value(kind)`` を順に読む。
-
-    ``kind=1``（Object）のみ末尾に4バイトハッシュが付き、payload は4バイト境界に
-    パディングされる（罠 E4 / E5）。``kind=1`` の値は生の payload バイト列
-    ``(payload_start, payload_end)`` のタプルで返す（中身の解釈は呼び出し側）。
-
-    未知の kind または壊れた並びに当たった時点で停止する。
-    ジェネレータを使い切ると ``.value`` に最終オフセットは載らないので、
-    位置が要るときは :func:`_read_field_list` を使うこと。
-    """
-    for name, kind, value, _nxt in _read_field_list(buf, off, limit):
-        yield name, kind, value
-
-
-def _read_field_list(buf: bytes, off: int, limit: int | None = None,
-                     max_fields: int = 4096
-                     ) -> list[tuple[str, int, Any, int]]:
-    """:func:`_read_fields` と同じ走査を行い ``(name, kind, value, next_off)`` を返す。"""
-    hi = len(buf) if limit is None else limit
-    out: list[tuple[str, int, Any, int]] = []
-    cur = off
-    while len(out) < max_fields:
-        got = _read_printable_string(buf, cur, hi, min_len=2, max_len=128)
-        if got is None:
-            break
-        name, p = got
-        if not _IDENT_RE.match(name.encode("ascii", "replace")):
-            break
-        if p + 4 > hi:
-            break
-        kind = _u32(buf, p)
-        p += 4
-        value: Any
-        if kind in _FIXED_KIND_SIZE:
-            n = _FIXED_KIND_SIZE[kind]
-            if p + n > hi:
-                break
-            if kind == KIND_BOOL:
-                value = buf[p] != 0
-            elif kind == KIND_INT32:
-                value = _i32(buf, p)
-            elif kind == KIND_UINT32:
-                value = _u32(buf, p)
-            elif kind == KIND_FLOAT32:
-                value = _f32(buf, p)
-            else:
-                value = _f64(buf, p)
-            p += n
-        elif kind == KIND_STRING:
-            got_s = _read_string(buf, p, hi)
-            if got_s is None:
-                break
-            value, p = got_s
-        elif kind == KIND_OBJECT:
-            ext = _object_extent(buf, p, hi)
-            if ext is None:
-                break
-            p0, p1, nxt = ext
-            value = (p0, p1)
-            p = nxt
-        else:
-            break
-        out.append((name, kind, value, p))
-        cur = p
-    return out
-
-
-# --------------------------------------------------------------------------
-# 型名テーブル
-# --------------------------------------------------------------------------
-def _typename_table(buf: bytes, limit: int) -> dict[str, tuple[int, int]]:
-    """型名 → ``(typeCode, 型名文字列のオフセット)``。
-
-    型名は初出時のみ書かれる（罠 E1）ので、これは「その型が最初に現れた場所」の表。
-    レコードを数える用途には使えない。typeCode を引くためだけに使う。
-    """
-    table: dict[str, tuple[int, int]] = {}
-    for m in _TYPENAME_RE.finditer(buf, 0, limit):
-        s, e = m.start(), m.end()
-        if s < 12:
-            continue
-        n = e - s
-        if _u32(buf, s - 4) != n:
-            continue
-        code = _u32(buf, s - 8)
-        if not (0 < code < 4096):
-            continue
-        name = m.group().decode("ascii")
-        if name not in table:
-            table[name] = (code, s)
-    return table
-
-
-def _find_type(table: dict[str, tuple[int, int]], pattern: str
-               ) -> tuple[str, int, int] | None:
-    """``^<pattern>(_aem)?_v\\d+$`` に一致する型名を1つ返す。"""
-    rx = re.compile(r"^" + pattern + r"(?:_aem)?_v[0-9]+$")
-    best: tuple[str, int, int] | None = None
-    for name, (code, off) in table.items():
-        if rx.match(name) and (best is None or off < best[2]):
-            best = (name, code, off)
-    return best
-
-
-# --------------------------------------------------------------------------
-# Undo/Redo 履歴の境界（罠 E2）
-# --------------------------------------------------------------------------
-def _model_region_end(buf: bytes) -> int:
-    """★Undo/Redo 履歴の開始位置を求める。
-
-    2つの独立した手掛かりの小さい方を採る。
-
-    1. ヘッダ直後の uint32 = ルートオブジェクト ``experiment_aem_v13`` の payload サイズ。
-       生きているモデルはすべてこのオブジェクトの中にある。
-       （Experiment_002 では ``0x0F + 149640 = 0x24897``）
-    2. 最初の ``*Command_aem_v*`` / ``*Action_aem_v*`` 型名レコードの開始位置。
-
-    0x243DD はこのファイル固有の値なのでハードコードしない。
-    """
-    n = len(buf)
-    end = n
-
-    if n >= 19 and buf[:len(MAGIC)] == MAGIC:
-        root_size = _u32(buf, len(MAGIC))
-        root_payload = len(MAGIC) + 4
-        cand = root_payload + root_size
-        if 0 < cand <= n:
-            end = cand
-
-    for m in _HISTORY_TYPE_RE.finditer(buf, 0, end):
-        e = m.end()
-        for L in range(m.end() - m.start(), 80):
-            s = e - L
-            if s < 12:
-                break
-            if _u32(buf, s - 4) != L:
-                continue
-            blob = buf[s:e]
-            if not _IDENT_RE.match(blob):
-                continue
-            # size(4) + typeCode(4) + nameLen(4) の手前がレコード先頭
-            start = s - 12
-            if 0 < start < end:
-                end = start
-            break
-        break
-
-    return end
 
 
 # --------------------------------------------------------------------------
@@ -347,7 +66,7 @@ def _find_tubes(buf: bytes, limit: int) -> list[dict[str, Any]]:
     """チューブ名 ⇔ パッケージ内 FCS(GUID) の対応を取り出す。
 
     アンカーは「``Guid`` オブジェクト → チューブ名 → ``FCSInfoModel`` オブジェクト →
-    ``C:\\...\\FCS Files\\<GUID>.fcs``」の並び。型名に頼らない（罠 E1）。
+    ``C:\\...\\FCS Files\\<GUID>.fcs``」の並び。型名に頼らない。
     """
     tubes: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -357,27 +76,27 @@ def _find_tubes(buf: bytes, limit: int) -> list[dict[str, Any]]:
         g0, g1 = m.start(), m.end()
         if g1 > limit:
             break
-        if g1 - g0 != 36 or g0 < 4 or _u32(buf, g0 - 4) != 36:
+        if g1 - g0 != 36 or g0 < 4 or u32(buf, g0 - 4) != 36:
             continue
         tube_id = m.group().decode("ascii")
 
         # Guid オブジェクトの hash(4) を飛ばした先がチューブ名
         p = g1 + 4
-        got = _read_printable_string(buf, p, limit, min_len=1, max_len=256)
+        got = read_printable_string(buf, p, limit, min_len=1, max_len=256)
         if got is None:
             continue
         tube_name, p = got
 
         # FCSInfoModel オブジェクト
-        ext = _object_extent(buf, p, limit)
+        ext = object_extent(buf, p, limit)
         if ext is None:
             continue
         p0, p1, _nxt = ext
-        _code, body, _nm = _payload_body(buf, p0, p1, None)
-        got = _read_printable_string(buf, body, p1, min_len=8, max_len=1024)
+        _code, body, _nm = payload_body(buf, p0, p1, None)
+        got = read_printable_string(buf, body, p1, min_len=8, max_len=1024)
         if got is None:
             # 型名が無い場合（2本目以降）
-            got = _read_printable_string(buf, p0 + 4, p1, min_len=8, max_len=1024)
+            got = read_printable_string(buf, p0 + 4, p1, min_len=8, max_len=1024)
             if got is None:
                 continue
         path, _ = got
@@ -390,9 +109,9 @@ def _find_tubes(buf: bytes, limit: int) -> list[dict[str, Any]]:
         seen.add(g0)
         tubes.append({
             "name": tube_name,
-            "tube_name": tube_name,          # §4.8 の別名
+            "tube_name": tube_name,          # 別名
             "tube_id": tube_id,
-            "guid": tube_id,                 # §4.8 の別名
+            "guid": tube_id,                 # 別名
             "fcs_part": part,
             "path": path,
             "offset": hex(g0 - 4),
@@ -408,15 +127,15 @@ def _find_spillovers(buf: bytes, limit: int) -> list[dict[str, Any]]:
     """``uint32 count | uint32 rows | uint32 cols | float64*count`` をアンカーにする。
 
     直前に ``uint32 nLabels | labels… | uint32 1 | "A"`` が置かれている。
-    行列は FCS ``$SPILLOVER`` の **転置** で格納されている（罠 C5）。
+    行列は FCS ``$SPILLOVER`` の **転置** で格納されている。
     ここでは *格納されたまま* を返し、向きの正規化は :func:`read_experiment` で行う。
     """
     out: list[dict[str, Any]] = []
     off = 0
     while off + 12 <= limit:
-        count = _u32(buf, off)
-        rows = _u32(buf, off + 4)
-        cols = _u32(buf, off + 8)
+        count = u32(buf, off)
+        rows = u32(buf, off + 4)
+        cols = u32(buf, off + 8)
         if not (2 <= rows <= 128 and rows == cols and count == rows * cols):
             off += 1
             continue
@@ -457,13 +176,13 @@ def _labels_before(buf: bytes, anchor: int, n: int
     """
     lo = max(0, anchor - 8192)
     for start in range(anchor - 8, lo - 1, -1):
-        if _u32(buf, start) != n:
+        if u32(buf, start) != n:
             continue
         p = start + 4
         labels: list[str] = []
         ok = True
         for _ in range(n):
-            got = _read_printable_string(buf, p, anchor + 12, min_len=1, max_len=128)
+            got = read_printable_string(buf, p, anchor + 12, min_len=1, max_len=128)
             if got is None:
                 ok = False
                 break
@@ -471,7 +190,7 @@ def _labels_before(buf: bytes, anchor: int, n: int
             labels.append(s)
         if not ok:
             continue
-        got = _read_printable_string(buf, p, anchor + 12, min_len=0, max_len=16)
+        got = read_printable_string(buf, p, anchor + 12, min_len=0, max_len=16)
         if got is None:
             continue
         suffix, p = got
@@ -486,13 +205,13 @@ def _labels_before(buf: bytes, anchor: int, n: int
 def _points_from_payload(buf: bytes, p0: int, p1: int) -> list[list[float]] | None:
     """``PointDs``（``uint32 count | float64 x,y × count``）を読む。
 
-    型名の有無はサイズ検算で決める（罠 E3）。payload は4バイト境界パディング（罠 E5）。
+    型名の有無はサイズ検算で決める。payload は4バイト境界パディング。
     """
     size = p1 - p0
     for body in _body_candidates(buf, p0, p1):
         if body + 4 > p1:
             continue
-        count = _u32(buf, body)
+        count = u32(buf, body)
         need = (body - p0) + 4 + count * 16
         if count > 100000 or need > size or size - need >= 4:
             continue
@@ -516,7 +235,7 @@ def _rect_from_payload(buf: bytes, p0: int, p1: int) -> dict[str, float] | None:
 def _guid_from_payload(buf: bytes, p0: int, p1: int) -> str | None:
     """``Guid``（``uint32 36 | 36文字``）を読む。"""
     for body in _body_candidates(buf, p0, p1):
-        got = _read_printable_string(buf, body, p1, min_len=36, max_len=36)
+        got = read_printable_string(buf, body, p1, min_len=36, max_len=36)
         if got is None:
             continue
         s, _ = got
@@ -529,8 +248,8 @@ def _body_candidates(buf: bytes, p0: int, p1: int) -> list[int]:
     """payload 本体の開始位置候補（型名なし / 型名あり）。"""
     cands = [p0 + 4]
     if p0 + 8 <= p1:
-        n = _u32(buf, p0 + 4)
-        if 2 <= n <= 64 and p0 + 8 + n <= p1 and _IDENT_RE.match(buf[p0 + 8:p0 + 8 + n]):
+        n = u32(buf, p0 + 4)
+        if 2 <= n <= 64 and p0 + 8 + n <= p1 and IDENT_RE.match(buf[p0 + 8:p0 + 8 + n]):
             cands.append(p0 + 8 + n)
     return cands
 
@@ -539,9 +258,9 @@ def _param_info_name(buf: bytes, p0: int, p1: int,
                      type_name: str | None) -> tuple[str | None, int | None]:
     """``ParamInfo_v4`` payload から ``($PnN 名, 種別フラグ)`` を取り出す。
 
-    種別フラグは実測で scatter=1 / 蛍光=2（名称未確定。§9.1）。
+    種別フラグは実測で scatter=1 / 蛍光=2（名称未確定）。
     軸パラメータは **必ず名前文字列で解決する**（パラメータ番号は SSC-A で
-    期待値と食い違う。§9.1）。
+    期待値と食い違う）。
     """
     for body in _body_candidates(buf, p0, p1):
         if type_name is not None and body != p0 + 4:
@@ -550,10 +269,10 @@ def _param_info_name(buf: bytes, p0: int, p1: int,
                 continue
         if body + 8 > p1:
             continue
-        flag = _u32(buf, body)
+        flag = u32(buf, body)
         if flag not in (0, 1, 2, 3):
             continue
-        got = _read_printable_string(buf, body + 4, p1, min_len=1, max_len=128)
+        got = read_printable_string(buf, body + 4, p1, min_len=1, max_len=128)
         if got is None:
             continue
         return got[0], flag
@@ -564,17 +283,17 @@ def _find_gates(buf: bytes, limit: int,
                 table: dict[str, tuple[int, int]]) -> list[dict[str, Any]]:
     """生きているゲートを取り出す。
 
-    レコードの並び（docs/experiment_format.md §4.1）::
+    レコードの並び::
 
         uint32 size | uint32 typeCode | [初出のみ nameLen+typeName] | uint16 0xFFFF
         | Name | GateKind | 親ポピュレーション名 | Guidオブジェクト | GateKind(再掲)
         | uint32 フィールド数 | フィールド… | X の ParamInfo | Y の ParamInfo
     """
-    found = _find_type(table, "GateModel")
+    found = find_type(table, "GateModel")
     if found is None:
         return []
     type_name, type_code, _ = found
-    pi = _find_type(table, "ParamInfo")
+    pi = find_type(table, "ParamInfo")
     pi_name, pi_code = (pi[0], pi[1]) if pi else (None, None)
 
     name_bytes = type_name.encode("ascii")
@@ -591,7 +310,7 @@ def _find_gates(buf: bytes, limit: int,
         pos += 1
         if start < 4:
             continue
-        size = _u32(buf, start - 4)
+        size = u32(buf, start - 4)
         if size < 32 or start + size > limit:
             continue
 
@@ -599,7 +318,7 @@ def _find_gates(buf: bytes, limit: int,
         if buf[p:p + 4] == struct.pack("<I", len(name_bytes)) and \
            buf[p + 4:p + 4 + len(name_bytes)] == name_bytes:
             p += 4 + len(name_bytes)
-        if _u16(buf, p) != 0xFFFF:
+        if u16(buf, p) != 0xFFFF:
             continue
         p += 2
 
@@ -621,20 +340,20 @@ def _find_gates(buf: bytes, limit: int,
 def _parse_gate_record(buf: bytes, p: int, rec_end: int,
                        pi_code: int | None,
                        pi_name: str | None) -> dict[str, Any] | None:
-    got = _read_printable_string(buf, p, rec_end, min_len=1, max_len=256)
+    got = read_printable_string(buf, p, rec_end, min_len=1, max_len=256)
     if got is None:
         return None
     name, p = got
-    got = _read_printable_string(buf, p, rec_end, min_len=2, max_len=64)
+    got = read_printable_string(buf, p, rec_end, min_len=2, max_len=64)
     if got is None:
         return None
     kind, p = got
-    got = _read_printable_string(buf, p, rec_end, min_len=1, max_len=256)
+    got = read_printable_string(buf, p, rec_end, min_len=1, max_len=256)
     if got is None:
         return None
     parent, p = got
 
-    ext = _object_extent(buf, p, rec_end)
+    ext = object_extent(buf, p, rec_end)
     if ext is None:
         return None
     gid = _guid_from_payload(buf, ext[0], ext[1])
@@ -642,23 +361,22 @@ def _parse_gate_record(buf: bytes, p: int, rec_end: int,
         return None
     p = ext[2]
 
-    got = _read_printable_string(buf, p, rec_end, min_len=2, max_len=64)
+    got = read_printable_string(buf, p, rec_end, min_len=2, max_len=64)
     if got is None or got[0] != kind:
         return None
     p = got[1]
 
     if p + 4 > rec_end:
         return None
-    n_fields = _u32(buf, p)
+    n_fields = u32(buf, p)
     if not (0 <= n_fields <= 512):
         return None
     p += 4
 
-    fields = _read_field_list(buf, p, rec_end, max_fields=n_fields)
+    fields = read_field_list(buf, p, rec_end, max_fields=n_fields)
     if len(fields) != n_fields:
         return None
     after = fields[-1][3] if fields else p
-    fmap = {f[0]: (f[1], f[2]) for f in fields}
 
     vertices: list[list[float]] | None = None
     linear_vertices: list[list[float]] | None = None
@@ -716,7 +434,7 @@ def _gate_axes(buf: bytes, off: int, rec_end: int, pi_code: int | None,
         pos += 1
         if cur < 4:
             continue
-        size = _u32(buf, cur - 4)
+        size = u32(buf, cur - 4)
         if not (16 <= size <= 512) or cur + size > rec_end:
             continue
         nm, _flag = _param_info_name(buf, cur, cur + size, pi_name)
@@ -734,7 +452,7 @@ def _find_sector_colors(buf: bytes, limit: int,
 
     実測値は CSS の名前付き色（``Tomato`` / ``Indigo``）または ``#AARRGGBB``。
     """
-    found = _find_type(table, "SectorModel")
+    found = find_type(table, "SectorModel")
     if found is None:
         return {}
     type_name, type_code, _ = found
@@ -751,25 +469,25 @@ def _find_sector_colors(buf: bytes, limit: int,
         pos += 1
         if start < 4:
             continue
-        size = _u32(buf, start - 4)
+        size = u32(buf, start - 4)
         if not (16 <= size <= 4096) or start + size > limit:
             continue
         p = start + 4
         if buf[p:p + 4] == struct.pack("<I", len(name_bytes)) and \
            buf[p + 4:p + 4 + len(name_bytes)] == name_bytes:
             p += 4 + len(name_bytes)
-        got = _read_printable_string(buf, p, start + size, min_len=1, max_len=128)
+        got = read_printable_string(buf, p, start + size, min_len=1, max_len=128)
         if got is None:
             continue
         gate_name, p = got
-        ext = _object_extent(buf, p, start + size)
+        ext = object_extent(buf, p, start + size)
         if ext is None:
             continue
         p0, p1 = ext[0], ext[1]
         last: str | None = None
         q = p0
         while q < p1:
-            g2 = _read_printable_string(buf, q, p1, min_len=2, max_len=64)
+            g2 = read_printable_string(buf, q, p1, min_len=2, max_len=64)
             if g2 is None:
                 q += 1
                 continue
@@ -789,7 +507,7 @@ def _find_plots(buf: bytes, limit: int,
     アンカーは「``Guid`` オブジェクト2連 → ソースポピュレーション名 → フィールド数」。
     その手前に「X の ParamInfo → Y の ParamInfo → プロット種別文字列」が並ぶ。
     """
-    pi = _find_type(table, "ParamInfo")
+    pi = find_type(table, "ParamInfo")
     pi_name, pi_code = (pi[0], pi[1]) if pi else (None, None)
 
     out: list[dict[str, Any]] = []
@@ -805,16 +523,16 @@ def _find_plots(buf: bytes, limit: int,
         if p + 4 > limit:
             continue
         p += 4  # 用途不明の uint32（実測 1）
-        got = _read_printable_string(buf, p, limit, min_len=1, max_len=256)
+        got = read_printable_string(buf, p, limit, min_len=1, max_len=256)
         if got is None:
             continue
         source_pop, p = got
         if p + 4 > limit:
             continue
-        n_fields = _u32(buf, p)
+        n_fields = u32(buf, p)
         if not (4 <= n_fields <= 256):
             continue
-        fields = _read_field_list(buf, p + 4, limit, max_fields=n_fields)
+        fields = read_field_list(buf, p + 4, limit, max_fields=n_fields)
         if len(fields) != n_fields:
             continue
 
@@ -850,12 +568,12 @@ def _guid_objects(buf: bytes, limit: int) -> list[tuple[int, int, str]]:
         g0, g1 = m.start(), m.end()
         if g1 > limit:
             break
-        if g1 - g0 != 36 or g0 < 12 or _u32(buf, g0 - 4) != 36:
+        if g1 - g0 != 36 or g0 < 12 or u32(buf, g0 - 4) != 36:
             continue
         for hdr in (g0 - 12, g0 - 8):
             if hdr < 0:
                 continue
-            size = _u32(buf, hdr)
+            size = u32(buf, hdr)
             if hdr + 4 + size == g1:
                 out.append((hdr, g1 + 4, m.group().decode("ascii")))
                 break
@@ -869,7 +587,7 @@ def _string_ending_at(buf: bytes, end: int, min_len: int = 1,
         s = end - L
         if s - 4 < 0:
             break
-        if _u32(buf, s - 4) != L:
+        if u32(buf, s - 4) != L:
             continue
         raw = buf[s:end]
         if all(32 <= c < 127 for c in raw):
@@ -887,7 +605,7 @@ def _plot_axes(buf: bytes, before: int, pi_code: int | None,
     for _ in range(2):
         hit = None
         for hdr, p0, p1 in _objects_ending_at(buf, end, max_size=1024):
-            if _u32(buf, p0) != pi_code:
+            if u32(buf, p0) != pi_code:
                 continue
             nm, _flag = _param_info_name(buf, p0, p1, pi_name)
             if nm is None:
@@ -916,7 +634,7 @@ def _objects_ending_at(buf: bytes, end: int,
         hdr = end - 8 - size
         if hdr < 0:
             break
-        if _u32(buf, hdr) == size:
+        if u32(buf, hdr) == size:
             yield hdr, hdr + 4, hdr + 4 + size
 
 
@@ -958,7 +676,7 @@ def read_method_document(path: str) -> bytes:
 
 
 def read_experiment(path: str) -> dict[str, Any]:
-    """OPC(ZIP) を開き、ゲート/プロット/チューブ/補正行列を返す（§4.8）。
+    """OPC(ZIP) を開き、ゲート/プロット/チューブ/補正行列を返す。
 
     返り値は ``reference/experiment_gates.json`` と同じ形（キー名も同じ）に、
     実装で必要な補助キーを足したもの::
@@ -974,9 +692,9 @@ def read_experiment(path: str) -> dict[str, Any]:
          "spillover": {"names","matrix","shared_by"},   # 多数派の代表行列
          "spillover_per_tube": [{"tube","matrix"}]}
 
-    ★頂点はリニアチャネル値（0〜262143）。変換不要でそのまま analysis space（罠 E7）。
+    ★頂点はリニアチャネル値（0〜262143）。変換不要でそのまま analysis space。
     ★補正行列は FCS ``$SPILLOVER`` の転置で格納されているので、返す前に転置して
-      FCS と同じ向き（行=送り出す色素 / 列=受ける検出器）に正規化してある（罠 C5）。
+      FCS と同じ向き（行=送り出す色素 / 列=受ける検出器）に正規化してある。
       格納されたままの向きが要るときは ``matrix_stored`` を見ること。
     """
     parts = list_parts(path)
@@ -987,11 +705,11 @@ def read_experiment(path: str) -> dict[str, Any]:
         raise ValueError(
             f"ExperimentMethodDocument のマジックが {MAGIC!r} ではない: {buf[:16]!r}")
 
-    limit = _model_region_end(buf)
+    limit = model_region_end(buf)
     if limit >= len(buf):
         warnings.append(
             "Undo/Redo 履歴の境界を同定できなかった。全域を生きているモデルとして読んだ")
-    table = _typename_table(buf, limit)
+    table = typename_table(buf, limit)
 
     tubes = _find_tubes(buf, limit)
     spills = _find_spillovers(buf, limit)
@@ -1046,8 +764,8 @@ def read_experiment(path: str) -> dict[str, Any]:
 
     worksheet = _worksheet_name(buf, limit, table)
 
-    # 取込 API（§5.6）が使う代表行列。多数のチューブが共有している行列を採る。
-    # このデータでは単染色7本＋Tube_001 が同一行列を共有し、"All" だけ別（§1.5 / C6）。
+    # 取込 APIが使う代表行列。多数のチューブが共有している行列を採る。
+    # このデータでは単染色7本＋Tube_001 が同一行列を共有し、"All" だけ別。
     consensus: dict[str, Any] | None = None
     if per_tube and channels is not None:
         counts: list[tuple[int, list[str], list[list[float]]]] = []
@@ -1060,7 +778,7 @@ def read_experiment(path: str) -> dict[str, Any]:
             "matrix": counts[0][2],
             "shared_by": counts[0][1],
             "note": ("チューブごとに行列が違う場合がある（このデータでは All だけ別）。"
-                     "サンプル単位で選ばせること（罠 C6）"),
+                     "サンプル単位で選ばせること"),
         }
 
     if not gates:
@@ -1071,9 +789,9 @@ def read_experiment(path: str) -> dict[str, Any]:
         others = [o["tube"] for o in per_tube if o["tube"] not in consensus["shared_by"]]
         warnings.append(
             f"チューブごとに補正行列が異なる。多数派={consensus['shared_by']} / "
-            f"別行列={others}（罠 C6）")
+            f"別行列={others}")
     warnings.append(
-        "FACSuite のゲートは未補正データに対して引かれている（§3.1）。"
+        "FACSuite のゲートは未補正データに対して引かれている。"
         "scatter ゲートはそのまま analysis space に載るが、"
         "蛍光軸のゲートは補正状態の突き合わせが要る")
 
@@ -1103,26 +821,26 @@ def read_experiment(path: str) -> dict[str, Any]:
 
 def _worksheet_name(buf: bytes, limit: int,
                     table: dict[str, tuple[int, int]]) -> str | None:
-    found = _find_type(table, "WorksheetModel")
+    found = find_type(table, "WorksheetModel")
     if found is None:
         return None
     _name, _code, off = found
     p = off + len(_name)
-    got = _read_printable_string(buf, p, limit, min_len=1, max_len=256)
+    got = read_printable_string(buf, p, limit, min_len=1, max_len=256)
     return got[0] if got else None
 
 
 def to_workspace_gates(exp: dict[str, Any],
                        sample_map: dict[str, str]) -> list[dict[str, Any]]:
-    """:func:`read_experiment` の結果をワークスペース JSON の ``gates`` 配列に変換（§6）。
+    """:func:`read_experiment` の結果をワークスペース JSON の ``gates`` 配列に変換。
 
     ``sample_map`` は ``{tube_name: sample_id}``。
 
     - ゲート ID は ``.Experiment`` の GUID をそのまま使う（安定・衝突しない）。
     - ``parent`` は親ポピュレーション名から解決する。ルート（"All Events" 等）は ``None``。
-    - ``space`` は常に ``"analysis"``（頂点はリニアチャネル値のまま。罠 E7）。
+    - ``space`` は常に ``"analysis"``（頂点はリニアチャネル値のまま）。
     - ``comp_key`` は ``None``。FACSuite は未補正データに対してゲートを引いているので、
-      取り込んだ側で現在の補正行列と突き合わせて警告を出すこと（§3.1）。
+      取り込んだ側で現在の補正行列と突き合わせて警告を出すこと。
     """
     by_name = {g["name"]: g for g in exp.get("gates", [])}
     tube_by_id = {t.get("tube_id"): t for t in exp.get("tubes", [])}
@@ -1165,38 +883,3 @@ def to_workspace_gates(exp: dict[str, Any],
                 entry["ymax"] = max(ys)
         out.append(entry)
     return out
-
-
-def _summary(path: str) -> str:
-    """``python -m core.bdexp <path>`` 用の人間向け要約。"""
-    exp = read_experiment(path)
-    lines: list[str] = []
-    lines.append(f"{path}")
-    lines.append(f"  EMD {exp['method_document_bytes']:,} B / "
-                 f"生きているモデル領域 0x0F..{exp['model_region_end']:#x} "
-                 f"({100 * exp['model_region_end'] / exp['method_document_bytes']:.0f}%)")
-    lines.append(f"  worksheet: {exp['worksheet']}")
-    lines.append(f"  gate_hierarchy: {exp['gate_hierarchy']}")
-    for g in exp["gates"]:
-        lines.append(f"  gate {g['name']:<8} {g['type']:<10} "
-                     f"{g['x_param']} x {g['y_param']:<14} "
-                     f"parent={g['parent_population']:<11} "
-                     f"n_vert={len(g['vertices'])} color={g['color']}")
-    for t in exp["tubes"]:
-        lines.append(f"  tube {t['name']:<18} {t['fcs_part']} "
-                     f"spillover={'yes' if t.get('spillover') else 'no'}")
-    for p in exp["plots"]:
-        lines.append(f"  plot {p['type']:<10} {p['x_param']} x {p['y_param']:<16} "
-                     f"src={p['source_population']}")
-    lines.append(f"  spillover: {exp['spillover_channels']}")
-    for w in exp["warnings"]:
-        lines.append(f"  ! {w}")
-    return "\n".join(lines)
-
-
-if __name__ == "__main__":  # pragma: no cover
-    import sys as _sys
-    if len(_sys.argv) != 2:
-        print("usage: python -m core.bdexp <path/to/*.Experiment>")
-        raise SystemExit(2)
-    print(_summary(_sys.argv[1]))

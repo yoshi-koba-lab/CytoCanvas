@@ -1,9 +1,9 @@
-"""シングルトンの注入とセッション状態（ARCHITECTURE §4.4 / §5）。
+"""シングルトンの注入とセッション状態。
 
 - `EventStore` はプロセス内シングルトン（`core.store.get_store()`）。
 - 補正の実装は `core.comp.compensate` に一本化する（store 側の申し送り）。
 - ゲート木・補正メタ・表示変換の既定値など「UI が編集する状態」は
-  `SessionState` が持つ。ワークスペース JSON（§6）と同じ形に落とせるようにしておく。
+  `SessionState` が持つ。ワークスペース JSONと同じ形に落とせるようにしておく。
 
 ★このモジュールに数値計算を書かない。core への委譲と、エラーを
   「原因が分かる HTTP エラー」に翻訳することだけを担当する。
@@ -21,6 +21,7 @@ from fastapi import HTTPException
 
 from core import comp as core_comp
 from core import gating as core_gating
+from core import derived as core_derived
 from core import history as core_history
 from core import transforms as core_transforms
 from core.store import EventStore, RAW_KEY, get_store, set_compensate_fn
@@ -92,6 +93,10 @@ def jsonable(obj: Any) -> Any:
 # ---------------------------------------------------------------------------
 # セッション状態
 # ---------------------------------------------------------------------------
+#: 未染色のサンプルの役割（``CompState.roles``）
+UNSTAINED = "unstained"
+
+
 @dataclass
 class CompState:
     """現在の補正の「メタ情報」。行列そのものは EventStore が持つ。"""
@@ -103,19 +108,33 @@ class CompState:
     notes: str = ""
     provenance: list[list[str]] | None = None
     qc: dict[str, Any] | None = None
-    controls: dict[str, str] = field(default_factory=dict)   # {primary_channel: sample_id}
-    unstained: str | None = None
+    #: 対照としての役割 {sample_id: 測る検出器の名前 | "unstained" | ""（使わない）}
+    roles: dict[str, str] = field(default_factory=dict)
     estimate_params: dict[str, Any] | None = None
 
+    @property
+    def controls(self) -> dict[str, str]:
+        """{検出器: sample_id}（書類の古い形。同じ色が何本もあれば最初の1本）。"""
+        out: dict[str, str] = {}
+        for sid, role in self.roles.items():
+            if role and role != UNSTAINED:
+                out.setdefault(role, sid)
+        return out
+
+    @property
+    def unstained(self) -> str | None:
+        return next((sid for sid, role in self.roles.items() if role == UNSTAINED), None)
+
     def to_workspace(self) -> dict[str, Any]:
-        """§6 の compensation ブロック。"""
+        """compensation ブロック。"""
         return {
             "source": self.source,
             "channels": list(self.channels),
             "matrix": self.matrix,
             "orientation": "row=source,col=detector",
             "provenance": self.provenance,
-            "controls": dict(self.controls),
+            "roles": dict(self.roles),
+            "controls": self.controls,
             "unstained": self.unstained,
             "estimate_params": self.estimate_params,
             "qc": self.qc,
@@ -123,9 +142,62 @@ class CompState:
         }
 
 
+    @classmethod
+    def from_workspace(cls, d: dict[str, Any] | None) -> "CompState":
+        """保存した compensation ブロックから戻す。行列が無ければ無補正。"""
+        d = d or {}
+        names, matrix = list(d.get("channels") or []), d.get("matrix")
+        if matrix is None or not names:
+            return cls(notes=d.get("notes") or "")
+        S = np.asarray(matrix, dtype=np.float64)
+        prov = d.get("provenance")
+        if prov and d.get("undecided"):
+            prov = [list(row) for row in prov]
+            for i, j in d["undecided"]:
+                prov[i][j] = "default"
+        roles = d.get("roles")
+        if roles is None:                   # 古い書類
+            roles = {sid: ch for ch, sid in (d.get("controls") or {}).items() if sid}
+            if d.get("unstained"):
+                roles[d["unstained"]] = UNSTAINED
+        return cls(
+            channels=names, matrix=S.tolist(),
+            source=d.get("source") or "manual", notes=d.get("notes") or "",
+            provenance=prov,
+            qc=jsonable(d.get("qc") or core_comp.validate_matrix(S, names)),
+            roles={str(k): str(v) for k, v in roles.items()},
+            estimate_params=d.get("estimate_params"))
+
+
+@dataclass
+class Group:
+    """サンプルのまとまり。補正を、共通のものと分けて持てる。"""
+
+    id: str
+    name: str
+    samples: list[str] = field(default_factory=list)
+    #: このグループだけの補正。None なら共通の補正を使う
+    comp: CompState | None = None
+    #: 蛍光の列の組が違うので自動で分けたグループの、その列の組
+    panel: list[str] | None = None
+
+    def to_workspace(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "samples": list(self.samples),
+                "panel": self.panel,
+                "compensation": self.comp.to_workspace() if self.comp else None}
+
+    @classmethod
+    def from_workspace(cls, d: dict[str, Any]) -> "Group":
+        comp = d.get("compensation")
+        return cls(id=str(d["id"]), name=str(d.get("name") or ""),
+                   samples=[str(s) for s in d.get("samples") or []],
+                   comp=CompState.from_workspace(comp) if isinstance(comp, dict) else None,
+                   panel=list(d["panel"]) if d.get("panel") else None)
+
+
 @dataclass
 class SessionState:
-    """UI が編集する状態。ワークスペース JSON（§6）に落とせる形で持つ。"""
+    """UI が編集する状態。ワークスペース JSONに落とせる形で持つ。"""
 
     name: str = "untitled"
     gates: dict[str, dict[str, Any]] = field(default_factory=dict)  # 挿入順を保つ
@@ -135,11 +207,23 @@ class SessionState:
     #   （store.channel_targets / set_channel_targets / channel_label）。
     markers: dict[str, str] = field(default_factory=dict)   # 未使用（互換のため残置）
     roles: dict[str, dict[str, Any]] = field(default_factory=dict)    # {sample_id: {...}}
+    #: 共通の補正（グループが自分の補正を持つサンプルには使わない）
     comp: CompState = field(default_factory=CompState)
+    groups: list[Group] = field(default_factory=list)
+    #: 計算で作った列の記録（core/derived.py）
+    derived: list[dict[str, Any]] = field(default_factory=list)
+    #: いま使っていなくても、「戻す・進む」で戻り得るものまで {id: 記録}
+    derived_known: dict[str, dict[str, Any]] = field(default_factory=dict)
     layouts: list[dict[str, Any]] = field(default_factory=list)
+    #: 軸の固定範囲 {$PnN: [lo, hi]}（display space）。channels[].range に載る。
+    ranges: dict[str, list[float]] = field(default_factory=dict)
     ui: dict[str, Any] = field(default_factory=dict)
     workspace_path: str | None = None
+    #: そのワークシートに FCS を埋め込んでいるか（上書き保存で同じ形にする）。
+    workspace_embed: bool | None = None
     created: str | None = None
+    #: 書類が替わるたびに増える（前の書類のために進めていた計算を、見分ける）
+    epoch: int = 0
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     # ---- ゲート -------------------------------------------------------
@@ -152,6 +236,13 @@ class SessionState:
         with self.lock:
             return list(self.gates.values())
 
+    def gates_for(self, sample_id: str) -> list[dict[str, Any]]:
+        """そのサンプルに使う形にしたゲート（グループ・サンプルごとの違いを反映）。"""
+        with self.lock:
+            g = self.group_of(sample_id)
+            return [core_gating.for_sample(x, sample_id, g.id if g else None)
+                    for x in self.gates.values()]
+
     def parents(self) -> dict[str, str]:
         with self.lock:
             return {
@@ -160,15 +251,78 @@ class SessionState:
                 if g.get("parent")
             }
 
+    # ---- グループ -----------------------------------------------------
+    def group_of(self, sample_id: str) -> Group | None:
+        with self.lock:
+            return next((g for g in self.groups if sample_id in g.samples), None)
+
+    def group(self, group_id: str) -> Group:
+        with self.lock:
+            for g in self.groups:
+                if g.id == group_id:
+                    return g
+        raise not_found("GROUP_NOT_FOUND", f"グループ {group_id!r} は存在しない。",
+                        known=[g.id for g in self.groups])
+
+    def comp_of(self, sample_id: str) -> CompState:
+        """そのサンプルに使う補正（グループのもの、無ければ共通）。"""
+        g = self.group_of(sample_id)
+        return g.comp if g is not None and g.comp is not None else self.comp
+
+    def load_groups(self, docs: Iterable[dict[str, Any]]) -> None:
+        with self.lock:
+            self.groups = [Group.from_workspace(d) for d in docs]
+
+    def apply_groups(self, store: EventStore) -> str:
+        """グループごとの補正を store に渡す。新しい comp_key を返す。"""
+        own: dict[str, str] = {}
+        with self.lock:
+            for g in self.groups:
+                if g.comp is None:
+                    continue
+                g.comp.comp_key = store.add_matrix(g.comp.matrix, g.comp.channels)
+                own.update((sid, g.comp.comp_key) for sid in g.samples)
+            # 所属が変わると、グループごとの違いを持つゲートの中身が変わる
+            stale = [gid for gid, x in self.gates.items() if core_gating.depends_on_group(x)]
+            if stale:
+                sync_gate_parents(store, self)
+                for m in store.list():
+                    for gid in stale:
+                        store.invalidate_masks(m.sample_id, gid)
+        return store.set_own_compensation(own)
+
+    # ---- 計算で作った列 -------------------------------------------------
+    def set_derived(self, store: EventStore, records: Iterable[dict[str, Any]]) -> bool:
+        """記録を差し替えて、開いているサンプルの列に反映する。列が変わったら True。"""
+        with self.lock:
+            self.derived = list(records)
+            self.derived_known.update({r["id"]: r for r in self.derived})
+            return core_derived.attach(store, self.derived)
+
+    def forget_derived(self, sample_id: str) -> None:
+        """閉じたサンプルの列を忘れる。"""
+        with self.lock:
+            kept = core_derived.without_sample(self.derived_known.values(), sample_id)
+            self.derived_known = {r["id"]: r for r in kept}
+            self.derived = [self.derived_known[r["id"]] for r in self.derived
+                            if r["id"] in self.derived_known]
+
     def reset(self) -> None:
+        self.epoch += 1
+        self.derived.clear()
+        self.derived_known.clear()
+        self.groups.clear()
         self.gates.clear()
         self.displays.clear()
         self.markers.clear()
         self.roles.clear()
         self.layouts.clear()
+        self.ranges.clear()
         self.ui.clear()
         self.comp = CompState()
         self.workspace_path = None
+        self.workspace_embed = None
+        self.created = None
         self.name = "untitled"
 
 
@@ -203,7 +357,7 @@ def get_history() -> core_history.History:
     """プロセス内シングルトンの履歴（上限 ``core.history.MAX_HISTORY`` = 5）。
 
     履歴が持つのはゲート / 補正行列 / ターゲット名を JSON にした**テキスト**だけ。
-    EventStore のイベント配列への参照は1つも入らない（§メモリ要件）。
+    EventStore のイベント配列への参照は1つも入らない。
 
     ★生成は二重チェックロック（同時に来た2本が別々の History を作ると、
       負けた方に積んだ undo が消える）。_HISTORY_LOCK の中では state.lock を
@@ -243,7 +397,10 @@ def discard_change() -> None:
 
 def clear_history() -> int:
     """履歴を捨てる（セッションを開く / リセットしたとき）。"""
-    return get_history().clear()
+    state = get_state()
+    with state.lock:
+        state.derived_known = {r["id"]: r for r in state.derived}
+        return get_history().clear()
 
 
 # ---------------------------------------------------------------------------
@@ -267,8 +424,6 @@ def resolve_comp_key(store: EventStore, comp_key: str | None) -> str:
     if comp_key is None:
         return store.comp_key
     key = str(comp_key)
-    if key == RAW_KEY:
-        return key
     try:
         store.compensation(key)
     except KeyError:
@@ -323,12 +478,13 @@ def compute_masks(store: EventStore, state: SessionState, sample_id: str,
     force:
         キャッシュを無視して全ゲートを計算し直す。
     """
-    gates = state.gate_list()
+    gates = state.gates_for(sample_id)
     if not gates:
         return {}
     sync_gate_parents(store, state)
+    names = frozenset(store.channel_names(sample_id))
     applicable = [str(g["id"]) for g in gates
-                  if core_gating.gate_applies_to(g, sample_id)]
+                  if core_gating.gate_applies_to(g, sample_id, names)]
     if want is None:
         wanted = applicable
     else:
@@ -382,12 +538,31 @@ def mask_for(store: EventStore, state: SessionState, sample_id: str,
     masks = compute_masks(store, state, sample_id, comp_key, want=[gate_id])
     m = masks.get(gate_id)
     if m is None:
-        raise bad_request(
-            "GATE_NOT_APPLICABLE",
-            f"ゲート {gate_id!r} は sample {sample_id!r} に適用されない"
-            "（applies_to から外れているか、祖先が適用外）。",
-        )
+        raise bad_request("GATE_NOT_APPLICABLE",
+                          _why_not_applicable(store, state, sample_id, gate_id))
     return m
+
+
+def _why_not_applicable(store: EventStore, state: SessionState, sample_id: str,
+                        gate_id: str) -> str:
+    """このサンプルにこのゲートを当てられない理由（上のゲートが原因のこともある）。"""
+    names = frozenset(store.channel_names(sample_id))
+    gates = {str(g["id"]): g for g in state.gates_for(sample_id)}
+    todo, seen = [gate_id], set()
+    while todo:
+        gid = todo.pop()
+        g = gates.get(gid)
+        if g is None or gid in seen:
+            continue
+        seen.add(gid)
+        name = g.get("name") or gid
+        lost = core_gating.missing_channels(g, names)
+        if lost:
+            return f"このサンプルには {'・'.join(lost)} が無いので、「{name}」を当てられません。"
+        if not core_gating.gate_applies_to(g, sample_id):
+            return f"「{name}」は、ほかのサンプル用のゲートです。"
+        todo += core_gating._gate_deps(g)      # noqa: SLF001 — 親と、boolean の材料
+    return "このサンプルには、このゲートを当てられません。"
 
 
 def gate_counts(store: EventStore, state: SessionState, sample_id: str,
@@ -425,18 +600,14 @@ def gate_counts(store: EventStore, state: SessionState, sample_id: str,
 
 def comp_key_warnings(store: EventStore, state: SessionState,
                       comp_key: str, sample_id: str | None = None) -> list[dict[str, Any]]:
-    """§3.1 の COMP_KEY_MISMATCH 警告。"""
-    fl: set[str] | None = None
-    sid = sample_id
-    if sid is None:
-        samples = store.list()
-        sid = samples[0].sample_id if samples else None
-    if sid is not None:
-        try:
-            fl = set(store.fluor_names(sid))
-        except KeyError:
-            fl = None
-    return core_gating.check_comp_keys(state.gate_list(), comp_key, fl)
+    """COMP_KEY_MISMATCH 警告。"""
+    fl: set[str] = set()
+    for m in store.list():
+        if sample_id is None or m.sample_id == sample_id:
+            fl.update(m.fluor_names)
+    gates = state.gate_list() if sample_id is None else state.gates_for(sample_id)
+    return core_gating.check_comp_keys(gates, comp_key, fl or None,
+                                       in_use=store.keys_in(comp_key))
 
 
 # ---------------------------------------------------------------------------
@@ -447,8 +618,7 @@ def display_spec_for(store: EventStore, state: SessionState, sample_id: str,
                      override: dict[str, Any] | None = None) -> dict[str, Any]:
     """使用する display spec を決める。
 
-    優先順: リクエストの override > セッションの既定（/api/transform/suggest の apply）
-            > その場で suggest_display
+    優先順: リクエストの override > 画面で決めた軸 > そのサンプルの既定の軸（core/axes.py）
     """
     if override:
         return dict(override)
@@ -458,6 +628,9 @@ def display_spec_for(store: EventStore, state: SessionState, sample_id: str,
     ch = next((c for c in meta.channels if c.name == ch_name), None)
     if ch is None:
         require_channel(store, sample_id, ch_name)  # 例外を投げる
+    axis = meta.axes.get(ch_name)
+    if axis:
+        return dict(axis)
     col = store.column(sample_id, ch_name, comp_key)
     sug = core_transforms.suggest_display(ch, col, text=meta.keywords)
     return core_transforms.display_spec(sug)
@@ -467,7 +640,7 @@ def build_display(spec: dict[str, Any], data: np.ndarray | None = None,
                   lut: bool = True) -> Any:
     """display spec → 変換オブジェクト。
 
-    描画用途では必ず LUT で包む（罠 T5: 固定レンジ LUT を作らない）。
+    描画用途では必ず LUT で包む（固定レンジ LUT を作らない）。
     """
     try:
         if lut and data is not None:
@@ -542,7 +715,7 @@ def channel_columns(store: EventStore, sample_id: str, names: Iterable[str],
 
 __all__ = [
     "ApiError", "bad_request", "not_found", "conflict", "jsonable",
-    "CompState", "SessionState", "get_state", "get_store", "EventStore", "RAW_KEY",
+    "CompState", "UNSTAINED", "Group", "SessionState", "get_state", "get_store", "EventStore", "RAW_KEY",
     "get_history", "record_change", "discard_change", "clear_history",
     "require_sample", "require_channel", "resolve_comp_key", "fluor_names",
     "compute_masks", "mask_for", "gate_counts", "comp_key_warnings",

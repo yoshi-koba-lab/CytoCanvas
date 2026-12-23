@@ -1,73 +1,99 @@
 /**
- * 補正行列（§5.5）。このアプリの中心。
+ * 補正行列と、それがどのサンプルに掛かっているか。
  *
- * ★comp_key が変わると analysis space が変わる = ゲートは正当に動く（§3.1）。
- *   ゲート側は引いた時点の comp_key を持っているので、ここが変わったら
- *   GateTree が警告を出せるように comp_key を state に置く。
- * ★行列の採否は cond ではなく **残差** で判定する（§8.2 C16）。
+ * ★行列は「共通」に1つと、分けたグループに1つずつ。ここに読み込んであるのは
+ *   そのうちの1つ（`scope`）で、サンプルごとの状態は `applied` を見る。
+ * ★comp_key が変わると値そのものが変わるので、ゲートの中の細胞も変わる。
  */
 import { create } from "zustand";
 import api, { APIError } from "../api/client.ts";
 import type {
-  CompEstimateRequest,
-  CompEstimateResponse,
+  CompPutRequest,
+  CompPutResponse,
   CompQC,
-  CompResidualsRequest,
-  CompResidualsResponse,
   CompSource,
+  GroupSpec,
+  GroupsPayload,
   Provenance,
+  SampleGroup,
 } from "../api/types.ts";
+import { dependsOnGroup } from "../lib/gates.ts";
+import { refreshGateCountsIfStale } from "./gateCounts.ts";
 import { useGateStore } from "./gates.ts";
-import { useSessionStore } from "./session.ts";
 import { useUIStore } from "./ui.ts";
 
+export const RAW = "raw";
+
 interface CompState {
+  /** 読み込んである行列を使う範囲。グループの id、共通なら null。 */
+  scope: string | null;
   channels: string[];
   matrix: number[][];
   provenance: Provenance[][] | null;
   source: CompSource;
   notes: string;
-  compKey: string | null;
   qc: CompQC | null;
-  estimate: CompEstimateResponse | null;
-  residuals: CompResidualsResponse | null;
+  /** 対照としての役割（lib/controls.ts の Role）。適用したときのもの。 */
+  roles: Record<string, string>;
+
+  /** 要求に付ける鍵（グループごとの割り当ても含めた、いまの補正全体）。 */
+  compKey: string | null;
+  commonKey: string | null;
+  groups: SampleGroup[];
+  /** {sample_id: 掛かっている行列の鍵。掛かっていなければ "raw"}。 */
+  applied: Record<string, string>;
   busy: boolean;
 
-  load: () => Promise<void>;
-  setEntry: (i: number, j: number, v: number) => void;
-  setMatrix: (channels: string[], matrix: number[][], source: CompSource) => void;
-  setNotes: (s: string) => void;
-  apply: () => Promise<string | null>;
-  validate: () => Promise<CompQC | null>;
-  runEstimate: (req: CompEstimateRequest) => Promise<CompEstimateResponse | null>;
-  runResiduals: (req: CompResidualsRequest) => Promise<CompResidualsResponse | null>;
-  /** 無補正に戻す（comp_key='raw'）。 */
-  clear: () => Promise<void>;
+  /** 行列を読み込む。分けていないグループを渡したら、共通のものになる。 */
+  load: (scope?: string | null) => Promise<void>;
+  /** 応答に付いてきた「どのサンプルに何が掛かっているか」を取り込む。 */
+  takeGroups: (p: GroupsPayload | null | undefined) => void;
+  /** グループを差し替える（元に戻せる1段）。 */
+  setGroups: (groups: GroupSpec[], label: string) => Promise<boolean>;
 }
 
+let loads = 0;
+
+/** 補正を分けているグループなら、その id。共通の補正を使うなら null。 */
+export const ownScope = (groups: readonly SampleGroup[], id: string | null): string | null =>
+  groups.some((g) => g.id === id && g.own_comp) ? id : null;
+
 export const useCompStore = create<CompState>()((set, get) => ({
+  scope: null,
   channels: [],
   matrix: [],
   provenance: null,
   source: "none",
   notes: "",
-  compKey: null,
   qc: null,
-  estimate: null,
-  residuals: null,
+  roles: {},
+  compKey: null,
+  commonKey: null,
+  groups: [],
+  applied: {},
   busy: false,
 
-  load: async () => {
+  load: async (scope = get().scope) => {
+    const mine = ++loads;
+    let want = scope;
     try {
-      const res = await api.comp.get();
+      const res = await api.comp.get(want).catch((e: unknown) => {
+        // グループが無くなった・補正を分けなくなった（元に戻した後など）
+        if (!want || !(e instanceof APIError) || (e.status !== 400 && e.status !== 404)) throw e;
+        want = null;
+        return api.comp.get(null);
+      });
+      if (mine !== loads) return;
+      get().takeGroups(res);
       set({
+        scope: want,
         channels: res.channels ?? [],
         matrix: res.matrix ?? [],
         provenance: res.provenance ?? null,
         source: res.source ?? "none",
         notes: res.notes ?? "",
-        compKey: res.comp_key ?? null,
         qc: res.qc ?? null,
+        roles: res.roles ?? {},
       });
     } catch (e) {
       const err = useUIStore.getState().pushError(e, "補正行列の取得");
@@ -75,99 +101,28 @@ export const useCompStore = create<CompState>()((set, get) => ({
     }
   },
 
-  setEntry: (i, j, v) =>
-    set((s) => {
-      const m = s.matrix.map((row) => row.slice());
-      if (m[i] && j < m[i].length) m[i][j] = v;
-      return { matrix: m, source: "manual" };
-    }),
+  takeGroups: (p) => {
+    if (!p) return;
+    const next: Partial<CompState> = {};
+    if (p.comp_key !== undefined) next.compKey = p.comp_key;
+    if (p.common_key !== undefined) next.commonKey = p.common_key;
+    if (p.groups) next.groups = p.groups;
+    if (p.applied) next.applied = p.applied;
+    set(next);
+  },
 
-  setMatrix: (channels, matrix, source) => set({ channels, matrix, source }),
-  setNotes: (notes) => set({ notes }),
-
-  apply: async () => {
-    const { channels, matrix, source, notes } = get();
-    if (!channels.length || !matrix.length) {
-      useUIStore.getState().push("warning", "適用する行列がありません。");
-      return null;
-    }
+  setGroups: async (groups, label) => {
     set({ busy: true });
     try {
-      const res = await api.comp.put({ channels, matrix, source, notes });
-      set({ compKey: res.comp_key, qc: res.qc });
-      const ui = useUIStore.getState();
-      ui.push(
-        "info",
-        `補正を適用しました（comp_key=${res.comp_key.slice(0, 8)}、マスク破棄 ${res.invalidated_masks} 件）`,
-      );
-      for (const w of res.qc?.warnings ?? []) {
-        ui.push("warning", `補正QC ${w.code} ${w.ch ?? ""} ${w.detail ?? ""}`);
-      }
-      return res.comp_key;
+      const res = await api.groups.put({ groups, label });
+      get().takeGroups(res);
+      // 無くなったグループだけのゲートは、サーバが書き直している
+      if (useGateStore.getState().gates.some(dependsOnGroup)) await useGateStore.getState().load();
+      refreshGateCountsIfStale();
+      return true;
     } catch (e) {
-      useUIStore.getState().pushError(e, "補正行列の適用");
-      return null;
-    } finally {
-      set({ busy: false });
-    }
-  },
-
-  validate: async () => {
-    const { channels, matrix } = get();
-    try {
-      const qc = await api.comp.validate({ channels, matrix });
-      set({ qc });
-      return qc;
-    } catch (e) {
-      useUIStore.getState().pushError(e, "補正行列の検証");
-      return null;
-    }
-  },
-
-  runEstimate: async (req) => {
-    set({ busy: true });
-    try {
-      const res = await api.comp.estimate(req);
-      set({
-        estimate: res,
-        channels: res.channels,
-        matrix: res.matrix,
-        provenance: res.provenance,
-        qc: res.qc,
-        source: req.merge_with === "none" ? "measured" : "merged",
-      });
-      return res;
-    } catch (e) {
-      useUIStore.getState().pushError(e, "単染色からの再計算");
-      return null;
-    } finally {
-      set({ busy: false });
-    }
-  },
-
-  runResiduals: async (req) => {
-    try {
-      const res = await api.comp.residuals(req);
-      set({ residuals: res });
-      return res;
-    } catch (e) {
-      useUIStore.getState().pushError(e, "残差スピルオーバーの計算");
-      return null;
-    }
-  },
-
-  clear: async () => {
-    set({ busy: true });
-    try {
-      const res = await api.comp.put({
-        channels: get().channels,
-        matrix: null, // ★null = 無補正（comp_key='raw'）
-        source: "none",
-        notes: "",
-      });
-      set({ compKey: res.comp_key, qc: res.qc, source: "none" });
-    } catch (e) {
-      useUIStore.getState().pushError(e, "無補正への切り替え");
+      useUIStore.getState().pushError(e, "グループの変更");
+      return false;
     } finally {
       set({ busy: false });
     }
@@ -175,11 +130,63 @@ export const useCompStore = create<CompState>()((set, get) => ({
 }));
 
 // ---------------------------------------------------------------------------
-// ★ドラッグ補正モード（プロットの上で直接シアーして係数を合わせる）
-//
-// ゲート作図と**排他**にする。ON の間はプロット上のドラッグが補正操作になり、
-// GateLayer は入力を一切拾わない（GateLayer.tsx の window capture が
-// このストアを見て降りる）。どちらのモードかはツールパレットに出す。
+// サンプルから見た補正
+// ---------------------------------------------------------------------------
+export function groupOf(
+  groups: readonly SampleGroup[],
+  sampleId: string | null | undefined,
+): SampleGroup | null {
+  return groups.find((g) => !!sampleId && g.samples.includes(sampleId)) ?? null;
+}
+
+/** そのサンプルに使うと決めた行列の鍵（列が足りず掛かっていないこともある）。 */
+export function chosenKey(s: CompState, sampleId: string | null | undefined): string | null {
+  const g = groupOf(s.groups, sampleId);
+  return g?.own_comp ? g.comp_key : s.commonKey;
+}
+
+/** そのサンプルに補正が掛かっているか。 */
+export function isCompensated(s: CompState, sampleId: string | null | undefined): boolean {
+  return !!sampleId && (s.applied[sampleId] ?? RAW) !== RAW;
+}
+
+/** いま使われている行列の鍵（共通 + グループごと）。 */
+export function keysInUse(s: CompState): Set<string | null> {
+  return new Set([s.commonKey, ...s.groups.filter((g) => g.own_comp).map((g) => g.comp_key)]);
+}
+
+// ---------------------------------------------------------------------------
+// 適用
+// ---------------------------------------------------------------------------
+
+/**
+ * 行列を差し替える。通ったら、読み込んである行列もそれに揃える。
+ * ★行列は全体を差し替えるので、`expected_comp_key` を付けて「この行列を見て
+ *   決めた」ことを伝える。その間に変わっていたら 409 で断られる。
+ */
+export async function putMatrix(req: CompPutRequest): Promise<CompPutResponse> {
+  const res = await api.comp.put(req);
+  const st = useCompStore.getState();
+  st.takeGroups(res);
+  loads += 1; // 行き違いで古い行列が後から届いても、上書きさせない
+  const none = req.matrix == null;
+  useCompStore.setState({
+    scope: req.group ?? null,
+    channels: none ? [] : [...(req.channels ?? [])],
+    matrix: none ? [] : (req.matrix ?? []).map((r) => [...r]),
+    provenance: none ? null : (req.provenance ?? null),
+    source: none ? "none" : req.source,
+    notes: req.notes ?? "",
+    qc: res.qc ?? null,
+    ...(req.roles ? { roles: req.roles } : {}),
+  });
+  refreshGateCountsIfStale();
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// プロットの上のドラッグで合わせる
+// ★ゲート作図とは排他。ON の間、GateLayer は入力を一切拾わない。
 // ---------------------------------------------------------------------------
 interface CompDragModeState {
   enabled: boolean;
@@ -197,13 +204,10 @@ export const useCompDragMode = create<CompDragModeState>()((set) => ({
 export const DRAG_NOTE_PREFIX = "ドラッグ補正:";
 
 /**
- * 出所が引き継げないときの既定。
- *
- * ★非対角は **"default"**（＝実験者が決めていない）にする。"manual" にすると
- *   無補正から作った 12×12 の 0 が 131 個ぜんぶ「手入力」になり、
- *   **本当に手で合わせた1個が埋もれる**（要件6が死ぬ）。
+ * 出所の記録が無い行列の、出所の既定。
+ * ★手で決めていないマスは "default" にする（本当に手で合わせたマスが埋もれないように）。
  */
-function defaultProvenance(n: number, source: CompSource): Provenance[][] {
+export function defaultProvenance(n: number, source: CompSource): Provenance[][] {
   const off: Provenance =
     source === "file_spillover" ? "file" : source === "measured" ? "measured" : "default";
   return Array.from({ length: n }, (_, i) =>
@@ -212,9 +216,11 @@ function defaultProvenance(n: number, source: CompSource): Provenance[][] {
 }
 
 export interface CompDragCommit {
-  /** 行列のチャネル順（/api/comp/drag-source が返した、comp_key と一致するもの）。 */
+  /** この行列を使う範囲（/api/comp/drag-source が返したもの）。 */
+  group?: string | null;
+  /** 行列のチャネル順（同上）。 */
   channels: string[];
-  /** 起点の行列（同上）。comp_key='raw' のときは単位行列が来る。 */
+  /** 起点の行列（同上）。無補正のときは単位行列が来る。 */
   baseMatrix: number[][];
   /** 送り出す色素の行 / 受ける検出器の列。 */
   row: number;
@@ -226,123 +232,59 @@ export interface CompDragCommit {
 }
 
 /**
- * ★ドラッグで決めた1エントリを **出所「手入力」** として適用する（§5.5 PUT /api/comp）。
- *
- * - 他のエントリと provenance は触らない（行単位の置換は禁止。§8.2-C17）。
- * - `source` は `manual`。行列エディタ（CompView）はセルの出所を色で分けているので、
- *   ドラッグで合わせたセルが後から**論文で問われても**判別できる。
- * - PUT は backend の `_apply_matrix` が履歴に1段積むので **Undo で戻せる**。
- * - comp_key が変わる = analysis space が変わる（§3.1）ので、ゲートを数え直す。
+ * ドラッグで決めた1マスを、出所「手入力」として適用する。
+ * ★ほかのマスと、その出所は触らない。
  */
-export async function applyCompDragEntry(
-  c: CompDragCommit,
-): Promise<string | null> {
-  const st = useCompStore.getState();
+export async function applyCompDragEntry(c: CompDragCommit): Promise<string | null> {
   const ui = useUIStore.getState();
+  const group = c.group ?? null;
   const n = c.channels.length;
-  if (!n || c.row < 0 || c.col < 0 || c.row >= n || c.col >= n) {
-    ui.push("warning", "ドラッグ補正の対象エントリが決まりません。");
-    return null;
-  }
+  if (!n || c.row < 0 || c.col < 0 || c.row >= n || c.col >= n) return null;
+  // 出所とメモを引き継ぐために、触る行列を読み込んでおく
+  if (useCompStore.getState().scope !== group) await useCompStore.getState().load(group);
+  const st = useCompStore.getState();
 
   const matrix = c.baseMatrix.map((r) => [...r]);
-  matrix[c.row][c.col] = c.value;
+  matrix[c.row]![c.col] = c.value;
 
-  // 既存の provenance は **チャネル順が一致するときだけ**引き継ぐ。
-  const keep =
-    st.provenance &&
-    st.provenance.length === n &&
-    st.channels.length === n &&
-    st.channels.every((v, i) => v === c.channels[i]);
-  const prov: Provenance[][] = keep
-    ? st.provenance!.map((r) => [...r])
-    : defaultProvenance(n, keep ? st.source : "manual");
-  prov[c.row][c.col] = "manual";
+  // 出所は、チャネルの並びが同じときだけ引き継ぐ
+  const same = st.channels.length === n && st.channels.every((v, i) => v === c.channels[i]);
+  const prov: Provenance[][] =
+    same && st.provenance?.length === n
+      ? st.provenance.map((r) => [...r])
+      : defaultProvenance(n, same ? st.source : "none");
+  prov[c.row]![c.col] = "manual";
 
-  const from = c.channels[c.row];
-  const to = c.channels[c.col];
-  /**
-   * ★捨てるのは **同じ (送り出す色素 → 受ける検出器) の組** の行だけ。
-   *   以前は DRAG_NOTE_PREFIX で始まる行を全部捨てていたので、A→B を合わせた
-   *   あとに C→D を合わせると **A→B を動かした記録が消えた**。行列と
-   *   provenance には両方残るのに、「なぜそのセルを手で動かしたか」の1行だけが
-   *   落ちる ＝ 論文で問われる情報がここだけ欠ける。
-   * ★目印に `=` まで入れるのは、名前が前方一致するチャネル（"PE-A" と "PE-A2"）
-   *   の行を巻き添えで消さないため。
-   */
+  const from = c.channels[c.row]!;
+  const to = c.channels[c.col]!;
+  // ★置き換えるのは同じ組の行だけ。ほかの組を手で合わせた記録は残す。
+  //   （目印に "=" まで入れるのは "PE-A" と "PE-A2" を取り違えないため）
   const marker = `${DRAG_NOTE_PREFIX} ${from} → ${to} =`;
-  const line =
-    `${marker} ${c.value.toFixed(4)}` +
-    `（前 ${c.before.toFixed(4)}／プロット上のドラッグ・出所=手入力）`;
   const notes = [
     ...st.notes.split("\n").filter((l) => l.trim() && !l.startsWith(marker)),
-    line,
+    `${marker} ${c.value.toFixed(4)}（前 ${c.before.toFixed(4)}／手入力）`,
   ].join("\n");
-  /** 手で決めたセルの総数（1回ぶんではなく、いま行列が抱えている数）。 */
-  const nManual = prov.reduce(
-    (a, row) => a + row.filter((p) => p === "manual").length,
-    0,
-  );
 
   useCompStore.setState({ busy: true });
   try {
-    const res = await api.comp.put({
+    const res = await putMatrix({
       channels: c.channels,
       matrix,
       source: "manual",
       notes,
       provenance: prov,
-      // ★残差は行列を手で動かした時点で古くなる。持ち越さない（§8.2-C16）。
-      qc: null,
-      // ★この行列は st を土台に1マスだけ変えたもの。土台が古ければ
-      //   適用してはいけない（前の補正が黙って巻き戻る）。サーバが 409 で弾く。
+      qc: null, // 前の行列で測った残差は、もう当てはまらない
+      group,
       expected_comp_key: st.compKey,
     });
-    useCompStore.setState({
-      channels: [...c.channels],
-      matrix,
-      provenance: prov,
-      source: "manual",
-      notes,
-      compKey: res.comp_key,
-      qc: res.qc,
-      residuals: null,
-    });
-    ui.push(
-      "info",
-      // ★「いま何をしたか」を先に、「行列が抱えている手入力の総数」を後に出す。
-      //   ドラッグは何組でも積み重なるので、1組しか無いように読めてはいけない。
-      `${from} → ${to} を ${c.value.toFixed(4)} に更新しました` +
-        `（出所=手入力、comp_key=${res.comp_key.slice(0, 8)}、マスク破棄 ${
-          res.invalidated_masks
-        } 件` +
-        (nManual > 1 ? `／手入力のセルは計 ${nManual} 個` : "") +
-        `）。残差は「残差を測る」で測り直してください。`,
-    );
-    for (const w of res.qc?.warnings ?? []) {
-      ui.push("warning", `補正QC ${w.code} ${w.ch ?? ""} ${w.detail ?? ""}`);
-    }
-    const gs = useGateStore.getState();
-    if (gs.gates.length) {
-      void gs.recompute(
-        useSessionStore.getState().samples.map((s) => s.sample_id),
-        res.comp_key,
-      );
-    }
+    ui.push("info", `${from} → ${to}: ${c.before.toFixed(4)} → ${c.value.toFixed(4)}`);
     return res.comp_key;
   } catch (e) {
-    // ★409 = 土台にした行列が古い（この要求を通すと前の補正が巻き戻る）。
-    //   サーバが弾いてくれたので、何が起きたかを日本語で出して読み直す。
     if (e instanceof APIError && e.status === 409) {
-      ui.push(
-        "warning",
-        `${from} → ${to} の補正は適用しませんでした。` +
-          "この操作の途中で補正行列が別の場所から変わったため、" +
-          "そのまま適用すると直前の補正が巻き戻ります。最新の状態を読み直したので、もう一度ドラッグしてください。",
-      );
-      await useCompStore.getState().load();
+      ui.push("warning", "その間に補正が変わったので、適用しませんでした。もう一度合わせてください。");
+      await useCompStore.getState().load(group);
     } else {
-      ui.pushError(e, "ドラッグ補正の適用");
+      ui.pushError(e, "補正の適用");
     }
     return null;
   } finally {

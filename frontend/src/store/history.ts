@@ -13,7 +13,7 @@
  *            を呼ぶ。redo() はその逆（future の先頭）。
  *   ⇒ 「最後にやったこと」が種類を問わず1回で戻る。
  *
- * ★メモリ方針（ユーザの要望）:
+ * ★メモリ方針:
  *   - ログの1段は **{kind, label, at, seq} だけ**。文字列と数値しか持たない。
  *   - **イベントデータ（EventStore の float 配列。1データセットで 6.8MB、
  *     大きい FCS なら数百MB）への参照を絶対に入れない**。参照を持つと GC されず
@@ -35,7 +35,7 @@
  *   なので、混ぜて5段だった頃と比べても増えるのは 1KB 未満）。
  *
  * ★サーバ側の契約（backend/api/history.py）:
- *   - GET  /api/history        … can_undo / can_redo / past[] / future[] / limit / approx_bytes
+ *   - GET  /api/history        … can_undo / can_redo / past[] / future[] / limit
  *   - POST /api/history/undo   … 戻せるものが無ければ **400 NOTHING_TO_UNDO**
  *   - POST /api/history/redo   … 同 NOTHING_TO_REDO
  *   400 は「エラー」ではなく「ログとサーバの段がずれた」なので、赤帯を出さずに
@@ -55,7 +55,6 @@
  *   kind="server" の段は**積まない**（＝戻せない段をユーザに見せない）。
  *   レイアウトの「戻す/進む」だけがそのまま使える。
  */
-import { useMemo } from "react";
 import { create } from "zustand";
 import api, {
   APIError,
@@ -69,9 +68,10 @@ import {
   setLayoutOpListener,
   useLayoutStore,
 } from "./layout.ts";
-import type { LayoutSnapshot } from "./layout.ts";
 import { useGateStore } from "./gates.ts";
 import { useCompStore } from "./comp.ts";
+import { reloadDerived } from "./derived.ts";
+import { forgetGateCounts, refreshGateCountsIfStale } from "./gateCounts.ts";
 import { useLabelStore } from "./labels.ts";
 import { useUIStore } from "./ui.ts";
 
@@ -100,56 +100,8 @@ export interface HistoryEntry {
   /** 「ゲート追加 P3」のような日本語1行。tooltip にそのまま出す。 */
   label: string;
   at: number;
-}
-
-// ---------------------------------------------------------------------------
-// メモリ量の見積り
-// ---------------------------------------------------------------------------
-
-/** JS オブジェクト1個ぶんの実装オーバーヘッド（控えめな見積り）。 */
-const OBJ_OVERHEAD = 64;
-
-function jsonBytes(v: unknown): number {
-  let s: string;
-  try {
-    s = JSON.stringify(v) ?? "";
-  } catch {
-    return 0;
-  }
-  if (typeof TextEncoder !== "undefined") {
-    try {
-      return new TextEncoder().encode(s).length;
-    } catch {
-      /* fallthrough */
-    }
-  }
-  return s.length;
-}
-
-/**
- * 履歴がいま抱えているおよそのバイト数。
- * ★「イベントデータを持っていない」ことをユーザに見せるための数字なので、
- *   ログの段 + レイアウトのスナップショット + サーバ側の申告値だけを足す。
- */
-export function approxHistoryBytes(
-  entries: HistoryEntry[],
-  snapshots: LayoutSnapshot[],
-  serverBytes = 0,
-): number {
-  let n = 0;
-  for (const e of entries) n += jsonBytes(e) + OBJ_OVERHEAD;
-  for (const s of snapshots) {
-    n += jsonBytes(s) + OBJ_OVERHEAD * (1 + (s.tiles?.length ?? 0));
-  }
-  return n + Math.max(0, serverBytes);
-}
-
-/** 「1.4KB」のような短い表示。topbar に出す。 */
-export function formatBytes(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0B";
-  if (n < 1024) return `${Math.round(n)}B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+  /** すぐ前の段とひとまとまり。1回で一緒に戻し、一緒にやり直す。 */
+  joined?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +161,7 @@ function gateLabel(m: DocMutation): string {
 }
 
 export function labelOfMutation(m: DocMutation): string {
+  if (m.label) return m.label;
   switch (m.kind) {
     case "gate-add":
       return `ゲート追加 ${gateLabel(m)}`.trim();
@@ -216,12 +169,14 @@ export function labelOfMutation(m: DocMutation): string {
       return `ゲート変更 ${gateLabel(m)}`.trim();
     case "gate-remove":
       return `ゲート削除 ${gateLabel(m)}`.trim();
-    case "comp": {
-      const n = typeof m.name === "string" ? m.name.trim() : "";
-      return n ? `補正行列の変更（${n}）` : "補正行列の変更";
-    }
+    case "comp":
+      return m.name?.trim() || "補正行列の変更";
+    case "groups":
+      return m.name?.trim() || "グループの変更";
     case "labels":
       return "ターゲット名の変更";
+    case "import":
+      return "ゲートの取り込み";
     default:
       return "変更";
   }
@@ -237,8 +192,6 @@ export interface HistoryState {
   future: HistoryEntry[];
   /** サーバ側履歴が使えるか。null = 未確認。 */
   serverSupported: boolean | null;
-  /** サーバ側履歴が申告してきたバイト数（表示用）。 */
-  serverBytes: number;
   /**
    * サーバ側 undo/redo の往復中。ボタンを無効化して待っていることを見せる用。
    * ★取りこぼし防止は busy ではなく enqueue()（直列化キュー）が担う。
@@ -246,6 +199,8 @@ export interface HistoryState {
   busy: boolean;
 
   record: (kind: HistoryKind, label: string) => void;
+  /** 最後の段を、その前の段とひとまとまりにする。 */
+  join: (label: string) => void;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
   /** GET /api/history でサーバ側履歴の有無を確かめる。 */
@@ -374,28 +329,16 @@ function isUnsupported(e: unknown): boolean {
   return e.kind === "http" && (e.status === 404 || e.status === 405 || e.status === 501);
 }
 
-function num(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) ? v : null;
-}
-
 /**
- * undo/redo のあとのゲート件数の取り扱い。
- *
- * ★サーバは戻した結果の件数を `counts` で返してくる（backend/api/history.py）。
- *   これを使えば「古い件数が表示に残る」のを **追加の通信もメモリも無しで**防げる。
- * ★`recount:"deferred"` は「補正が変わってマスクを全部捨てた」の合図。
- *   ここで全サンプルを数え直すと補正済み配列（1本 6.8MB〜数百MB）を全部抱えるので、
- *   **手元の件数を捨てる**だけにする（GateTree は「—」を出す）。実際の数え直しは
- *   compKey の変化で走る /api/stats・/api/plot に任せる。
+ * undo/redo のあとのゲート件数。サーバは、戻した結果の件数を `counts` で返してくる
+ * （backend/api/history.py）ので、それを当てはめる。
  */
 function applyCounts(res: HistoryActionResponse | null | undefined): void {
   const gs = useGateStore.getState();
   const alive = new Set(gs.gates.map((g) => g.id));
-  const deferred = res?.recount === "deferred" || res?.comp_changed === true;
   const counts = (res?.counts ?? {}) as Record<string, Record<string, GateCounts>>;
 
   useGateStore.setState((s) => {
-    if (deferred) return { counts: {} }; // ★古い件数を残さない（嘘の数字を出さない）
     const next: Record<string, Record<string, GateCounts>> = {};
     for (const [sid, per] of Object.entries(s.counts)) {
       const kept: Record<string, GateCounts> = {};
@@ -439,10 +382,9 @@ async function resyncDocument(changed: string[] | null | undefined): Promise<voi
   }
   if (want("labels")) {
     try {
-      // ★serverWins: true。サーバが「消した」名前をローカルから押し戻さない。
-      await useLabelStore.getState().load({ serverWins: true });
+      await useLabelStore.getState().load();
     } catch {
-      /* 同上（/api/channels/labels は未実装でも動く） */
+      /* 同上 */
     }
   }
 }
@@ -458,7 +400,6 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
     const first = get().serverSupported !== false;
     set((s) => ({
       serverSupported: false,
-      serverBytes: 0,
       // 戻せない段をログに残さない（押しても何も起きないボタンを作らない）。
       past: s.past.filter((e) => e.kind !== "server"),
       future: s.future.filter((e) => e.kind !== "server"),
@@ -471,12 +412,6 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
           "このバックエンドはゲート・補正の Undo/Redo に未対応です（ワークシートの戻す/進むだけ使えます）。",
         );
     }
-  };
-
-  /** サーバ応答の付随情報（バイト数など）を取り込む。 */
-  const absorb = (res: { approx_bytes?: number } | null | undefined) => {
-    const b = num(res?.approx_bytes);
-    if (b != null) set({ serverBytes: b });
   };
 
   /**
@@ -542,11 +477,19 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
         return;
       }
       set({ serverSupported: true });
-      absorb(res);
+      // 補正が変わると件数は全部変わり、応答には入ってこない（recount: "deferred"）。
+      // 古い数字を先に捨てておき、補正を取り直したあとで数え直す。
+      const deferred = res?.recount === "deferred" || res?.comp_changed === true;
+      if (deferred) {
+        forgetGateCounts();
+        useGateStore.setState({ counts: {} });
+      }
+      if (res?.derived_changed) await reloadDerived();
       await resyncDocument(res?.changed);
       // ★ゲート木を取り直した**後**に件数を合わせる（消えたゲートの件数を捨てる
       //   判定に、取り直した gates を使うため）。
-      applyCounts(res);
+      if (deferred) refreshGateCountsIfStale();
+      else applyCounts(res);
       // ★ログの組み直しは**最後**。取り直しの最中に完了した操作（例: ターゲット名の
       //   デバウンス PUT）はここまでに record() 済みで、since で守られる。
       if (!reconcile(res, since)) shift(entry, dir);
@@ -590,6 +533,7 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
 
       if (entry.kind === "server") {
         await applyServer(entry, dir);
+        if (dir === "redo" && get().future[0]?.joined) continue;
         return;
       }
 
@@ -605,6 +549,7 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
       if (dir === "undo") l.undo();
       else l.redo();
       shift(entry, dir);
+      if (dir === "undo" ? entry.joined : get().future[0]?.joined) continue;
       return;
     }
   };
@@ -613,7 +558,6 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
     past: [],
     future: [],
     serverSupported: null,
-    serverBytes: 0,
     busy: false,
 
     record: (kind, label) => {
@@ -639,6 +583,9 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
       }));
     },
 
+    join: (label) =>
+      set((s) => ({ past: s.past.map((e, i) => (i === s.past.length - 1 ? { ...e, label, joined: true } : e)) })),
+
     // ★直列化する。⌘Z 連打や「戻す」の二度押しでも、サーバ往復の途中に
     //   次の1段が割り込まない（＝取りこぼさないし、同時に2段戻らない）。
     undo: () => enqueue(() => apply("undo")),
@@ -648,7 +595,6 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
       try {
         const res = await api.history.state();
         set({ serverSupported: true });
-        absorb(res);
         // ★リロード後もサーバ側に積まれている段は戻せる（ブラウザを更新したら
         //   Undo が消える、を避ける）。ログが空のときだけ、サーバのラベルで
         //   種まきする（レイアウトの段を持っているときは触らない）。
@@ -689,7 +635,7 @@ export const useHistoryStore = create<HistoryState>()((set, get) => {
     },
 
     reset: () => {
-      set({ past: [], future: [], serverBytes: 0 });
+      set({ past: [], future: [] });
       // ★レイアウト側のスナップショットも捨てる。ログから辿れない段を
       //   抱えたままにすると、戻せないのにメモリだけ使う。
       useLayoutStore.setState({ past: [], future: [] });
@@ -708,27 +654,6 @@ export function undoEntry(s: HistoryState): HistoryEntry | null {
 /** 次に「進む」でやり直す操作。無ければ null。 */
 export function redoEntry(s: HistoryState): HistoryEntry | null {
   return s.future.length ? s.future[0] : null;
-}
-
-/**
- * 履歴がいま抱えているおよそのバイト数（ログ + レイアウトのスナップショット
- * + サーバ側の申告値）。★イベントデータは一切含まれない。
- */
-export function useHistoryBytes(): number {
-  const past = useHistoryStore((s) => s.past);
-  const future = useHistoryStore((s) => s.future);
-  const serverBytes = useHistoryStore((s) => s.serverBytes);
-  const layoutPast = useLayoutStore((s) => s.past);
-  const layoutFuture = useLayoutStore((s) => s.future);
-  return useMemo(
-    () =>
-      approxHistoryBytes(
-        [...past, ...future],
-        [...layoutPast, ...layoutFuture],
-        serverBytes,
-      ),
-    [past, future, layoutPast, layoutFuture, serverBytes],
-  );
 }
 
 // ---------------------------------------------------------------------------

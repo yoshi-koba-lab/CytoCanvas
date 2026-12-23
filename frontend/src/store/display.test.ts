@@ -1,5 +1,5 @@
 /**
- * 軸レンジの固定/自動（store/display.ts）。
+ * 軸レンジの固定/自動（store/display.ts と lib/ranges.ts）。
  *
  * ★ここが壊れると「固定にしたのにサンプルを変えたら軸が動く」という
  *   要件そのもののバグになる。以下を固定する:
@@ -11,26 +11,29 @@
  *     - min>=max などの不正入力を弾くこと
  */
 import { beforeEach, describe, expect, it } from "vitest";
+import { useDisplayStore } from "./display.ts";
 import {
-  DEFAULT_T,
   MIN_RANGE_FRAC,
   axisInputLimits,
   axisKnobFrac,
   axisMaxAfterDrag,
   axisMaxDisplayLimit,
   axisRangeAfterDrag,
-  buildAxisRequest,
   displayRangeToData,
   editedDataRange,
   fallbackDisplayRange,
   formatDataValue,
   resolveDisplayRange,
+} from "../lib/ranges.ts";
+import {
+  DEFAULT_T,
   specOfType,
-  useDisplayStore,
   SCALE_LABEL,
   SCALE_LABEL_SHORT,
   SCALE_TYPES,
-} from "./display.ts";
+} from "../lib/scales.ts";
+import { emptyTile } from "../layout/tiles.ts";
+import { currentEnv, tileRequest } from "./plotRequest.ts";
 import type { DisplaySpec, GridRequest } from "../api/types.ts";
 import { ticksForDisplayRange } from "../render/axis.ts";
 import type { AxisSpec } from "../render/axis.ts";
@@ -47,33 +50,19 @@ function reset() {
   useDisplayStore.setState({
     plot: { ...INITIAL_PLOT },
     specs: {},
-    suggestions: {},
     fixedRanges: {},
   });
 }
 
 /**
- * PlotView / LayoutView がサーバへ投げるリクエストの組み立て（同じ関数を使う）。
+ * サーバへ投げるリクエストの組み立て。
  * ★軸の部分に sampleId が一切入らないことがこのテストの主眼。
  */
 function gridRequestFor(sampleId: string): GridRequest {
-  const s = useDisplayStore.getState();
-  return {
-    sample_id: sampleId,
-    x: buildAxisRequest({
-      channel: s.plot.xChannel!,
-      spec: s.specFor(s.plot.xChannel),
-      mode: s.plot.xRangeMode,
-      fixed: s.fixedRanges,
-    }),
-    y: buildAxisRequest({
-      channel: s.plot.yChannel!,
-      spec: s.specFor(s.plot.yChannel),
-      mode: s.plot.yRangeMode,
-      fixed: s.fixedRanges,
-    }),
-    gate_id: null,
-  };
+  const { plot } = useDisplayStore.getState();
+  const { xChannel, yChannel, xRangeMode, yRangeMode } = plot;
+  const t = emptyTile({ xChannel, yChannel, xRangeMode, yRangeMode, mode: "density" });
+  return tileRequest(t, sampleId, currentEnv())!.req as GridRequest;
 }
 
 function tickLabels(spec: DisplaySpec, range: [number, number]): string[] {
@@ -82,7 +71,7 @@ function tickLabels(spec: DisplaySpec, range: [number, number]): string[] {
 
 /**
  * 「最小・最大の両方に打ち込んだ」を UI と同じ経路で作る。
- * ★入力の検証は {@link editedDataRange} 1本しかない（AxisControl もこれを呼ぶ）。
+ * ★入力の検証は {@link editedDataRange} 1本しかない（画面もこれを呼ぶ）。
  *   数値を直接受ける別入口を作ると、丸めた文字列で起きるバグを取り逃す。
  */
 function typed(
@@ -113,7 +102,7 @@ describe("既定は固定モード", () => {
   it("固定の初期値は fallbackDisplayRange（その場のサンプルから測らない）", () => {
     const r = useDisplayStore.getState().axisRangeFor("x");
     expect(r).toEqual(fallbackDisplayRange(LOGICLE));
-    // linear と logicle で既定が違う（[0,1] 固定にしていない = 罠 T10）
+    // linear と logicle で既定が違う（[0,1] 固定にしていない）
     expect(fallbackDisplayRange(LINEAR)).not.toEqual(fallbackDisplayRange(LOGICLE));
   });
 
@@ -148,7 +137,7 @@ describe("fixed: サンプルを変えても軸が動かない", () => {
   });
 
   it("ユーザが固定値を入れた後もサンプルで動かない（tick ラベルが不変）", () => {
-    // ★UI（AxisControl）と同じ経路: データ値 -> 検証 -> display space で固定
+    // ★画面と同じ経路: データ値 -> 検証 -> display space で固定
     const chk = typed(LOGICLE, -200, 50000);
     expect(chk.ok).toBe(true);
     expect(useDisplayStore.getState().setAxisRange("x", chk.range!)).toBe(true);
@@ -230,12 +219,12 @@ describe("表示変換を変えたら fixed のまま新しい全範囲を採り
     expect(st().axisRangeFor("x")).toEqual(fallbackDisplayRange(LINEAR));
   });
 
-  it("setSpecs: 差し替えたチャネルの古い固定値だけを捨てる", () => {
+  it("setSpec: 差し替えたチャネルの古い固定値だけを捨てる", () => {
     const st = () => useDisplayStore.getState();
     st().setAxisRange("x", [0.3, 0.8]);
     st().setAxisChannel("x", "PE-A");
     st().setAxisRange("x", [0.1, 0.4]);
-    st().setSpecs({ "APC-A": LINEAR });
+    st().setSpec("APC-A", LINEAR);
     expect(st().fixedRanges["APC-A"]).toBeUndefined();
     expect(st().fixedRanges["PE-A"]).toEqual([0.1, 0.4]);
   });
@@ -312,12 +301,12 @@ describe("数値入力（データの値で入れる）", () => {
 });
 
 /**
- * ★AxisControl が実際に通る経路（**入力欄に出ている丸めた文字列**）で確かめる。
+ * ★画面が実際に通る経路（**入力欄に出ている丸めた文字列**）で確かめる。
  *   ここを float のまま試すと本物のバグが素通りする: logicle の全範囲の上端は
  *   440056.94 だが入力欄には "440057" と出るので、丸めた値を読み直す実装だと
  *   「全体」の直後に最小値だけ直せない（上限エラーで弾かれる）。
  */
-describe("入力欄の丸めた表示を入れ直す（AxisControl と同じ経路）", () => {
+describe("入力欄の丸めた表示を入れ直す", () => {
   /** 入力欄に出る文字列（コンポーネントと同じ計算）。 */
   function shownText(spec: DisplaySpec, range: [number, number]): [string, string] {
     const [a, b] = displayRangeToData(spec, range);
@@ -437,8 +426,8 @@ describe("ズームと全体", () => {
 // ---------------------------------------------------------------------------
 // 軸に沿ったバー（最大値のつまみ）
 //
-// ★要望そのもの: 「Y は上へ / X は右へで最大値が大きく」。向きを逆にしたら
-//   ここが落ちる。呼び出し側（AxisControl）は **大きくする向きを正**にした
+// ★Y は上へ / X は右へで、最大値が大きくなる。向きを逆にしたら
+//   ここが落ちる。呼び出し側は **大きくする向きを正**にした
 //   画素数を渡す約束なので、ここでは符号だけを見ればよい。
 // ---------------------------------------------------------------------------
 describe("軸バーで最大値を動かす（axisMaxAfterDrag）", () => {
@@ -631,7 +620,7 @@ describe("軸バーの操作は fixed に落ちる（範囲をいじる操作の
       deltaPx: 100,
       lengthPx: 400,
     });
-    // AxisControl の onCommit と同じ呼び方
+    // 画面と同じ呼び方
     st().setAxisRange("x", next);
     expect(st().plot.xRangeMode).toBe("fixed");
     expect(st().axisRangeFor("x")).toEqual(next);
@@ -694,7 +683,7 @@ describe("ワークスペースからの復元", () => {
 
   it("復元した固定値とモードでリクエストが決まる", () => {
     const st = () => useDisplayStore.getState();
-    st().setSpecs({ "APC-A": LINEAR });
+    st().setSpec("APC-A", LINEAR);
     st().setFixedRanges({ "APC-A": [0.05, 0.4] });
     st().setRangeMode("x", "fixed");
     expect(gridRequestFor("s1").x.range).toEqual([0.05, 0.4]);
@@ -720,9 +709,7 @@ describe("表示変換の選択肢（specOfType）", () => {
 
   it("logicle の W は いまの spec → サーバの提案 → 0.5 の順に引き継ぐ", () => {
     expect(specOfType("logicle", APC_A)).toMatchObject({ W: 0.3546, M: 4.5 });
-    expect(specOfType("logicle", LINEAR, 0.42)).toMatchObject({ W: 0.42 });
     expect(specOfType("logicle", LINEAR)).toMatchObject({ W: 0.5 });
-    expect(specOfType("logicle", LINEAR, Number.NaN)).toMatchObject({ W: 0.5 });
   });
 
   it("T は $PnR を引き継ぐ（既定 262144）", () => {

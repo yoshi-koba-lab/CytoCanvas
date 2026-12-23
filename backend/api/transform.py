@@ -1,78 +1,95 @@
-"""/api/transform/* — 表示変換の提案（§5.6）。
+"""/api/transform/* — 表示変換の提案。
 
-★変換は描画のためだけ。ゲート計算には使わない（§3 データフロー / §3.1）。
+★変換は描画のためだけ。ゲート計算には使わない。
 ★返す display_min / display_max を軸範囲に使うこと。[0,1] に固定すると
-  軸下端に負イベントが積み上がる（罠 T10）。
+  軸下端に負イベントが積み上がる。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 from fastapi import APIRouter
 
-from core import transforms as core_transforms
+from core import axes as core_axes
 from . import deps
-from .models import TransformSuggestRequest
+from .models import OffAxisRequest, TransformFitRequest
 
 router = APIRouter(prefix="/api/transform", tags=["transform"])
 
 
-@router.post("/suggest")
-def suggest(req: TransformSuggestRequest) -> Any:
+#: 軸を決めるのに見るイベント数（1サンプルあたり。端から端まで均等に取る）
+_FIT_EVENTS = 50_000
+
+
+@router.post("/fit")
+def fit(req: TransformFitRequest) -> Any:
+    """列の軸を、いまの値（補正後）が収まるように決め直す。返すのは ``{列: display spec}``。
+
+    ``sample_ids`` を省くと、開いている全サンプルが収まる軸にする。``gate_id`` を渡すと、
+    その集団が収まる軸（集団が空、またはゲートの対象でないサンプルは数えない）。
+    ``type`` を渡すと、その種類の変換にして 0 付近の幅を決める。
+    """
     store = deps.get_store()
     state = deps.get_state()
-    meta = deps.require_sample(store, req.sample_id)
     comp_key = deps.resolve_comp_key(store, req.comp_key)
-
-    if req.channels:
-        for ch in req.channels:
-            deps.require_channel(store, req.sample_id, ch)
-        wanted = set(req.channels)
-        channels = [c for c in meta.channels if c.name in wanted]
-    else:
-        channels = list(meta.channels)
-
-    data = store.analysis(req.sample_id, comp_key)
-    try:
-        sug = core_transforms.suggest_display_all(channels, data, text=meta.keywords)
-    except Exception as exc:
-        raise deps.bad_request("SUGGEST_FAILED",
-                               f"表示変換の提案に失敗した: {type(exc).__name__}: {exc}")
-
+    ids = req.sample_ids or [m.sample_id for m in store.list()]
+    metas = [deps.require_sample(store, sid) for sid in ids]
+    masks: dict[str, Any] = {}
+    if req.gate_id:
+        if req.gate_id not in state.gates:
+            raise deps.not_found("GATE_NOT_FOUND", f"gate_id={req.gate_id!r} は存在しない。")
+        for m in metas:
+            mask = deps.compute_masks(store, state, m.sample_id, comp_key,
+                                      want=[req.gate_id]).get(req.gate_id)
+            if mask is not None and mask.any():
+                masks[m.sample_id] = mask
+        metas = [m for m in metas if m.sample_id in masks] or metas
     out: dict[str, Any] = {}
-    for name, spec in sug.items():
-        out[name] = spec if req.include_diagnostics else core_transforms.display_spec(spec)
+    for name in req.channels:
+        found, below = [], []
+        for m in metas:
+            ch = next((c for c in m.channels if c.name == name), None)
+            if ch is not None:
+                col = store.column(m.sample_id, name, comp_key)
+                if m.sample_id in masks:
+                    col = col[masks[m.sample_id]]
+                col = col[::max(1, len(col) // _FIT_EVENTS)]
+                found.append(core_axes.default_axis(ch, col))
+                below.append(col[col < 0])
+        if not found:
+            raise deps.bad_request("UNKNOWN_CHANNEL", f"チャネル {name!r} を持つサンプルが無い。")
+        axis = core_axes.pool(found)
+        if req.type:
+            axis = core_axes.with_linear_zone(
+                req.type, req.T or axis["T"], req.M or axis.get("M", core_axes.DEFAULT_DECADES),
+                np.concatenate(below))
+        out[name] = axis
+    return deps.jsonable(out)
 
-    if req.apply:
-        with state.lock:
-            for name, spec in sug.items():
-                state.displays[name] = core_transforms.display_spec(spec)
 
-    body = dict(out)
-    body["_meta"] = {
-        "sample_id": req.sample_id,
-        "comp_key": comp_key,
-        "applied": req.apply,
-        "note": ("display_min / display_max を軸範囲に使うこと。"
-                 "[0,1] 固定だと Time が軸の 0.6% に潰れる（罠 T10）"),
-    }
-    return deps.jsonable(body)
+@router.post("/offaxis")
+def off_axis(req: OffAxisRequest) -> Any:
+    """軸の下・上にはみ出すイベントの数。返すのは ``{"n": 全数, "off": {列: [下, 上]}}``。
 
-
-@router.get("/current")
-def current() -> Any:
-    """セッションに保存された display spec（apply=true で入るもの）。"""
+    ★表示変換は単調なので、軸の両端をデータの値に戻して比べれば足りる（全イベントを
+      変換しない）。対数の軸は 0 以下も下端に寄せて描くが、ここでは「下」に数える。
+    """
+    store = deps.get_store()
     state = deps.get_state()
-    return deps.jsonable({"displays": state.displays})
-
-
-@router.put("/current")
-def set_current(displays: dict[str, dict[str, Any]]) -> Any:
-    """display spec を明示的に差し替える（UI の軸エディタ用）。"""
-    state = deps.get_state()
-    for ch, spec in displays.items():
-        deps.build_display(spec, None, lut=False)      # 妥当性だけ確認
-    with state.lock:
-        state.displays.update({k: dict(v) for k, v in displays.items()})
-    return deps.jsonable({"ok": True, "displays": state.displays})
+    deps.require_sample(store, req.sample_id)
+    comp_key = deps.resolve_comp_key(store, req.comp_key)
+    mask = deps.mask_for(store, state, req.sample_id, req.gate_id, comp_key)
+    n = 0
+    off: dict[str, list[int]] = {}
+    for name, spec in req.displays.items():
+        deps.require_channel(store, req.sample_id, name)
+        tr = deps.build_display(spec, None, lut=False)
+        lo, hi = (float(v) for v in np.asarray(tr.inverse(np.array([0.0, 1.0]))))
+        col = store.column(req.sample_id, name, comp_key)
+        if mask is not None:
+            col = col[mask]
+        n = int(col.size)
+        off[name] = [int(np.count_nonzero(col < lo)), int(np.count_nonzero(col > hi))]
+    return deps.jsonable({"n": n, "off": off})

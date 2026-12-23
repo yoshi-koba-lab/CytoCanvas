@@ -1,20 +1,21 @@
 """
-core/store.py -- EventStore（ARCHITECTURE.md §4.4）
+core/store.py -- EventStore
 
 プロセス内シングルトンとして FCS を1度だけパースして常駐させ、
-**analysis space**（§3.1: 蛍光ch=補正済み / scatter・Time=raw、単位はリニアチャネル値）
+**analysis space**（蛍光ch=補正済み / scatter・Time=raw、単位はリニアチャネル値）
 を唯一の入口として供給する。ゲート・統計・描画は全てここを通る。
 
 設計上の要点:
-  * raw / analysis とも **float32 の Fortran order (column-major)** で持つ。
+  * raw / analysis とも **列ごとの float32**（core/columns.py）で持つ。
     column() が連続メモリの1列をそのまま返せるので、bin2d（np.bincount）や
-    gating のキャッシュ効率が良い。C order だと 1列アクセスが stride 76 バイトの
-    飛び飛びアクセスになる。実測で 10^6 イベントの列取得が 0.5ms 対 1.4ms。
-  * 補正は comp_key（行列内容のハッシュ）単位で遅延計算・キャッシュする（§8.2 C14）。
+    gating のキャッシュ効率が良い。
+  * 大きいファイル（S8 / A8 は 430 列・2 GB を超える）は、使う列だけをメモリに置き、
+    残りは必要になったときにファイルから読む。補正した列も、補正の対象だけを持つ。
+  * 補正は comp_key（行列内容のハッシュ）単位で遅延計算・キャッシュする。
     毎リクエストで行列積をやらない。
   * 補正の向きは `TRUE = OBSERVED @ inv(S)` に固定し、inv(S) は作らず
-    `np.linalg.solve(S.T, obs.T)` で解く（§8.2 C3 / C13）。
-  * チャネルは **必ず $PnN 名で引く**。列インデックスは受け取らない（§8.1 P6）。
+    `np.linalg.solve(S.T, obs.T)` で解く。
+  * チャネルは **必ず $PnN 名で引く**。列インデックスは受け取らない。
   * チャネルの **ターゲット名（マーカー名）** もここが持つ。$PnN（色素名 =
     検出器名）は不変で、表示用の別名を「セッション既定」と「サンプル別上書き」の
     2段で重ねる。同じ PerCP-Cy5.5 が CD45 のチューブと CD11b のチューブで
@@ -22,7 +23,7 @@ core/store.py -- EventStore（ARCHITECTURE.md §4.4）
 
 補正関数の実体は本来 core/comp.py の compensate() だが、本モジュールは
 それに import 依存しない（store 単体でテストできるようにするため）。
-数式は §4.3 の契約と同一で、`set_compensate_fn()` で core/comp.py の実装を
+数式は 契約と同一で、`set_compensate_fn()` で core/comp.py の実装を
 注入すれば単一実装に寄せられる。
 """
 
@@ -32,36 +33,31 @@ import hashlib
 import os
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from typing import Callable, Sequence
 
 import numpy as np
 
-try:                                    # 通常（backend/ を sys.path に置く）
-    from .fcs import (
-        ChannelMeta,
-        FCSDataset,
-        classify_channels,
-        file_sha256,
-        keyword,
-        parse_fcs,
-    )
-except ImportError:                     # core/ を直接 sys.path に入れた場合
-    from fcs import (                   # type: ignore[no-redef]
-        ChannelMeta,
-        FCSDataset,
-        classify_channels,
-        file_sha256,
-        keyword,
-        parse_fcs,
-    )
-
+from .axes import default_axis
+from .channels import ChannelMeta, classify_channels, scatter_pair
+from .columns import ColumnTable, ExtendedTable, OverlayTable
+from .fcs import keyword
+from .fcsfile import ByteSource, FCSFile, datasets
+from .plate import Plate
+from .plate import read as read_plate
 
 RAW_KEY = "raw"                         # 無補正を表す comp_key
+
+#: これより小さい表は全部の列をメモリに置く（ふつうの装置のファイルはこちら）。
+WHOLE_TABLE_BYTES = 256 << 20
+
 _DEFAULT_CHUNK_ROWS = 1 << 19           # 524,288 行ずつ補正する（一時メモリを抑える）
 
 #: ターゲット名（マーカー名）の最大長。軸ラベルに出すので長すぎると読めない。
 MAX_TARGET_LEN = 64
+#: 適用せずに試している行列を、いくつまで覚えておくか
+MAX_PREVIEWS = 8
 
 # core/comp.py の compensate(data, S, chan_idx) -> ndarray を注入するためのフック。
 CompensateFn = Callable[[np.ndarray, np.ndarray, list], np.ndarray]
@@ -79,7 +75,7 @@ def set_compensate_fn(fn: CompensateFn | None) -> None:
 
 
 # --------------------------------------------------------------------------
-# 補正（§4.3 compensate と同じ数式）
+# 補正（compensate と同じ数式）
 # --------------------------------------------------------------------------
 
 def _solve_true(obs: np.ndarray, S: np.ndarray) -> np.ndarray:
@@ -145,7 +141,7 @@ def format_channel_display(name: str, target: str | None) -> str:
 
 @dataclass(frozen=True)
 class SampleMeta:
-    """1サンプル（= 1 FCS データセット）のメタデータ。§4.4 の契約どおり。"""
+    """1サンプル（= 1 FCS データセット）のメタデータ。契約どおり。"""
     sample_id: str
     path: str
     sha256: str
@@ -158,10 +154,22 @@ class SampleMeta:
     keywords: dict                  # TEXT 全体
     warnings: list                  # list[str]
     duplicate_of: str | None        # data_md5 が一致する既存 sample_id
+    #: {$PnN: 既定の表示変換}（core/axes.py。このサンプルの値から決めたもの）
+    axes: dict = field(default_factory=dict)
+    #: 1つのファイルに複数のデータセットがあるとき、何番目か（0 始まり）と総数
+    dataset: int = 0
+    n_datasets: int = 1
+    #: インデックスソートの記録（core/plate.py）。無ければ None
+    plate: Plate | None = None
 
     @property
     def par(self) -> int:
         return len(self.channels)
+
+    @property
+    def cytometer(self) -> str:
+        """装置の名前（$CYT）。軸の既定は、同じ装置のサンプルどうしで揃える。"""
+        return str(self.keywords.get("$CYT") or "").strip()
 
     @property
     def channel_names(self) -> list[str]:
@@ -171,8 +179,18 @@ class SampleMeta:
     def fluor_names(self) -> list[str]:
         return [c.name for c in self.channels if c.is_fluor]
 
+    @property
+    def main_fluor_names(self) -> list[str]:
+        """検出器ごとに1列（-A / -H / -W があるなら面積）。補正と統計の既定に使う。"""
+        return [c.name for c in self.channels if c.is_fluor and c.main]
+
+    @property
+    def scatter_pair(self) -> tuple[str, str] | None:
+        """前方散乱 × 側方散乱の列の名前。"""
+        return scatter_pair(self.channels)
+
     def to_dict(self, include_keywords: bool = True) -> dict:
-        """/api/session/open のレスポンス形（§5.1）に落とす。"""
+        """/api/session/open のレスポンス形に落とす。"""
         d = {
             "sample_id": self.sample_id,
             "path": self.path,
@@ -180,16 +198,24 @@ class SampleMeta:
             "data_md5": self.data_md5,
             "guid": self.guid,
             "tube_name": self.tube_name,
+            "cytometer": self.cytometer,
             "n_events": self.n_events,
             "channels": [
                 {
                     "index": c.index, "name": c.name, "stain": c.stain,
                     "pnr": c.pnr, "pnb": c.pnb, "pne": list(c.pne), "pnv": c.pnv,
                     "is_scatter": c.is_scatter, "is_time": c.is_time,
-                    "is_fluor": c.is_fluor,
+                    "is_fluor": c.is_fluor, "is_image": c.is_image,
+                    "role": c.role, "feature": c.feature, "base": c.base,
+                    "main": c.main,
+                    "top": c.top, "axis": self.axes.get(c.name),
                 }
                 for c in self.channels
             ],
+            "plot_axes": list(self.scatter_pair or ()),
+            "plate": [self.plate.rows, self.plate.cols] if self.plate else None,
+            "dataset": self.dataset,
+            "n_datasets": self.n_datasets,
             "spillover": self.spillover,
             "warnings": list(self.warnings),
             "duplicate_of": self.duplicate_of,
@@ -212,18 +238,22 @@ class EventStore:
     def __init__(self, max_comp_keys_per_sample: int = 2,
                  chunk_rows: int = _DEFAULT_CHUNK_ROWS) -> None:
         self._meta: dict[str, SampleMeta] = {}
-        self._raw: dict[str, np.ndarray] = {}
+        self._raw: dict[str, ColumnTable] = {}
         self._colidx: dict[str, dict[str, int]] = {}
-        # sample_id -> OrderedDict[comp_key -> analysis 配列]（LRU）
-        self._comped: dict[str, "OrderedDict[str, np.ndarray]"] = {}
+        #: 足してある列（core/derived.py）が、どの計算のものか
+        self._derived: dict[str, tuple[str, ...]] = {}
+        # sample_id -> OrderedDict[comp_key -> 補正後の表]（LRU）
+        self._comped: dict[str, "OrderedDict[str, ColumnTable]"] = {}
         # (sample_id, comp_key, gate_id) -> (ビットセット, n_events)
         # ★comp_key を鍵に含める。マスクは analysis space の上で計算した結果なので
-        #   補正が変われば別物になる（§3.1）。含めないと、時間のかかる recompute の
+        #   補正が変われば別物になる。含めないと、時間のかかる recompute の
         #   途中で PUT /api/comp が入ったとき、古い空間で計算したマスクが
         #   set_compensation の破棄より後に書き戻され、新しい comp_key の読み手に
         #   そのまま見えてしまう（統計・描画・書き出しが静かに間違う）。
         self._masks: dict[tuple[str, str, str], tuple[bytes, int]] = {}
         self._matrices: dict[str, tuple[np.ndarray, tuple[str, ...]]] = {}
+        #: 試しただけの行列の鍵（古い順）。適用したら外れる
+        self._previews: OrderedDict[str, None] = OrderedDict()
         self._gate_parents: dict[str, str | None] = {}
         # チャネルのターゲット名（$PnN -> マーカー名）。2段スコープ:
         #   _ch_targets_global … セッション全体の既定
@@ -232,6 +262,10 @@ class EventStore:
         self._ch_targets_global: dict[str, str] = {}
         self._ch_targets_sample: dict[str, dict[str, str]] = {}
         self._comp_key: str = RAW_KEY
+        #: サンプルごとに割り当てた行列の鍵（グループ別の補正）。無いものは共通
+        self._own: dict[str, str] = {}
+        #: 割り当てがあるときの comp_key -> (共通の鍵, 割り当て)
+        self._tokens: dict[str, tuple[str, dict[str, str]]] = {}
         self._auto_id: int = 0
         self._max_keys = max(1, int(max_comp_keys_per_sample))
         self._chunk = max(1 << 12, int(chunk_rows))
@@ -240,33 +274,99 @@ class EventStore:
 
     # ---- 読み込み --------------------------------------------------------
 
-    def open(self, path: str, sample_id: str | None = None) -> SampleMeta:
-        """FCS をパースし raw を float32 (N, PAR) で常駐させる。
+    def open(self, path: str, sample_id: str | None = None,
+             dataset: int = 0) -> SampleMeta:
+        """FCS の1データセットを読み込む（元のファイルは読み取り専用でしか触らない）。
 
         既に同じ data_md5 のサンプルがあれば duplicate_of を立てて返す
-        （★Tube_001 / Tube_001_001 問題。ロードは拒否せず印だけ付ける。§8.1 P8）。
-        元ファイルは読み取り専用でしか触らない（§8.5 R14）。
+        （★Tube_001 / Tube_001_001 問題。ロードは拒否せず印だけ付ける）。
         """
         p = os.path.abspath(os.fspath(path))
         if not os.path.isfile(p):
             raise FileNotFoundError(p)
-        ds = parse_fcs(p)
-        sha = file_sha256(p)
-        return self._ingest(ds, path=p, sha256=sha, sample_id=sample_id)
+        files = datasets(p)
+        f = next((f for f in files if f.index == int(dataset)), None)
+        if f is None:
+            # 1本しか無い（細かい方だけを読む .LMD を含む）なら、それを指す
+            if len(files) != 1:
+                raise ValueError(f"データセット {dataset} が無い（{len(files)} 個）")
+            f = files[0]
+        return self._ingest(f, path=p, sample_id=sample_id)
+
+    def open_all(self, path: str, sample_id: str | None = None) -> list[SampleMeta]:
+        """ファイルに入っているデータセットを全部読み込む（ふつうは1つ）。"""
+        p = os.path.abspath(os.fspath(path))
+        if not os.path.isfile(p):
+            raise FileNotFoundError(p)
+        files = datasets(p)
+        sha = files[0].file_sha256() if len(files) > 1 else None
+        return [self._ingest(f, path=p, sample_id=sample_id if k == 0 else None, sha256=sha)
+                for k, f in enumerate(files)]
 
     def open_bytes(self, buf: bytes, path_label: str,
-                   sample_id: str | None = None) -> SampleMeta:
-        """バイト列から読む（`.Experiment`(OPC/ZIP) 内の FCS 用の拡張）。
+                   sample_id: str | None = None, dataset: int = 0) -> SampleMeta:
+        """メモリ上のバイト列から読む。path_label は表示用の擬似パス。"""
+        return self.open_source(ByteSource(buf=bytes(buf)), path_label, sample_id, dataset)
 
-        path_label は 'xxx.Experiment!<part 名>' のような表示用の擬似パス。
-        sha256 はそのバイト列に対して計算する。
+    def open_source(self, source: ByteSource, path_label: str,
+                    sample_id: str | None = None, dataset: int = 0) -> SampleMeta:
+        """ワークシートや ``.Experiment``（ZIP）の中の FCS を読み込む。
+
+        sha256 はその FCS のバイト列に対して計算する（ZIP 全体ではない）。
         """
-        ds = parse_fcs(bytes(buf))
-        sha = hashlib.sha256(bytes(buf)).hexdigest()
-        return self._ingest(ds, path=path_label, sha256=sha, sample_id=sample_id)
+        files = datasets(source)
+        f = next((f for f in files if f.index == int(dataset)), files[0])
+        return self._ingest(f, path=path_label, sample_id=sample_id)
 
-    def _ingest(self, ds: FCSDataset, path: str, sha256: str,
-                sample_id: str | None) -> SampleMeta:
+    def _ingest(self, f: FCSFile, path: str, sample_id: str | None,
+                sha256: str | None = None) -> SampleMeta:
+        """見出しから役割と軸を決め、必要な列を読んで登録する。
+
+        ★読む間はロックを持たない（大きいファイルでほかの操作を止めない）。
+        """
+        ds = f.ds
+        channels = classify_channels(ds)
+        sample = f.sample()
+        axes = {c.name: default_axis(c, sample[:, c.index]) for c in channels}
+        del sample
+
+        keep = None
+        if f.n * f.par * 4 > WHOLE_TABLE_BYTES:
+            keep = [c.index for c in channels
+                    if c.role in ("fsc", "ssc", "light", "time", "fluor", "image")
+                    and c.feature != "peak_time"]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            sha_job = None if sha256 else pool.submit(f.file_sha256)
+            md5_job = pool.submit(f.data_md5)
+            raw = ColumnTable(f.n, f.par, f.read, keep)
+            sha256 = sha256 or sha_job.result()
+            ds.data_md5 = md5_job.result()
+
+        warnings: list[str] = list(ds.warnings)
+        qc = keyword(ds.text, "PERFORMANCE QC STATUS")
+        if qc is not None and qc.strip().lower() != "pass":
+            warnings.append("装置の性能チェックが %s のまま測定されている"
+                            "（PERFORMANCE QC STATUS）" % qc.strip())
+        if f.fixed:
+            warnings.append("整数のビットのまま記録されていた列を数値に直した: "
+                            + ", ".join(channels[j].name for j in sorted(f.fixed)))
+
+        sp = ds.spillover()
+        spillover = None
+        if sp is not None and sp[0] and sp[1] is not None:
+            names = [str(x).strip() for x in sp[0]]
+            have = {c.name for c in channels}
+            unknown = [n for n in names if n not in have]
+            if unknown or len(set(names)) != len(names):
+                warnings.append("ファイルに入っている補正行列は、列の名前が合わないので使えない: "
+                                + ", ".join(unknown or names))
+            else:
+                spillover = {"names": names,
+                             "matrix": np.asarray(sp[1], dtype=np.float64).tolist()}
+
+        index = {c.name: c.index for c in channels}
+        plate = read_plate(ds.text, index, int(f.n), lambda name: raw.col(index[name]))
+
         with self._lock:
             if sample_id is None:
                 while True:
@@ -279,34 +379,9 @@ class EventStore:
                 if sid in self._meta:
                     raise ValueError("sample_id が既に存在する: %s" % sid)
 
-            channels = classify_channels(ds)
-            n_events = int(ds.data.shape[0])
-
-            warnings: list[str] = list(ds.warnings)
-            try:
-                tot = ds.tot
-            except (KeyError, ValueError):
-                tot = None
-            if tot is not None and tot != n_events:
-                warnings.append("$TOT=%s だがデコードできたイベントは %d 件"
-                                % (tot, n_events))
-            qc = keyword(ds.text, "PERFORMANCE QC STATUS")
-            if qc is not None and qc.strip().lower() != "pass":
-                warnings.append("PERFORMANCE QC STATUS = %s" % qc.strip())
-
-            sp = ds.spillover()
-            spillover = None
-            if sp is not None and sp[0] and sp[1] is not None:
-                spillover = {"names": [str(x).strip() for x in sp[0]],
-                             "matrix": np.asarray(sp[1], dtype=np.float64).tolist()}
-
             # 既存サンプルとの DATA バイト一致を見る（TEXT の差は無視される）
-            dup = None
-            for other in self._meta.values():
-                if other.data_md5 and other.data_md5 == ds.data_md5:
-                    dup = other.sample_id
-                    break
-
+            dup = next((m.sample_id for m in self._meta.values()
+                        if m.data_md5 and m.data_md5 == ds.data_md5), None)
             meta = SampleMeta(
                 sample_id=sid,
                 path=path,
@@ -314,23 +389,20 @@ class EventStore:
                 data_md5=ds.data_md5,
                 guid=(keyword(ds.text, "GUID") or None),
                 tube_name=(keyword(ds.text, "TUBE NAME") or None),
-                n_events=n_events,
+                n_events=int(f.n),
                 channels=channels,
                 spillover=spillover,
                 keywords=dict(ds.text),
                 warnings=warnings,
                 duplicate_of=dup,
+                axes=axes,
+                dataset=f.index,
+                n_datasets=f.count,
+                plate=plate,
             )
-
-            # float32 + Fortran order。以後この配列は読み取り専用として扱う。
-            raw = np.asarray(ds.data, dtype=np.float32, order="F")
-            if raw is ds.data:                       # 念のため必ずコピーを持つ
-                raw = raw.copy(order="F")
-            raw.flags.writeable = False
-
             self._meta[sid] = meta
             self._raw[sid] = raw
-            self._colidx[sid] = {c.name: c.index for c in channels}
+            self._colidx[sid] = index
             self._comped[sid] = OrderedDict()
             return meta
 
@@ -361,20 +433,27 @@ class EventStore:
             self._meta.pop(sample_id, None)
             self._raw.pop(sample_id, None)
             self._colidx.pop(sample_id, None)
+            self._derived.pop(sample_id, None)
             self._comped.pop(sample_id, None)
             for key in [k for k in self._masks if k[0] == sample_id]:
                 del self._masks[key]
+            if sample_id in self._own:
+                self._switch(self.common_key,
+                             {k: v for k, v in self._own.items() if k != sample_id})
 
     def clear(self) -> None:
         with self._lock:
             for sid in list(self._meta):
                 self.close(sid)
             self._matrices.clear()
+            self._previews.clear()
+            self._tokens.clear()
+            self._own = {}
             self._gate_parents.clear()
             self.clear_channel_labels()
             self._comp_key = RAW_KEY
 
-    # ---- チャネル索引（★名前でしか引かせない。§8.1 P6） -----------------
+    # ---- チャネル索引（★名前でしか引かせない） -----------------
 
     def channel_names(self, sample_id: str) -> list[str]:
         return self.meta(sample_id).channel_names
@@ -522,66 +601,188 @@ class EventStore:
 
     # ---- 生データ --------------------------------------------------------
 
-    def raw(self, sample_id: str) -> np.ndarray:
-        """(N, PAR) float32（Fortran order, writeable=False）。"""
+    def raw(self, sample_id: str) -> ColumnTable:
+        """未補正の表（列ごとの float32。``[:, j]`` で1列）。"""
         with self._lock:
             if sample_id not in self._raw:
                 raise KeyError("未読み込みの sample_id: %s" % sample_id)
             return self._raw[sample_id]
 
+    # ---- 計算で作った列（core/derived.py） -------------------------------
+
+    def derived_key(self, sample_id: str) -> tuple[str, ...]:
+        return self._derived.get(sample_id, ())
+
+    def set_derived(self, sample_id: str, key: tuple[str, ...],
+                    columns: Sequence[tuple[ChannelMeta, np.ndarray]]) -> None:
+        """ファイルの列のうしろに並べる列を、渡したものに置き換える（空なら、ファイルの列だけに戻す）。"""
+        with self._lock:
+            meta, table = self.meta(sample_id), self.raw(sample_id)
+            if isinstance(table, ExtendedTable):
+                table = table.base
+            par = table.shape[1]
+            channels = [*meta.channels[:par],
+                        *(replace(c, index=par + i) for i, (c, _) in enumerate(columns))]
+            names = {c.name for c in channels}
+            if len(names) != len(channels):
+                raise ValueError("列の名前が重なっている")
+            if columns:
+                table = ExtendedTable(table, np.stack([v for _, v in columns], axis=1))
+            axes = {n: a for n, a in meta.axes.items() if n in names}
+            axes.update({c.name: {"type": "linear", "T": float(c.top)} for c, _ in columns})
+            self._meta[sample_id] = replace(meta, channels=channels, axes=axes)
+            self._raw[sample_id] = table
+            self._colidx[sample_id] = {c.name: c.index for c in channels}
+            self._derived[sample_id] = tuple(key)
+            self._comped[sample_id].clear()
+            for k in [k for k in self._masks if k[0] == sample_id]:
+                del self._masks[k]
+
     # ---- 補正 ------------------------------------------------------------
+    #
+    # 行列は「共通」が1つと、必要ならサンプルごとの割り当て（グループ別の補正）。
+    # 外から見える comp_key は1つの文字列で、割り当てが無い間は共通の行列の鍵そのもの。
+    # 割り当てがあると、その組み合わせを表す別の鍵になる（どちらも内容から決まる）。
 
     @property
     def comp_key(self) -> str:
         """現在の comp_key。無補正なら 'raw'。"""
         return self._comp_key
 
-    def set_compensation(self, matrix: np.ndarray | None,
-                         channels: Sequence[str]) -> str:
-        """補正行列を設定し comp_key（行列の内容ハッシュ）を返す。
+    @property
+    def common_key(self) -> str:
+        """共通の行列の鍵（グループ別の補正を除いたもの）。"""
+        return self.common_of(self._comp_key)
 
-        ★以前の comp_key の **キャッシュを全て破棄** する。
-        マスクは comp_key ごとに分けて持っているので、古いキーの分が新しい
-        キーの読み手に見えることは無い。それでも二度と引かれないのでここで捨てて、
-        「現在のキーの分だけ」を持つ状態に保つ（補正を何度変えても増えない）。
-        破棄数を `last_invalidated_masks` に残す（PUT /api/comp のレスポンス用）。
-        matrix=None は無補正（comp_key='raw'）。
+    def common_of(self, comp_key: str) -> str:
+        """その comp_key のうち、共通の行列の鍵。"""
+        with self._lock:
+            return self._tokens.get(comp_key, (comp_key, {}))[0]
+
+    def add_matrix(self, matrix: np.ndarray | None, channels: Sequence[str]) -> str:
+        """行列を登録して鍵を返す（まだ何にも掛けない）。None は 'raw'。
 
         行列そのものの妥当性（対角=1 / 特異 / 恒等行など）は判定しない。
-        それは core/comp.py の validate_matrix の仕事（§4.3）。ここでは
+        それは core/comp.py の validate_matrix の仕事。ここでは
         「解けない行列を握らない」ための最低限（正方・有限・ラベル数一致）だけ見る。
         """
+        if matrix is None:
+            return RAW_KEY
+        S = np.asarray(matrix, dtype=np.float64)
+        if S.ndim != 2 or S.shape[0] != S.shape[1]:
+            raise ValueError("補正行列が正方でない: shape=%s" % (S.shape,))
+        names = [str(c) for c in channels]
+        if len(names) != S.shape[0]:
+            raise ValueError("チャネル数 %d と行列 %dx%d が一致しない"
+                             % (len(names), S.shape[0], S.shape[1]))
+        if len(set(names)) != len(names):
+            raise ValueError("チャネル名が重複している")
+        if not np.all(np.isfinite(S)):
+            raise ValueError("補正行列に NaN / Inf がある")
+        key = compute_comp_key(S, names)
         with self._lock:
-            if matrix is None:
-                key = RAW_KEY
-            else:
-                S = np.asarray(matrix, dtype=np.float64)
-                if S.ndim != 2 or S.shape[0] != S.shape[1]:
-                    raise ValueError("補正行列が正方でない: shape=%s" % (S.shape,))
-                names = [str(c) for c in channels]
-                if len(names) != S.shape[0]:
-                    raise ValueError("チャネル数 %d と行列 %dx%d が一致しない"
-                                     % (len(names), S.shape[0], S.shape[1]))
-                if len(set(names)) != len(names):
-                    raise ValueError("チャネル名が重複している")
-                if not np.all(np.isfinite(S)):
-                    raise ValueError("補正行列に NaN / Inf がある")
-                key = compute_comp_key(S, names)
-                self._matrices[key] = (S, tuple(names))
+            self._matrices[key] = (S, tuple(names))
+        return key
 
-            n_masks = len(self._masks)
-            for cache in self._comped.values():
-                cache.clear()
-            self._masks.clear()
-            self.last_invalidated_masks = n_masks
-            self._comp_key = key
+    def preview_matrix(self, matrix: np.ndarray, channels: Sequence[str]) -> str:
+        """適用せずに試すための鍵。直近の数個だけを覚えておく。"""
+        with self._lock:
+            key = self.add_matrix(matrix, channels)
+            if key in self.keys_in():
+                return key
+            self._previews.pop(key, None)
+            self._previews[key] = None
+            while len(self._previews) > MAX_PREVIEWS:
+                old = next(iter(self._previews))
+                del self._previews[old]
+                del self._matrices[old]
             return key
+
+    def set_compensation(self, matrix: np.ndarray | None,
+                         channels: Sequence[str]) -> str:
+        """共通の行列を設定し、新しい comp_key を返す（matrix=None は無補正）。
+
+        ★掛かる行列が変わったサンプルの **キャッシュを破棄** する。マスクは鍵ごとに
+          分けて持っているので古い分が混ざることは無いが、二度と引かれないので
+          「いま掛かっている分だけ」に保つ（補正を何度変えても増えない）。
+          破棄数を `last_invalidated_masks` に残す（PUT /api/comp のレスポンス用）。
+        """
+        key = self.add_matrix(matrix, channels)
+        with self._lock:
+            return self._switch(key, self._own)
+
+    def set_own_compensation(self, own: dict[str, str]) -> str:
+        """サンプルごとの割り当て ``{sample_id: 行列の鍵}``。載っていなければ共通を使う。"""
+        with self._lock:
+            unknown = [k for k in own.values() if k != RAW_KEY and k not in self._matrices]
+            if unknown:
+                raise KeyError("未知の comp_key: %s" % unknown[0])
+            return self._switch(self.common_key, {str(k): str(v) for k, v in own.items()})
+
+    def _switch(self, common: str, own: dict[str, str]) -> str:
+        """共通の行列と割り当てを切り替える（ロックの中で呼ぶ）。"""
+        self._own = dict(own)
+        used = {k: v for k, v in own.items() if v != common}
+        if used:
+            blob = common + "".join("|%s=%s" % kv for kv in sorted(used.items()))
+            token = "g" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:15]
+            self._tokens[token] = (common, used)
+        else:
+            token = common
+        self._comp_key = token
+        for key in self.keys_in(token):
+            self._previews.pop(key, None)      # 使い始めた行列は、もう捨てない
+        n = len(self._masks)
+        for sid, cache in self._comped.items():
+            live = self.key_for(sid)
+            for k in [k for k in cache if k != live]:
+                del cache[k]
+        live = {sid: self.key_for(sid) for sid in self._meta}
+        self._masks = {k: v for k, v in self._masks.items() if live.get(k[0]) == k[1]}
+        self.last_invalidated_masks = n - len(self._masks)
+        return token
+
+    def keys_in(self, comp_key: str | None = None) -> set[str]:
+        """その comp_key で使われている行列の鍵（共通 + グループ別）。"""
+        with self._lock:
+            key = self._comp_key if comp_key is None else str(comp_key)
+            common, own = self._tokens.get(key, (key, {}))
+            return {common, *own.values()}
+
+    def key_for(self, sample_id: str, comp_key: str | None = None) -> str:
+        """そのサンプルに実際に掛ける行列の鍵。
+
+        ★列が足りない行列は掛けない（'raw' になる）。パネルの違うサンプルを
+          一緒に開いても、ほかのサンプルの補正まで止めないため。
+        """
+        with self._lock:
+            key = self._comp_key if comp_key is None else str(comp_key)
+            common, own = self._tokens.get(key, (key, {}))
+            key = own.get(sample_id, common)
+            if key == RAW_KEY:
+                return key
+            if key not in self._matrices:
+                raise KeyError("未知の comp_key: %s" % key)
+            return key if self.fits(sample_id, self._matrices[key][1]) else RAW_KEY
+
+    def fits(self, sample_id: str, names: Sequence[str]) -> bool:
+        """その行列の列が全部そろっていて、どれも蛍光（検出器）の列か。"""
+        idx = self._colidx.get(sample_id)
+        if idx is None:
+            raise KeyError("未読み込みの sample_id: %s" % sample_id)
+        chans = self._meta[sample_id].channels
+        return all(n in idx and chans[idx[n]].role in ("fluor", "detector") for n in names)
 
     def compensation(self, comp_key: str | None = None
                      ) -> tuple[np.ndarray | None, list[str]]:
-        """comp_key に対応する (行列, チャネル名) を返す。'raw' なら (None, [])。"""
+        """comp_key に対応する (行列, チャネル名) を返す。'raw' なら (None, [])。
+
+        グループ別の補正があるときの鍵を渡すと、共通の行列を返す。サンプルに掛かる
+        ものは ``compensation(key_for(sample_id, comp_key))``。
+        """
         key = self._comp_key if comp_key is None else comp_key
         with self._lock:
+            key = self._tokens.get(key, (key, {}))[0]
             if key == RAW_KEY:
                 return None, []
             if key not in self._matrices:
@@ -589,16 +790,15 @@ class EventStore:
             S, names = self._matrices[key]
             return S, list(names)
 
-    def analysis(self, sample_id: str, comp_key: str | None = None) -> np.ndarray:
-        """★ゲート・統計・描画の唯一の入口（analysis space。§3.1）。
+    def analysis(self, sample_id: str, comp_key: str | None = None) -> ColumnTable:
+        """★ゲート・統計・描画の唯一の入口（analysis space）。
 
-        蛍光列に補正を適用し scatter / Time は素通しした (N, PAR) float32
-        （Fortran order, writeable=False）。comp_key ごとに遅延計算してキャッシュする。
-        comp_key=None は現在の設定を使う。
+        補正の対象の列だけを差し替えた表（scatter / Time は元のまま）。
+        comp_key ごとに遅延計算してキャッシュする。comp_key=None は現在の設定を使う。
         """
-        key = self._comp_key if comp_key is None else comp_key
         with self._lock:
             raw = self.raw(sample_id)
+            key = self.key_for(sample_id, comp_key)
             if key == RAW_KEY:
                 return raw
             cache = self._comped.setdefault(sample_id, OrderedDict())
@@ -614,72 +814,46 @@ class EventStore:
                 cache.popitem(last=False)      # LRU を落とす
             return arr
 
-    def _compute_analysis(self, sample_id: str, raw: np.ndarray,
-                          S: np.ndarray, names: list[str]) -> np.ndarray:
-        """補正を実際に計算する。列は $PnN 名で解決する（§8.2 C4）。"""
+    def _compute_analysis(self, sample_id: str, raw: ColumnTable,
+                          S: np.ndarray, names: list[str]) -> ColumnTable:
+        """補正を実際に計算する。列は $PnN 名で解決する。"""
         colidx = self._colidx[sample_id]
-        missing = [n for n in names if n not in colidx]
-        if missing:
-            raise KeyError("補正行列のラベルがサンプルに無い: %s" % ", ".join(missing))
         chan_idx = [colidx[n] for n in names]
-
-        meta = self._meta[sample_id]
-        non_fluor = [n for n in names if not meta.channels[colidx[n]].is_fluor]
-        if non_fluor:
-            raise ValueError("蛍光でない列に補正を当てようとしている: %s"
-                             % ", ".join(non_fluor))
-
-        n = raw.shape[0]
-        out = np.empty(raw.shape, dtype=np.float32, order="F")
-        out[:] = raw                        # scatter / Time は素通し
-        idx = np.asarray(chan_idx, dtype=np.intp)
+        raw.ensure(chan_idx)
+        cols = [raw.col(j) for j in chan_idx]
+        n, k = raw.shape[0], len(chan_idx)
+        out = np.empty((n, k), dtype=np.float32, order="F")
         for a in range(0, n, self._chunk):
             b = min(a + self._chunk, n)
-            if _COMPENSATE_FN is None:
-                obs = np.asarray(raw[a:b, idx], dtype=np.float64)
-                out[a:b, idx] = _solve_true(obs, S).astype(np.float32)
-            else:
-                block = np.asarray(raw[a:b], dtype=np.float64)
-                res = np.asarray(_COMPENSATE_FN(block, S, list(chan_idx)))
-                out[a:b, idx] = res[:, idx].astype(np.float32)
-        out.flags.writeable = False
-        return out
-
-    def recompensate(self, sample_id: str | None = None,
-                     comp_key: str | None = None) -> None:
-        """キャッシュ済みの analysis 配列を捨てて次回アクセス時に再計算させる。
-
-        行列を差し替えずに（同じ comp_key のまま）再適用したいときに使う。
-        sample_id=None なら全サンプル、comp_key=None ならそのサンプルの全キー。
-        """
-        with self._lock:
-            sids = [sample_id] if sample_id is not None else list(self._comped)
-            for sid in sids:
-                cache = self._comped.get(sid)
-                if cache is None:
-                    continue
-                if comp_key is None:
-                    cache.clear()
-                else:
-                    cache.pop(comp_key, None)
+            obs = np.empty((b - a, k), dtype=np.float64)
+            for t, c in enumerate(cols):
+                obs[:, t] = c[a:b]
+            res = (_solve_true(obs, S) if _COMPENSATE_FN is None
+                   else np.asarray(_COMPENSATE_FN(obs, S, list(range(k)))))
+            out[a:b] = res.astype(np.float32)
+        return OverlayTable(raw, chan_idx, out)
 
     # ---- 列アクセス ------------------------------------------------------
 
     def column(self, sample_id: str, ch_name: str,
                comp_key: str | None = None) -> np.ndarray:
-        """analysis() の1列。$PnN 名で引く（インデックス指定は禁止。§8.1 P6）。
+        """analysis() の1列。$PnN 名で引く（インデックス指定は禁止）。
 
-        Fortran order で持っているので返るのは **連続メモリの読み取り専用ビュー**。
-        コピーは発生しない。
+        返るのは **連続メモリの読み取り専用ビュー**。コピーは発生しない。
         """
-        j = self.channel_index(sample_id, ch_name)
-        return self.analysis(sample_id, comp_key)[:, j]
+        with self._lock:                       # 列が増減しても、番号と表が食い違わないように
+            j = self.channel_index(sample_id, ch_name)
+            table = self.analysis(sample_id, comp_key)
+        return table.col(j)
 
     def columns(self, sample_id: str, ch_names: Sequence[str],
                 comp_key: str | None = None) -> list[np.ndarray]:
-        """複数列をまとめて。analysis() を1回しか引かない。"""
-        arr = self.analysis(sample_id, comp_key)
-        return [arr[:, self.channel_index(sample_id, n)] for n in ch_names]
+        """複数列をまとめて（ファイルから読む列があれば、1回で読む）。"""
+        with self._lock:
+            arr = self.analysis(sample_id, comp_key)
+            js = [self.channel_index(sample_id, n) for n in ch_names]
+        arr.ensure(js)
+        return [arr.col(j) for j in js]
 
     # ---- サブサンプリング -----------------------------------------------
 
@@ -689,7 +863,7 @@ class EventStore:
 
         ★用途はドットプロットの見た目と対話中のプレビューだけ。
           密度グリッド（bin2d）には **絶対に使わない**。20万点に間引くと密度が
-          24% ずれる（§8.5 R2）。
+          24% ずれる。
         seed 固定で決定的。mask を渡すとその母集団の中から選ぶ。
         n が母集団以上なら全インデックスをそのまま返す。
         """
@@ -724,7 +898,7 @@ class EventStore:
 
         comp_key は **このマスクを計算した analysis space**。省略時は現在値。
 
-        ★現在の comp_key と違うキーでの書き込みは捨てる。ゲートの再計算は
+        ★いま掛かっている補正と違うキーでの書き込みは捨てる。ゲートの再計算は
           ロックの外で1ゲートずつ進むので、途中で PUT /api/comp が入ると
           「古い空間で計算したマスクを、破棄が済んだ後に書き戻す」が起きる。
           捨てないとキャッシュが古い空間のマスクで埋まり直し、新しい comp_key の
@@ -739,8 +913,8 @@ class EventStore:
                              % (m.shape, meta.n_events))
         packed = np.packbits(m).tobytes()      # 重いのでロックの外で作る
         with self._lock:
-            key = self._comp_key if comp_key is None else str(comp_key)
-            if key != self._comp_key:
+            key = self.key_for(sample_id, comp_key)
+            if key != self.key_for(sample_id):
                 return                          # 世代遅れの書き込み。捨てる
             self._masks[(sample_id, key, gate_id)] = (packed, meta.n_events)
 
@@ -748,8 +922,7 @@ class EventStore:
                  comp_key: str | None = None) -> np.ndarray | None:
         """comp_key の下で計算したマスク。無ければ None（comp_key 省略時は現在値）。"""
         with self._lock:
-            key = self._comp_key if comp_key is None else str(comp_key)
-            got = self._masks.get((sample_id, key, gate_id))
+            got = self._masks.get((sample_id, self.key_for(sample_id, comp_key), gate_id))
         if got is None:
             return None
         buf, n = got
@@ -769,8 +942,7 @@ class EventStore:
         そのために全ゲートを展開しないで済むように分けてある。
         """
         with self._lock:
-            key = self._comp_key if comp_key is None else str(comp_key)
-            return (sample_id, key, gate_id) in self._masks
+            return (sample_id, self.key_for(sample_id, comp_key), gate_id) in self._masks
 
     def set_gate_parents(self, parents: dict) -> None:
         """ゲート木の親子関係を登録する（invalidate_masks が子孫を辿るため）。

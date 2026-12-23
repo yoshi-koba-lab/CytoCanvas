@@ -1,0 +1,159 @@
+/* =============================================================================
+   統計の画面（components/stats）。左に表、右にグラフ。
+   ========================================================================== */
+.stv {
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.stv.resizing { cursor: col-resize; user-select: none; }
+.stv-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface-1);
+}
+.stv-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+
+/* ---- 表 ------------------------------------------------------------------ */
+.stv-table {
+  width: auto;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.stv-table th,
+.stv-table td {
+  height: var(--control-h);
+  padding: 0 var(--sp-4);
+  border-bottom: 1px solid var(--line-faint);
+  background: var(--surface-1);
+  text-align: right;
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: nowrap;
+  font-size: inherit;
+  font-weight: var(--fw-normal);
+  color: var(--text);
+}
+/* 見出しの2行と、サンプルの列は、送っても残る */
+.stv-table thead th { position: sticky; z-index: 2; color: var(--text-2); }
+.stv-table thead tr:first-child th { top: 0; }
+.stv-table thead tr:nth-child(2) th { top: var(--control-h); }
+.stv-table .stv-name {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  width: 13rem;
+  min-width: 9rem;
+  max-width: 18rem;
+  text-align: left;
+}
+.stv-table thead .stv-name { z-index: 3; vertical-align: bottom; padding-bottom: var(--sp-2); font-size: var(--fs-xs); }
+.stv-name > div,
+.stv-pop > span,
+.stv-group button,
+.stv-col > div {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+.stv-table .stv-pop {
+  border-left: 1px solid var(--line-faint);
+  text-align: left;
+  font-weight: var(--fw-semi);
+  color: var(--text);
+}
+.stv-pop > span { max-width: 14rem; }
+.stv-table .stv-col { min-width: 6.5rem; padding: 0 0 0 var(--sp-2); cursor: grab; }
+.stv-col > div { justify-content: flex-end; gap: 0; }
+.stv-head,
+.stv-head[aria-pressed="true"] {
+  height: var(--control-h-sm);
+  padding: 0 var(--sp-4) 0 var(--sp-1);
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+  font-size: var(--fs-xs);
+  color: inherit;
+}
+.stv-head:hover:not(:disabled) { border-color: transparent; background: none; color: var(--text); }
+.stv-table .stv-col.on { box-shadow: inset 0 -2px 0 var(--accent); }
+.stv-table .stv-col.on .stv-head { color: var(--accent); font-weight: var(--fw-semi); }
+.stv-more { opacity: 0; }
+.stv-col:hover .stv-more,
+.stv-more:focus-visible { opacity: 1; }
+.stv-table .stv-col.before { box-shadow: inset 2px 0 0 var(--accent); }
+.stv-table .stv-col.after { box-shadow: inset -2px 0 0 var(--accent); }
+
+.stv-table input[type="checkbox"] { flex: none; margin: 0; }
+.stv-table tbody tr:not(.stv-group) { cursor: pointer; }
+.stv-table tbody tr:not(.stv-group):hover > *,
+.stv-table tbody tr.hot > * { background: var(--surface-2); }
+.stv-table tbody tr.sel > .stv-name { box-shadow: inset 2px 0 0 var(--accent); font-weight: var(--fw-semi); }
+.stv-table tbody tr.off > * { color: var(--text-3); }
+.stv-table tbody tr.off > .stv-name { font-weight: var(--fw-normal); }
+.stv-table td.wait { color: var(--text-3); }
+.stv-table .badge { flex: none; }
+
+.stv-table .stv-group > * { background: var(--surface-2); font-weight: var(--fw-semi); }
+.stv-group small { font-size: var(--fs-xs); font-weight: var(--fw-normal); color: var(--text-2); }
+.stv-group button {
+  flex: 1 1 auto;
+  height: var(--control-h-sm);
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font-weight: inherit;
+  justify-content: flex-start;
+  gap: var(--sp-2);
+}
+.stv-group button:hover:not(:disabled) { background: none; color: var(--text); }
+.stv-name .sl-n { margin-left: auto; }
+
+/* ---- グラフ --------------------------------------------------------------- */
+.stv-chartlist {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: var(--sp-6);
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: var(--sp-5);
+  overflow: auto;
+}
+.stv-chart { position: relative; flex: none; margin: 0; }
+.stv-chart svg { display: block; }
+.stv-chart figcaption {
+  position: absolute;
+  z-index: 1;
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+  box-shadow: var(--ring), var(--shadow-md);
+  font-size: var(--fs-xs);
+  white-space: pre;
+  pointer-events: none;
+}
+.stv-hot { fill: none; stroke: var(--accent); stroke-width: 1.5; pointer-events: none; }
+
+/* ---- 列を選ぶ小窓 ---------------------------------------------------------- */
+.colpick { --list-h: min(25rem, calc(100vh - 14rem)); position: fixed; width: 40rem; max-width: calc(100vw - 1rem); padding: var(--sp-5); }
+.colpick-cols { display: grid; grid-template-columns: 1.1fr 1fr 1.1fr; gap: var(--sp-5); }
+.colpick fieldset { min-width: 0; margin: 0; padding: 0; border: none; }
+.colpick fieldset:disabled { opacity: 0.4; }
+.colpick legend { padding: 0 0 var(--sp-3); font-size: var(--fs-xs); font-weight: var(--fw-semi); color: var(--text-2); }
+.colpick .sl-find { margin: 0 0 var(--sp-3); }
+.colpick-list { height: var(--list-h); overflow-y: auto; }
+.colpick fieldset:has(.sl-find) .colpick-list { height: calc(var(--list-h) - var(--control-h-sm) - var(--sp-3)); }
+.colpick .chk { display: flex; align-items: center; gap: var(--sp-3); height: var(--control-h-sm); font-size: var(--fs-sm); }
+.colpick .chk input { flex: none; }
+.colpick select { width: 100%; height: var(--control-h-sm); margin: 0 0 var(--sp-2); }
+.colpick-sec { display: flex; justify-content: space-between; }
+.colpick-ref { display: grid; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-2); }
+.colpick-foot { display: flex; justify-content: flex-end; gap: var(--sp-3); margin-top: var(--sp-5); }

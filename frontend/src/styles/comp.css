@@ -1,1501 +1,517 @@
-/* =============================================================================
-   CytoCanvas — 補正（スピルオーバー行列）
-   =============================================================================
-   ★対象は CompView.tsx（全幅の行列画面）/ CompEditor.tsx（サイドバー要約）/
-     CompDragLayer.tsx（プロット上のドラッグ層）の3つだけ。
-   ★色・影・所要時間は styles/tokens.css からしか取らない。ここに 16 進数を
-     書き始めた時点でテーマ切替が壊れる。トークンに無い概念（出所の色分け・
-     値の大きさの濃淡）は、**既存トークンから派生した局所変数**として
-     この先頭でいちど定義し、以降はその変数だけを使う。
+/* 補正の画面（components/comp/）。プロットの上で合わせる方は comp-drag.css。 */
 
-   ★共有プリミティブ（base.css の .hint / .chtable / .panel-actions / .badge /
-     .dot / .card / .eyebrow / .truncate / .spinner）は **使う側**に回り、
-     ここで再定義しない。.chtable は ChannelPanel / StatsTable も使っているので、
-     密度や余白を変えたくなったら .comp-table を**重ねて**書く
-     （<table class="chtable comp-table">）。.chtable 自体を触らない。
-   ★逆に、補正画面にしか無いもの（行列のセル・出所の帯・採否の裁定・
-     未適用バー・ドラッグ層）は全部このファイルに閉じる。以前は
-     コンポーネント側のインライン style に散っていて、暗いテーマにすると
-     行列が白飛びした。
-   ========================================================================== */
+/* ---- 値がどこから来たか ------------------------------------------------------
+   ★どのマスを誰が決めたかは論文で問われる。色はマスの左端の帯だけに使い、
+     マスの地の色は値の大きさに使う（両方を地の色にすると、どちらも読めない）。 */
+.prov-self,
+.prov-default { --prov: var(--line-strong); }
+.prov-file { --prov: var(--prov-file); }
+.prov-measured { --prov: var(--prov-measured); }
+.prov-manual { --prov: var(--prov-manual); }
 
-/* -----------------------------------------------------------------------------
-   出所（provenance）の色分け
-   ★論文で「どのセルを誰が決めたか」を問われるので、この色分けは機能であって
-     装飾ではない。ただし**セル全面の塗り**にすると値の大きさの濃淡と喧嘩して
-     どちらも読めなくなるので、色は**左端 2px の帯**だけが持つ（下の .comp-cell::after）。
-   ★色は tokens.css の出所専用の3色（--prov-file / -measured / -manual）。
-     状態色（ok / warn）を借りると「手で決めた値」が警告に、「測った値」が
-     合格に読めてしまう。self/default（構造・未記録）は text-3 で目立たせない。
-   -------------------------------------------------------------------------- */
-.comp-prov-self,
-.comp-prov-default {
-  --prov: var(--text-3);
-}
-.comp-prov-file {
-  --prov: var(--prov-file);
-}
-.comp-prov-measured {
-  --prov: var(--prov-measured);
-}
-.comp-prov-manual {
-  --prov: var(--prov-manual);
-}
-
-/* 出所を **バッジ**として出す場所（候補パネルの現在値・内訳の「実測 n」）。
-   .badge（base.css）の枠と文字だけ --prov に差し替える。 */
-.badge.comp-prov-self,
-.badge.comp-prov-file,
-.badge.comp-prov-measured,
-.badge.comp-prov-manual,
-.badge.comp-prov-default {
-  background: var(--surface-2);
-  border-color: var(--line);
-  color: var(--prov);
-}
-/* 出所を文字色で示す最小形（凡例・候補表の出所名）。 */
-.comp-legend .src,
-.comp-table .src {
-  color: var(--prov);
-  font-weight: var(--fw-medium);
-}
-
-/* =============================================================================
-   全幅の補正画面（CompView）
-   ========================================================================== */
-.comp-view {
+/* ---- 画面の骨組み ------------------------------------------------------------ */
+.cv {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-width: 0;
   min-height: 0;
-  background: var(--bg);
 }
-
-/* ---- 上のツールバー ---------------------------------------------------------
-   ★1段に収める。折り返すとプロット領域が動いて、行列を見ながらの作業で
-     クリック位置が変わる。入らないときは横スクロールさせる。 */
-/* ★base.css の .panel-actions（共有）と組で使い、ここでは補正画面に固有の
-   差分だけを書く: 折り返さない・入らなければ横に流す・面を1枚立てる。 */
-.comp-bar {
+.cv-bar {
   flex: none;
-  flex-wrap: nowrap;
-  border-bottom-color: var(--line);
-  background: var(--surface-1);
-  box-shadow: var(--ring);
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-.comp-bar-id {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-  flex: none;
-  margin-right: var(--sp-2);
-}
-.comp-bar-title {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  color: var(--text);
+  gap: var(--sp-4);
+  padding: var(--sp-3) var(--sp-5);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-1);
+}
+.cv-bar h2 {
+  margin: 0;
   font-size: var(--fs-md);
   font-weight: var(--fw-semi);
-  letter-spacing: -0.01em;
+}
+.cv-bar select { max-width: 15rem; }
+.cv-bar button { white-space: nowrap; }
+.cv-n {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
   white-space: nowrap;
 }
-.comp-bar-title > svg {
-  color: var(--accent);
-}
-.comp-bar-meta {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  white-space: nowrap;
-}
-.comp-bar-spacer {
-  flex: 1;
-  min-width: var(--sp-4);
-}
-/* 土台にするファイルの選択。長いファイル名でツールバーが伸びるのを止める。 */
-.comp-bar > select {
-  max-width: 200px;
-}
-
-/* ---- 中段: 3カラム（対照 / 行列 / 診断）------------------------------------
-   ★行列は「本来の大きさ」で見せるのが全幅画面の存在理由なので、中央だけを
-     伸縮させ、左右のレールは固定幅にする。 */
-.comp-body {
+.cv-gap { flex: 1; }
+.cv-body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) 304px;
-}
-.comp-rail {
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  background: var(--surface-1);
-}
-.comp-rail.left {
-  border-right: 1px solid var(--line);
-}
-.comp-rail.right {
-  border-left: 1px solid var(--line);
-}
-.comp-main {
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  padding: var(--sp-5) var(--sp-5) var(--sp-7);
+  grid-template-columns: 17rem minmax(0, 1fr) 20.3125rem;
 }
 
-/* レール内の小見出し。面を1段上げて「ここから別の話」と分からせる。 */
-.comp-rail-head {
-  position: sticky;
-  top: 0;
-  z-index: var(--z-sticky);
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-4) var(--sp-5);
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--line);
-}
-.comp-rail-head + .comp-rail-body,
-.comp-rail-body {
-  padding: var(--sp-4) var(--sp-5) var(--sp-6);
-}
-
-/* ---- 補正画面の中の説明文 ---------------------------------------------------
-   ★補足文の本体は base.css の **.hint**（共有プリミティブ）。ここでは
-     補正画面に固有の追加だけを書く。.hint を上書きしない（他の領域も使う）。 */
-.comp-view .hint:first-child,
-.comp-card-body > .hint:first-child,
-.comp-rail-body > .hint:first-child {
-  margin-top: 0;
-}
-.comp-view .hint b {
-  color: var(--text);
-  font-weight: var(--fw-semi);
-}
-.comp-view .hint code {
-  padding: 0 var(--sp-2);
-  border-radius: var(--r-xs);
-  background: var(--surface-3);
-  color: var(--text);
-}
-/*
-  読み落とすと**採否の判断を誤る**注記。左端に色の帯を付けて面を1段上げる。
-  ★.hint と組で使う（<div class="hint comp-flag">）。
-*/
-.comp-flag {
-  padding: var(--sp-3) var(--sp-4);
-  border-left: 2px solid var(--info);
-  border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  background: var(--surface-2);
-}
-.comp-flag.warn {
-  border-left-color: var(--warn);
-  /* ★不透明面。半透明だと下の行列や密度プロットが文字の後ろに透ける。 */
-  background: var(--warn-surface);
-}
-
-/* ---- 向きの表示（行 = 送り手 / 列 = 受け手）--------------------------------
-   ★この向きを間違えると行列が転置されて全チャネルが壊れる。常時出す。 */
-.comp-axis-legend {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-3) var(--sp-5);
-  margin-bottom: var(--sp-4);
-}
-.comp-axis-legend .comp-axis-dir {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-}
-.comp-axis-legend .comp-axis-dir b {
-  color: var(--text);
-  font-weight: var(--fw-semi);
-}
-
-/* =============================================================================
-   12×12 の行列（この画面の主役）
-   ========================================================================== */
-.comp-matrix {
-  position: relative;
-  border: 1px solid var(--line);
-  border-radius: var(--r-lg);
-  background: var(--surface-1);
-  box-shadow: var(--ring), var(--shadow-md);
-  overflow: auto;
-  /* 角丸の内側にスクロールを収める（ヘッダのstickyが角から溢れるのを防ぐ） */
-  isolation: isolate;
-}
-/* QC がエラーを出している行列は、表そのものを赤く縁取る。
-   ★「見落とせない」ことが要件。数値だけ直しても採否の判断を誤る。 */
-.comp-matrix.has-err {
-  border-color: var(--err);
-}
-
-.comp-mx {
-  /*
-    ★base.css の table は width:100%。それだけだと 12 列が均等に潰れて値が
-      読めなくなるので、**下限**を決めて足りなければ横スクロールさせる
-      （max-content にしないのは、中央カラムに余裕があるときは行列を
-      いっぱいに広げたいから ― それが全幅画面を作った理由）。
-  */
-  width: 100%;
-  table-layout: fixed;
-  border-collapse: separate;
-  border-spacing: 0;
-  min-width: calc(var(--comp-head-w) + var(--comp-cols, 12) * var(--comp-cell-w));
-  --comp-head-w: 104px;
-  --comp-cell-w: 52px;
-  font-size: var(--fs-xs);
-}
-/* ★候補が2つ（F と 実）出るセルでも切れない幅。中央カラムには収まる。 */
-.comp-mx.with-cand {
-  --comp-cell-w: 66px;
-}
-/* base.css の行ホバーは十字（.cross）と喧嘩する。セルが自前で面を持つので消す。 */
-.comp-mx tbody tr:hover {
-  background: transparent;
-}
-/* 行見出しの列幅。table-layout:fixed なので colgroup が効く。 */
-.comp-mx col.comp-mx-headcol {
-  width: var(--comp-head-w);
-}
-
-/* ---- 見出し ----------------------------------------------------------------
-   ★base.css の th は「表のヘッダ」として大文字化＋字間を広げるが、ここは
-     **色素名**（PerCP-Cy5.5 など）なので大文字化してはいけない（別の名前に見える）。
-     字間も 12 列では致命的に効くので戻す。 */
-.comp-mx th {
-  padding: var(--sp-2) var(--sp-3);
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-family: var(--font-sans);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-medium);
-  letter-spacing: 0;
-  text-transform: none;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-/*
-  ★重なりの順番は 1つの表の中だけで完結させる（アプリ全体の --z-* とは別問題）。
-    選択セル(1) < 行見出し(3) < 列見出し(4) < 左上の角(5)。
-    選択セルを見出しより上に積むと、スクロールしたときに選択枠が
-    貼り付いた見出しの上に乗って見出しが読めなくなる。
-*/
-/* 列見出し（受け手＝検出器）。上に貼り付く。 */
-.comp-mx thead th {
-  position: sticky;
-  top: 0;
-  z-index: 4;
-  text-align: center;
-}
-/* 行見出し（送り手＝色素の主検出器）。左に貼り付く。
-   ★base の th は top:0／z-index:var(--z-sticky) なので、打ち消さないと
-     行見出しが上端に寄り、列見出しと同じ高さで争う。 */
-.comp-mx tbody th {
-  position: sticky;
-  top: auto;
-  left: 0;
-  z-index: 3;
-  border-right: 1px solid var(--line);
-  text-align: left;
-}
-/* 左上の角。縦横どちらのstickyより手前。 */
-.comp-mx thead th.comp-mx-corner {
-  left: 0;
-  z-index: 5;
-  padding: var(--sp-2) var(--sp-3);
-  border-right: 1px solid var(--line);
-  background: var(--surface-3);
-  /* 「行 ╲ 列」を1本の細い対角線で示す。文字を足さずに向きが読める。 */
-  background-image: linear-gradient(
-    to top right,
-    transparent calc(50% - 0.5px),
-    var(--line-strong) 50%,
-    transparent calc(50% + 0.5px)
-  );
-}
-.comp-mx-corner-in {
+/* ---- 左: 単染色 -------------------------------------------------------------- */
+.cc {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-1);
-  font-size: var(--fs-2xs);
-  line-height: 1.15;
-}
-.comp-mx-corner-in > .row {
-  align-self: flex-start;
-  color: var(--text-2);
-}
-.comp-mx-corner-in > .col {
-  align-self: flex-end;
-  color: var(--text-2);
-}
-
-/* 選択中・ホバー中の行/列の見出し（十字の端）。 */
-.comp-mx th.cross {
-  background: var(--accent-bg);
-  color: var(--accent);
-  font-weight: var(--fw-semi);
-}
-.comp-mx thead th.cross {
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
-.comp-mx tbody th.cross {
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-
-/* ---- セル ------------------------------------------------------------------ */
-.comp-cell {
-  position: relative;
-  padding: 0;
-  border-bottom: 1px solid var(--line-faint);
-  border-right: 1px solid var(--line-faint);
+  min-height: 0;
+  border-right: 1px solid var(--line);
   background: var(--surface-1);
-  vertical-align: top;
 }
-/*
-  値の大きさ（ヒートマップの層）。
-  ★JS が入れる --comp-heat は **データ**（色ではない）。min(|v|,1) を
-    知覚的に効く曲線（√）に直した 0..1 で、濃度だけを決める。
-    行列の非対角は 0〜0.5 に集中するので、線形のまま濃度に掛けると
-    **全部ほぼ透明**になり「大きい漏れ込みが目に飛び込む」目的を果たさない。
-  ★以前は下端に長さのバーも足していたが、右揃えの数字の左に短い線が出て
-    **マイナス記号に見えた**うえ、面の濃淡と情報が二重だった。面だけにする。
-  ★>1 を異常として赤くしない（§2-A。PerCP-Cy5.5→BV711=2.86 は実在の値）。
-    尺度の上限に張り付くだけ。
-*/
-.comp-cell::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: var(--accent);
-  opacity: calc(var(--comp-heat, 0) * 0.42);
-  pointer-events: none;
-}
-/* 出所の帯（左端）。★全面の塗りにすると上のヒートと喧嘩する。 */
-.comp-cell::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--prov);
-  pointer-events: none;
-}
-/* 対角と「出所の記録なし」は帯を出さない。144セル全部に帯が出ると、
-   本当に人の手が入ったセルが埋もれる。 */
-.comp-cell.comp-prov-self::after,
-.comp-cell.comp-prov-default::after {
-  display: none;
-}
-
-/* 対角（1.0 固定）。データではなく行列の骨格なので、面を上げて沈ませる。 */
-.comp-cell.diag {
-  background: var(--surface-3);
-}
-.comp-cell.diag::before {
-  display: none;
-}
-
-/* 十字（選択セルの行と列）。12×12 でどのペアを触っているかを見失わないため。 */
-.comp-cell.cross {
-  background: var(--surface-hover);
-}
-.comp-cell.diag.cross {
-  background: var(--surface-active);
-}
-/* 選択セル本体。
-   ★border を太らせると table-layout:fixed でも 1px ずれて表が揺れる。
-     outline は版面を動かさない。 */
-.comp-cell.sel {
-  z-index: 1;
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-  background: var(--accent-bg);
-}
-/* 非対角が負。漏れ込みは物理的に負にならない（過剰補正）。ここは異常。 */
-.comp-cell.neg::before {
-  background: var(--err);
-  opacity: 0.28;
-}
-
-.comp-cell-in {
-  position: relative;
-  z-index: 1;
-  display: block;
-  width: 100%;
-  /* ★base.css の入力欄は --control-h(26px)。12行×26px では行列が縦に伸びて
-     一画面に収まらないので、セル内の編集欄だけ --control-h-xs にする。 */
-  height: var(--control-h-xs);
-  padding: 0 var(--sp-3) 0 var(--sp-4);
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  font-family: var(--font-mono);
+.cside-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-5) var(--sp-3);
+  color: var(--text-2);
   font-size: var(--fs-xs);
+  font-weight: var(--fw-semi);
+}
+.cside-n {
+  color: var(--text-3);
+  font-weight: var(--fw-normal);
   font-variant-numeric: tabular-nums;
-  line-height: 1.35;
-  text-align: right;
-  cursor: text;
 }
-/* 小さい値は沈め、効いている値だけ前に出す。行列全体の「形」が一目で分かる。 */
-.comp-cell-in.small {
-  color: var(--text-3);
-}
-.comp-cell-in.strong {
-  color: var(--text);
-  font-weight: var(--fw-semi);
-}
-.comp-cell-in.over {
-  color: var(--accent);
-  font-weight: var(--fw-bold);
-}
-.comp-cell-in.negv {
-  color: var(--err);
-  font-weight: var(--fw-semi);
-}
-.comp-cell.diag .comp-cell-in {
-  color: var(--text-3);
-  font-weight: var(--fw-normal);
-  cursor: default;
-}
-.comp-cell-in:focus {
-  background: var(--surface-active);
-}
-
-/* セル内の候補（F=ファイル値 / 実=単染色の実測値）。クリックで採用。 */
-/*
-  ★候補が2つとも「現在値と違う」セルでは 66px に2つの数値が入らない。
-    切り詰めると **値が嘘になる**（0.0495 が "0.04…" に見える）ので、
-    切らずに2段へ折り返す。その行だけ背が高くなるが、読み違いよりましである。
-*/
-.comp-chips {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 0 var(--sp-2);
-  /* ★空でも高さを保つ。行ごとに高さが変わると 12 行の表が波打って読めない。 */
-  min-height: 12px;
-  padding: 0 var(--sp-2) var(--sp-1);
-  overflow: hidden;
-}
-/*
-  候補チップ。
-  ★**枠も面も持たせない**。以前は 1px の枠 + 面を付けていて、144セル×2個の
-    箱が行列を埋め尽くし、肝心の値と濃淡が完全に埋もれた（実測: 画面で最初に
-    目に入るのが候補の箱だった）。ここに要るのは「別の説がある」という
-    合図だけなので、**小さな色つきの数字**に留める。
-  ★採用中の候補は JSX 側で描かない（出所は左端の帯が既に言っている）。
-    ここに出るチップは常に「押せば値が変わる」もの。
-*/
-button.comp-chip {
-  height: auto;
-  /* 折り返して出すので、数値は切らない。 */
-  flex: none;
-  min-width: 0;
-  padding: 0;
-  border: none;
-  border-radius: var(--r-xs);
-  background: transparent;
-  box-shadow: none;
-  color: var(--prov);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-normal);
-  line-height: 12px;
-  opacity: 0.85;
-}
-button.comp-chip:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--prov);
-  opacity: 1;
-  text-decoration: underline;
-}
-/* ★セル内では 1px 沈ませない（押すたびに行列が波打つ）。base.css は transform
-   ではなく個別プロパティの translate を使うので、打ち消しも translate で書く。 */
-button.comp-chip:active:not(:disabled) {
-  translate: none;
-}
-/*
-  ★フォーカスリングを明示的に戻す。セル欄とチップは base.css の box-shadow
-    （--ring）を打ち消しているので、詳細度で :focus-visible にも勝ってしまい、
-    キーボードで 12×12 を辿ったときに現在位置が消える。
-  ★リングはセルの外にはみ出すので、重なり順を上げて隣のセルに切られないようにする。
-*/
-.comp-cell-in:focus-visible,
-button.comp-chip:focus-visible {
-  position: relative;
-  z-index: 2;
-  box-shadow: var(--focus);
-}
-
-
-
-/* ---- 凡例 ------------------------------------------------------------------ */
-.comp-legend {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-3) var(--sp-5);
-  margin-bottom: var(--sp-4);
-  font-size: var(--fs-2xs);
-}
-.comp-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  color: var(--text-2);
-}
-/* セルと同じ言語（左端の帯）で示す。凡例だけ別記号にすると対応が読めない。 */
-.comp-legend-swatch {
-  flex: none;
-  width: 16px;
-  height: 12px;
-  border-radius: var(--r-xs);
-  background: var(--surface-2);
-  border-left: 3px solid var(--prov);
-}
-/* 値の大きさの尺度。★セルと同じ計算（アクセント1色を最大32%の濃度で重ねる）
-   を実物で見せる。色を混ぜた別の値を書くと凡例と本体がずれる。 */
-.comp-legend-ramp {
-  position: relative;
-  flex: none;
-  width: 42px;
-  height: 8px;
-  border-radius: var(--r-full);
-  background: var(--surface-2);
-  overflow: hidden;
-}
-.comp-legend-ramp::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(to right, transparent, var(--accent));
-  opacity: 0.32;
-}
-
-/* ---- 手入力エントリの一覧 -------------------------------------------------- */
-.comp-manual-note {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-4);
-  margin-bottom: var(--sp-4);
-  padding: var(--sp-3) var(--sp-4);
-  border-left: 2px solid var(--warn);
-  border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  /* ★不透明面（--warn-bg は半透明なので、下の行列が透ける）。 */
-  background: var(--warn-surface);
-  color: var(--text-2);
-  font-size: var(--fs-2xs);
-  line-height: var(--lh-normal);
-}
-.comp-manual-note .list {
-  min-width: 0;
-  font-family: var(--font-mono);
-  color: var(--text);
-}
-
-/* =============================================================================
-   候補パネル（選択セルの全候補）/ まとめて採用 / メモ
-   ========================================================================== */
-.comp-card {
-  margin-top: var(--sp-5);
-  border: 1px solid var(--line);
-  border-radius: var(--r-lg);
-  background: var(--surface-1);
-  box-shadow: var(--ring), var(--shadow-sm);
-  overflow: hidden;
-}
-.comp-card-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-3) var(--sp-4);
-  padding: var(--sp-4) var(--sp-5);
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-2);
-}
-.comp-card-head .pair {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semi);
-}
-.comp-card-head .pair .arrow {
-  color: var(--text-3);
-}
-.comp-card-body {
-  padding: var(--sp-4) var(--sp-5) var(--sp-5);
-}
-/* details/summary を同じカードの語彙で。 */
-details.comp-card > summary {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-4) var(--sp-5);
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-medium);
-  cursor: pointer;
-  user-select: none;
+.cc-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0 var(--sp-4) var(--sp-4);
+  overflow-y: auto;
   list-style: none;
 }
-details.comp-card > summary::-webkit-details-marker {
-  display: none;
-}
-details.comp-card > summary::before {
-  content: "";
-  flex: none;
-  width: 0;
-  height: 0;
-  border-style: solid;
-  border-width: 4px 0 4px 5px;
-  border-color: transparent transparent transparent var(--text-3);
-  /* ★transform ではなく個別プロパティ。base.css / panels.css と同じ作法。 */
-  transition: rotate var(--t-fast) var(--ease);
-}
-details.comp-card[open] > summary::before {
-  rotate: 90deg;
-}
-details.comp-card[open] > summary {
-  border-bottom: 1px solid var(--line);
-}
-
-/* 表（候補・対照・ノイズ増幅）。
-   ★密度は base.css の **.chtable**（共有プリミティブ）が持つ。ChannelPanel /
-     StatsTable も同じものを使うので、.chtable 自体をここで書き換えない。
-     JSX 側は class="chtable comp-table" と組で付け、ここは意味づけだけ足す。 */
-.comp-table th {
-  letter-spacing: var(--ls-label);
-}
-.comp-table td,
-.comp-table th {
-  font-variant-numeric: tabular-nums;
-}
-/* 出所名・注記の列は折り返す（.chtable の既定は nowrap）。 */
-.comp-table td:first-child {
-  white-space: normal;
-}
-/* いま採用している候補の行。 */
-.comp-table tr.current > td {
-  background: var(--accent-bg);
-}
-.comp-table tr.current:hover > td {
-  background: var(--accent-bg);
-}
-.comp-table .src {
-  color: var(--prov);
-  font-weight: var(--fw-medium);
-}
-.comp-table .sub {
-  margin-top: var(--sp-1);
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-  line-height: var(--lh-tight);
-  white-space: normal;
-}
-.comp-table td.empty {
-  color: var(--text-3);
-  text-align: left;
-}
-.comp-table .delta.up {
-  color: var(--warn);
-}
-.comp-table .delta.down {
-  color: var(--accent);
-}
-/* ★「気づかせるための数字」。既定色のままだと 3.8 倍が 1.0 倍と同じ濃さで並ぶ。 */
-.comp-table td.sev-warn {
-  color: var(--warn);
-}
-.comp-table td.sev-err {
-  color: var(--err);
-  font-weight: var(--fw-semi);
-}
-/* 段階つきの数値セルでは、点と数字を右端にそろえる。 */
-.comp-table td.sev-err > .dot {
-  display: inline-block;
-  margin-right: var(--sp-2);
-  vertical-align: middle;
-}
-
-/* 手入力の行。 */
-.comp-manual-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  margin-top: var(--sp-5);
-  padding-top: var(--sp-4);
-  border-top: 1px solid var(--line-faint);
-}
-.comp-manual-row input[type="number"] {
-  width: 96px;
-}
-
-/* まとめて採用のボタンの縦積み。 */
-.comp-stack {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: var(--sp-3);
-}
-.comp-stack > button {
-  justify-content: space-between;
-  height: auto;
-  min-height: 26px;
-  padding: var(--sp-3) var(--sp-4);
-  text-align: left;
-  white-space: normal;
-}
-
-.comp-notes-area {
-  width: 100%;
-  min-height: 62px;
-  font-family: var(--font-sans);
-  font-size: var(--fs-sm);
-}
-
-/* =============================================================================
-   左レール: 対照の割り当て / 推定パラメータ
-   ========================================================================== */
-/*
-  対照の割り当て。
-  ★2列の表をやめてカードにした。280px の中に「サンプル名」と「役割の
-    セレクト」を横に並べると、どちらも切れて**どのチューブに何を割り当てたか
-    読めない**（実測: セレクトが「単染色: C」で切れていた）。
-*/
-.comp-assign {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-}
-.comp-assign-row {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-4);
-  border-left: 2px solid transparent;
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  box-shadow: var(--ring);
-  transition: background var(--t-fast) var(--ease);
-}
-.comp-assign-row:hover {
-  background: var(--surface-hover);
-}
-/* 役割が決まっている行に印。★「どのチューブを実際に使うのか」が一目で要る。 */
-.comp-assign-row.on {
-  border-left-color: var(--accent);
-}
-.comp-assign-row.unst {
-  border-left-color: var(--text-3);
-}
-.comp-assign-name {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  min-width: 0;
-  color: var(--text);
-  font-size: var(--fs-xs);
-}
-.comp-assign-name > .nm {
-  min-width: 0;
-}
-.comp-assign-row > select {
-  width: 100%;
-  height: var(--control-h-sm);
-  font-size: var(--fs-xs);
-}
-.comp-rail .comp-table select {
-  max-width: 100%;
-  height: var(--control-h-sm);
-  font-size: var(--fs-xs);
-}
-
-/* パラメータ。ラベルと値を2列に揃えると「設定盤」に見える。 */
-.comp-fields {
+.cc-list li {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--sp-3) var(--sp-4);
-}
-.comp-fields > label {
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  cursor: default;
-}
-.comp-fields > .val {
-  justify-self: end;
-}
-.comp-fields select {
-  height: var(--control-h-sm);
-  max-width: 164px;
-  font-size: var(--fs-xs);
-}
-.comp-fields input[type="number"] {
-  height: var(--control-h-sm);
-  width: 64px;
-}
-
-/* 対照ごとの内訳（再計算の結果）。 */
-.comp-run {
-  margin-bottom: var(--sp-5);
-  padding-bottom: var(--sp-4);
-  border-bottom: 1px solid var(--line-faint);
-}
-.comp-run:last-child {
-  margin-bottom: 0;
-  border-bottom: none;
-}
-.comp-run-title {
-  display: flex;
+  grid-template-columns: minmax(0, 1fr) auto 7.25rem;
   align-items: center;
   gap: var(--sp-3);
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semi);
+  min-height: 1.75rem;
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-sm);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
 }
-.comp-chiprow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-  margin: var(--sp-3) 0;
+.cc-list li.on { color: var(--text); }
+.cc-list li:hover { background: var(--surface-hover); }
+.cc-list select {
+  grid-column: 3;
+  width: 100%;
+  height: var(--control-h-sm);
+  font-size: var(--fs-xs);
 }
-
-/* =============================================================================
-   右レール: 診断（QC / 残差）
-   ★「この行列を使ってよいか」を最初の一画面で言い切る。数値の羅列にしない。
-   ========================================================================== */
-.comp-verdict {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-4);
-  padding: var(--sp-4) var(--sp-5);
-  border-left: 3px solid var(--line-strong);
-  background: var(--surface-2);
+.cc-list li:not(.on) select {
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--text-3);
 }
-.comp-verdict .body {
-  min-width: 0;
-}
-.comp-verdict .head {
+.cc-got {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  color: var(--text);
-  font-size: var(--fs-md);
-  font-weight: var(--fw-semi);
-}
-.comp-verdict .sub {
-  margin-top: var(--sp-2);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  line-height: var(--lh-normal);
-}
-/* ★採否の裁定は**不透明**な面で出す（半透明だと下の面と混ざって、
-   合格と不合格の面の差が弱くなる）。 */
-.comp-verdict.ok {
-  border-left-color: var(--ok);
-  background: var(--ok-surface);
-}
-.comp-verdict.ok .head {
-  color: var(--ok);
-}
-.comp-verdict.warn {
-  border-left-color: var(--warn);
-  background: var(--warn-surface);
-}
-.comp-verdict.warn .head {
-  color: var(--warn);
-}
-.comp-verdict.err {
-  border-left-color: var(--err);
-  background: var(--err-surface);
-}
-.comp-verdict.err .head {
-  color: var(--err);
-}
-
-/* 指標。値は等幅で右端に揃える（桁が揺れると大小が読めない）。 */
-.comp-metrics {
-  display: flex;
-  flex-direction: column;
   gap: var(--sp-1);
-}
-.comp-metric {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-4);
-  padding: var(--sp-2) 0;
-}
-.comp-metric + .comp-metric {
-  border-top: 1px solid var(--line-faint);
-}
-.comp-metric > .k {
-  flex: 1;
-  min-width: 0;
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--fs-xs);
-}
-.comp-metric > .v {
-  flex: none;
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--sp-3);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: var(--fs-md);
   font-variant-numeric: tabular-nums;
-  font-weight: var(--fw-semi);
 }
-.comp-metric > .v > .lim {
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-normal);
-}
-.comp-metric.is-ok > .v {
-  color: var(--ok);
-}
-.comp-metric.is-warn > .v {
-  color: var(--warn);
-}
-.comp-metric.is-err > .v {
-  color: var(--err);
-}
-/* 採否の基準ではない指標（cond / det）は控えめに。 */
-.comp-metric.aux > .v {
-  color: var(--text-2);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-medium);
-}
-
-/* QC の指摘。コードだけでなく「なぜ問題か」を必ず添える。 */
-.comp-issue {
-  margin-top: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4);
-  border-left: 2px solid var(--warn);
-  border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  background: var(--surface-2);
-}
-.comp-issue.err {
-  border-left-color: var(--err);
-  background: var(--err-surface);
-}
-.comp-issue-head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  flex-wrap: wrap;
-}
-.comp-issue-code {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-semi);
-  letter-spacing: var(--ls-label);
-}
-.comp-issue.err .comp-issue-code {
-  color: var(--err);
-}
-.comp-issue.warn .comp-issue-code {
-  color: var(--warn);
-}
-.comp-issue-why {
-  margin-top: var(--sp-2);
-  color: var(--text-2);
-  font-size: var(--fs-2xs);
-  line-height: var(--lh-normal);
-}
-.comp-issue-detail {
-  margin-top: var(--sp-1);
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-  line-height: var(--lh-tight);
-}
-
-/* =============================================================================
-   未適用の編集（固定アクションバー）
-   ★以前は「未適用の編集あり」という一文だったので、適用を押さずに次の作業へ
-     進める事故が起きていた。画面の下端に居座らせて、主ボタンを1つ置く。
-   ========================================================================== */
-.comp-dirtybar {
+.cc-got.bad { color: var(--warn); }
+.cc-set {
   flex: none;
-  position: relative;
-  z-index: var(--z-sticky);
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  padding: var(--sp-4) var(--sp-5);
-  border-top: 1px solid var(--warn);
-  /* ★不透明。すぐ下に補正前後の密度プロットが来るので、透けると読めない。 */
-  background: var(--warn-surface);
-  box-shadow: var(--shadow-md);
-}
-.comp-dirtybar::before {
-  /* 左端の色帯。バー全体を橙で塗ると強すぎるので、縁だけで示す。 */
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--warn);
-}
-.comp-dirtybar .body {
-  flex: 1;
-  min-width: 0;
-}
-.comp-dirtybar .head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  color: var(--warn);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semi);
-}
-.comp-dirtybar .sub {
-  margin-top: var(--sp-1);
-  color: var(--text-2);
-  font-size: var(--fs-2xs);
-}
-
-/* =============================================================================
-   下段: 補正前 / 補正後
-   ========================================================================== */
-.comp-ba {
-  flex: none;
-  padding: var(--sp-4) var(--sp-5) var(--sp-5);
   border-top: 1px solid var(--line);
-  background: var(--surface-1);
-}
-.comp-ba-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-4);
-}
-.comp-ba-bar select {
-  max-width: 168px;
-  height: var(--control-h-sm);
+  padding: var(--sp-3) var(--sp-5);
   font-size: var(--fs-xs);
 }
-.comp-ba-row {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-5);
-  margin-top: var(--sp-4);
+.cc-set summary {
+  color: var(--text-2);
+  cursor: pointer;
 }
-.comp-ba-why {
-  flex: 1;
-  min-width: 0;
-}
-
-.comp-mini {
-  flex: none;
-  /* 寸法は JS（CompView の PW/PH/ML/MT/IW/IH）が --mini-* で渡す。
-     ★同じ数字を CSS にも書くと、片方だけ直されてビンが滲む。 */
-  width: var(--mini-w);
-}
-.comp-mini-head {
-  display: flex;
+.cc-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 7.375rem;
   align-items: center;
   gap: var(--sp-3);
-  margin-bottom: var(--sp-2);
+  padding: var(--sp-4) 0 var(--sp-2);
   color: var(--text-2);
 }
-.comp-mini-canvas {
-  position: relative;
-  width: var(--mini-w);
-  height: var(--mini-h);
-}
-/* 密度の絵。**データ領域とぴったり同じ大きさ**に置く（枠と目盛は下の SVG）。 */
-.comp-mini-cv {
-  position: absolute;
-  left: var(--mini-l);
-  top: var(--mini-t);
-  width: var(--mini-iw);
-  height: var(--mini-ih);
-  display: block;
-  image-rendering: pixelated;
-  /* ★プロットの描画背景はユーザー設定（--plot-bg ではなく display ストア）で、
-     canvas 側が塗る。ここでは面を敷かない（敷くと薄く透けて色が変わる）。 */
-}
-/* 版面の枠と目盛。★canvas に焼くとトークンが使えないので SVG にする。 */
-.comp-mini-ax {
-  position: absolute;
-  left: 0;
-  top: 0;
-  pointer-events: none;
-}
-.comp-mini-ax .frame {
-  fill: none;
-  stroke: var(--plot-frame);
-  stroke-width: 1;
-}
-.comp-mini-ax .tick {
-  stroke: var(--text-3);
-  stroke-width: 1;
-}
-.comp-mini-ax .ticklbl {
-  fill: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-}
-/* 読み込み中・エラー・未適用の覆い。 */
-.comp-mini-over {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-3);
-  padding: var(--sp-4);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  text-align: center;
-  pointer-events: none;
-}
-.comp-mini-foot {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  margin-top: var(--sp-2);
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-}
-.comp-mini-foot .ev {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
+.cc-fields select,
+.cc-fields input { width: 100%; }
 
-/* =============================================================================
-   何も無いとき（サンプル未読込 / 行列なし）
-   ========================================================================== */
-.comp-empty {
+/* ---- 中央: 行列 -------------------------------------------------------------- */
+.cv-mid {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-4);
-  min-height: 200px;
-  padding: var(--sp-9) var(--sp-6);
-  border: 1px solid var(--line);
-  border-radius: var(--r-lg);
-  background: var(--surface-1);
-  box-shadow: var(--ring);
-  text-align: center;
+  min-width: 0;
+  min-height: 0;
 }
-.comp-empty > svg {
-  color: var(--text-3);
+.cmx-box {
+  flex: 1;
+  min-height: 0;
+  padding: var(--sp-5);
+  overflow: auto;
 }
-.comp-empty .t {
-  color: var(--text);
-  font-size: var(--fs-md);
-  font-weight: var(--fw-semi);
+/* 選んだマスの枠が、いまの位置を示す */
+.cmx-box:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
-.comp-empty .d {
-  max-width: 46ch;
+/* 色の数で行の高さを変える（少なければゆったり、多ければ詰める） */
+.cmx {
+  --cell-h: clamp(26px, calc(520px / var(--n)), 44px);
+  --cell-w: 50px;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 2px;
+  table-layout: fixed;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.cmx th {
+  position: sticky;
+  z-index: 1;
+  border: 0;
+  background: var(--bg);
   color: var(--text-2);
   font-size: var(--fs-xs);
-  line-height: var(--lh-normal);
+  font-weight: var(--fw-medium);
+  letter-spacing: 0;
+  line-height: var(--lh-tight);
+  text-transform: none;
 }
-.comp-empty .acts {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  margin-top: var(--sp-2);
+.cmx thead th {
+  top: calc(-1 * var(--sp-5));
+  min-width: var(--cell-w);
+  padding: var(--sp-3) var(--sp-1);
+  vertical-align: bottom;
+  text-align: center;
+  white-space: normal;
 }
-/* 画面全体が空のとき（サンプル未読込）は中央に置く。 */
-.comp-view > .comp-empty {
-  margin: auto;
-  max-width: 520px;
-}
-
-/* =============================================================================
-   サイドバーの要約（CompEditor の default export）
-   ========================================================================== */
-.comp-sum {
-  padding: var(--sp-5);
-}
-.comp-sum-act {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  margin-bottom: var(--sp-5);
-}
-.comp-sum-state {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-4);
-  border-radius: var(--r-md);
-  background: var(--surface-2);
-  box-shadow: var(--ring);
-}
-.comp-sum-state .k {
-  flex: 1;
-  min-width: 0;
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semi);
-}
-.comp-sum-state.on .k {
-  color: var(--ok);
-}
-.comp-sum .comp-metrics {
-  margin-top: var(--sp-4);
-}
-
-/* =============================================================================
-   ★ドラッグ補正モード（components/CompDragLayer.tsx）
-
-   プロット枠（軸の内側）にぴったり重ねる層。ON の間だけ出る。
-   pointer-events を取るのはこの層だけなので、ゲート作図・ズームドラッグとは
-   自動的に排他になる（GateLayer 側も window capture の入口で降りている）。
-   ★軸の外側（目盛・軸名・軸コントロール）には掛けない。left/top/width/height
-     は PlotView が offX/offY/plotW/plotH をそのまま渡す。
-   ========================================================================== */
-.comp-drag-layer {
-  position: absolute;
-  /*
-    ★ここはトークン（--z-overlay 等）にしない。プロットのタイル内で
-      canvas / gate svg / 軸ポップアップと**相対的に**積む数字であり、
-      アプリ全体の層（メニュー・モーダル）とは無関係。上げると軸ポップアップが
-      この層の下に潜る。
-  */
-  z-index: 5;
-  cursor: ns-resize;
-  /* ドラッグでテキスト選択が走らないように */
-  user-select: none;
-  -webkit-user-select: none;
-  touch-action: none;
-  /* 枠を出して「今は補正モード」と分かるようにする（1px なのでデータは隠さない） */
-  outline: 1px solid var(--accent);
-  outline-offset: -1px;
-}
-/* ★対角線のどちら側かで**カーソルの形**だけを変える。
-   文字での説明は一切出さない（要望）ので、これが唯一の手がかり。
-   右下 = 縦ドラッグ（S[X→Y]） / 左上 = 横ドラッグ（S[Y→X]）。 */
-.comp-drag-layer.ns {
-  cursor: ns-resize;
-}
-.comp-drag-layer.ew {
-  cursor: ew-resize;
-}
-/*
-  ★効かない組み合わせ（散乱軸・ヒストグラム・同一チャネル）。
-    以前は枠の色が灰色に変わるだけで、押すまで分からなかった。
-    文字は出せない（要望）ので、**赤い枠 + ごく薄い赤の面**で示す。
-    面まで出すのは「押しても無駄」を触る前に伝えるため。
-*/
-.comp-drag-layer.blocked {
-  cursor: not-allowed;
-  outline-color: var(--err);
-  /*
-    ★ここだけは **半透明の --err-bg** が正しい（--err-surface は不透明なので
-      プロットのデータを完全に隠す）。「押しても効かない」と伝えつつ、
-      何のプロットかは見えていないといけない。
-  */
-  background: var(--err-bg);
-}
-/*
-  ★いまどちらの領域に居るかを、対角線の片側だけを淡く染めて示す。
-    これも文字を使わない手がかり。ホバー中だけ・ごく薄く（データを隠さない）。
-*/
-.comp-drag-layer::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: var(--accent);
-  opacity: 0;
-  transition: opacity var(--t-fast) var(--ease);
-  pointer-events: none;
-}
-/* 右下の三角（縦ドラッグ側）。対角線は左下 (0,h) → 右上 (w,0)。 */
-.comp-drag-layer.ns::after {
-  clip-path: polygon(100% 0, 100% 100%, 0 100%);
-}
-/* 左上の三角（横ドラッグ側）。 */
-.comp-drag-layer.ew::after {
-  clip-path: polygon(0 0, 100% 0, 0 100%);
-}
-.comp-drag-layer.ns:hover::after,
-.comp-drag-layer.ew:hover::after {
-  opacity: 0.06;
-}
-/* 掴んでいる間・効かないときは染めない（プレビューを濁らせるだけ）。 */
-.comp-drag-layer.dragging::after,
-.comp-drag-layer.blocked::after {
-  opacity: 0;
-}
-
-/*
-  元データの取り直し中。★このファイルの中で .ns / .ew より **後ろ**に書く
-  （同じ詳細度なので後勝ち）。以前はインライン style で cursor を上書きしていた。
-*/
-.comp-drag-layer.settling {
-  cursor: progress;
-}
-
-.comp-drag-canvas {
-  position: absolute;
-  left: 0;
-  top: 0;
-  /* ★掴んでいる間と確定の保持中だけ出す（.on）。出しっぱなしにすると
-     サーバの絵とプレビューが二重に見える。 */
-  display: none;
-  image-rendering: pixelated;
-  /*
-    ★背景色を必ず敷く。ランク 0（データ無し）のビンは透明なので、敷かないと
-      **下にある古いプロット**が透けて二重に見える（実測: シアー前の斜めの
-      バンドが preview に重なって残った）。--comp-plot-bg は JS が
-      render/colormap.ts の backgroundCss() から入れる。★これは UI テーマでは
-      なく**プロットの描画背景**（論文fig用のユーザー設定）なのでトークンでは
-      決められない。
-  */
-  background: var(--comp-plot-bg);
-}
-.comp-drag-canvas.on {
-  display: block;
-}
-.comp-drag-svg {
-  position: absolute;
-  left: 0;
-  top: 0;
-}
-
-/* ---- 左下→右上の対角破線（2つの領域の境目）--------------------------------
-   ★控えめにしてデータを隠さない。ただし「どこで向きが変わるか」の唯一の
-     手がかりなので、描画背景（黒 or 白）に沈まないよう縁を1本敷く。 */
-.comp-drag-diag-halo {
-  stroke: var(--comp-plot-bg);
-  stroke-width: 3;
-  opacity: 0.55;
-  fill: none;
-}
-.comp-drag-diag {
-  /* 中間の灰色。黒地でも白地でも読める唯一のトークン。 */
-  stroke: var(--text-2);
-  stroke-width: 1;
-  stroke-dasharray: 6 5;
-  fill: none;
-}
-
-/* ---- 基準線（陰性 / 陽性の中央値）------------------------------------------
-   ★合わせる目印なので機能する。添える文字は**数値だけ**（要望）。
-   ★プロットの描画背景は黒・白どちらにもなる。線と文字の下に
-     「背景色そのもの」で縁を描いて、どちらでも読めるようにする
-     （UI トークンの色は片方の背景で必ず沈むため、色ではなく縁で解決する）。 */
-.comp-ref-halo {
-  stroke: var(--comp-plot-bg);
-  /* 本線（1.4〜1.6）の左右に 1px ずつ出る太さ。 */
-  stroke-width: 3.6;
-  opacity: 0.75;
-  fill: none;
-}
-.comp-ref {
-  fill: none;
-}
-.comp-ref.neg {
-  stroke: var(--accent);
-  stroke-width: 1.6;
-}
-.comp-ref.pos {
-  stroke: var(--warn);
-  stroke-width: 1.4;
-  stroke-dasharray: 5 4;
-}
-.comp-drag-lbl {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-semi);
-  font-variant-numeric: tabular-nums;
-  paint-order: stroke;
-  stroke: var(--comp-plot-bg);
-  stroke-width: 2.5px;
-  stroke-linejoin: round;
-}
-.comp-drag-lbl.neg {
-  fill: var(--accent);
-}
-.comp-drag-lbl.pos {
-  fill: var(--warn);
-}
-
-/* ---- 係数の値（★ドラッグ中だけ・数値のみ）--------------------------------- */
-.comp-drag-coef {
-  position: absolute;
-  right: var(--sp-2);
-  top: var(--sp-2);
-  max-width: calc(100% - var(--sp-5));
-  padding: 0 var(--sp-3);
-  border-radius: var(--r-xs);
-  background: var(--surface-2);
-  box-shadow: var(--ring), var(--shadow-sm);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-semi);
-  font-variant-numeric: tabular-nums;
-  line-height: 16px;
+.cmx tbody th {
+  left: calc(-1 * var(--sp-5));
+  padding: 0 var(--sp-4) 0 0;
+  text-align: right;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  pointer-events: none;
+}
+.cmx .corner {
+  left: calc(-1 * var(--sp-5));
+  z-index: 2;
+  width: 6.5rem;
+  color: var(--text-3);
+  font-weight: var(--fw-normal);
+}
+.cmx .corner span:first-child {
+  display: block;
+  text-align: left;
+}
+.cmx .corner span:first-child::after { content: " ↓"; }
+.cmx .corner span:last-child {
+  display: block;
+  text-align: right;
+}
+.cmx .corner span:last-child::after { content: " →"; }
+.cmx th.col,
+.cmx tr.on > th { color: var(--accent); }
+.cmx td {
+  position: relative;
+  height: var(--cell-h);
+  min-width: var(--cell-w);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--accent) calc(var(--heat, 0) * 62%), var(--surface-2));
+  text-align: center;
+  cursor: default;
+}
+.cmx td::before {
+  content: "";
+  position: absolute;
+  inset: 3px auto 3px 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--prov);
+}
+.cmx td.col,
+.cmx tr.on > td { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.cmx td.sel { box-shadow: inset 0 0 0 2px var(--accent); }
+.cmx td.tiny .v { color: var(--text-3); }
+.cmx td.big .v { font-weight: var(--fw-semi); }
+.cmx td.neg {
+  background: color-mix(in srgb, var(--err) calc(20% + var(--heat, 0) * 50%), var(--surface-2));
+}
+.cmx td.diag {
+  background: none;
+  color: var(--text-3);
+  opacity: 0.7;
+}
+.cmx td.diag::before { content: none; }
+.cmx .v { display: block; }
+.cmx .alt {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  margin-top: 1px;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--prov-measured);
+  font: inherit;
+  font-size: var(--fs-2xs);
+  line-height: 1.1;
+}
+.cmx .alt:hover { text-decoration: underline; }
+.cmx-in {
+  width: 100%;
+  height: calc(var(--cell-h) - 6px);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  text-align: center;
+  outline: none;
+}
+/* 16 色を超えたら字を詰め、入りきらない分は横に流す */
+.cmx-box.dense .cmx {
+  --cell-w: 40px;
+  width: auto;
+  border-spacing: 1px;
+  font-size: var(--fs-xs);
+}
+.cmx-box.dense .cmx th { font-size: var(--fs-2xs); }
+.cmx-box.dense .cmx thead th,
+.cmx-box.dense .cmx td { width: var(--cell-w); }
+
+.cv-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-3) var(--sp-6);
+  padding: var(--sp-3) var(--sp-5);
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+.cv-legend {
+  display: flex;
+  gap: var(--sp-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cv-legend li::before {
+  content: "";
+  display: inline-block;
+  width: 3px;
+  height: 0.6875rem;
+  margin-right: var(--sp-3);
+  border-radius: 1px;
+  background: var(--prov);
+  vertical-align: -1px;
+}
+.cv-notes {
+  flex: 1 1 12.5rem;
+  min-width: 10rem;
+  max-height: 6rem;
+  field-sizing: content;
+  resize: none;
+  font-size: var(--fs-xs);
+}
+.cv-none {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-4);
+  margin: auto;
+}
+.cv-none h3 {
+  margin: 0 0 var(--sp-3);
+  color: var(--text-3);
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-medium);
 }
 
-/* ---- 元データの取り直し中の印 -----------------------------------------------
-   ★文字は出さない（要望）。隅で息をする点ひとつだけ。この点が出ている間に
-     掴んだ操作は保留になり、消えた瞬間からそのまま合わせられる。 */
-.comp-drag-busy {
-  position: absolute;
-  right: var(--sp-3);
-  top: var(--sp-3);
-  width: 11px;
-  height: 11px;
-  /*
-    ★縁は**プロットの描画背景そのもの**で描く（基準線と同じ手）。黒地でも
-      白地でも点の輪郭が立つ。UI トークンの色を縁にすると、片方の背景で必ず沈む。
-  */
-  border: 3px solid var(--comp-plot-bg);
-  border-radius: var(--r-full);
-  background: var(--accent);
-  pointer-events: none;
-  /*
-    ★持続時間はトークンから作る（生の 1.1s を書かない）。
-      prefers-reduced-motion では --t-slow が 0ms になり、アニメーションが
-      走らず**点は出たまま**になる ― 情報は失わない。
-  */
-  animation: comp-busy calc(var(--t-slow) * 4) var(--ease) infinite;
+/* ---- 右: 選んだ組と、行列全体の確認 -------------------------------------------- */
+.cs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-height: 0;
+  padding: var(--sp-4) var(--sp-5) var(--sp-5);
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  background: var(--surface-1);
+  font-size: var(--fs-xs);
 }
-/*
-  ★消えるところまで振らない。実測で、暗い描画背景では谷（0.2）のあいだ
-    点が完全に見えなくなり、「掴んでも保留になる」合図を落としていた。
-    息をしていると分かる程度に留める。
-*/
-@keyframes comp-busy {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.45;
-  }
+.cs-pair {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: var(--control-h);
+  font-size: var(--fs-md);
+}
+.cs-pair i {
+  color: var(--text-3);
+  font-style: normal;
+}
+.cs-pair input {
+  width: 5.75rem;
+  margin-left: auto;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.cs-cand {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cs-cand li {
+  border-left: 2px solid var(--prov);
+  margin-bottom: 1px;
+}
+.cs-cand li > button,
+.cs-cand li:not(:has(button)) {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  min-height: 1.5rem;
+  padding: 0 var(--sp-3);
+}
+.cs-cand button {
+  height: auto;
+  border: 0;
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: none;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  text-align: left;
+}
+.cs-cand button:hover { background: var(--surface-hover); }
+.cs-cand li.on { background: var(--surface-3); }
+.cs-cand li.on,
+.cs-cand li.on button { color: var(--text); }
+.cs-cand .n {
+  min-width: 0;
+  color: var(--text-3);
+}
+.cs-cand .v {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.cs-plots {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.cs-plots select { width: 100%; }
+
+.cmini { margin: 0; }
+.cmini figcaption {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+.cmini-box { position: relative; }
+.cmini canvas { position: absolute; }
+.cmini svg {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+.cmini .frame {
+  fill: none;
+  stroke: var(--plot-frame);
+}
+.cmini line { stroke: var(--line-strong); }
+.cmini text {
+  fill: var(--text-3);
+  font-size: var(--fs-2xs);
+}
+.cmini.waiting canvas {
+  opacity: 0.45;
+  transition: opacity var(--t-base) var(--ease) 120ms;
+}
+.cmini-err {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 0 var(--sp-6);
+  color: var(--err);
+  text-align: center;
+}
+
+.cs-res h4 {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin: 0 0 var(--sp-3);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semi);
+}
+.cs-res dl {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--sp-3);
+  margin: 0;
+}
+.cs-res dl > div {
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+}
+.cs-res dt { color: var(--text-3); }
+.cs-res dd {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semi);
+  font-variant-numeric: tabular-nums;
+}
+.cs-res .ok dd { color: var(--ok); }
+.cs-res .bad dd { color: var(--warn); }
+.cs-res ul {
+  margin: var(--sp-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.cs-res li button {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  height: 1.375rem;
+  padding: 0 var(--sp-3);
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+.cs-res li button:hover:not(:disabled) { background: var(--surface-hover); }
+.cs-res .v { font-variant-numeric: tabular-nums; }
+.cs-err {
+  margin: 0;
+  color: var(--err);
+}
+.cs-iss {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cs-iss li {
+  padding: var(--sp-3) var(--sp-4);
+  margin-bottom: var(--sp-2);
+  border-left: 2px solid var(--warn);
+  background: var(--warn-bg);
+  color: var(--text);
+}
+.cs-iss li.bad {
+  border-color: var(--err);
+  background: var(--err-bg);
+}
+.cs-iss small {
+  display: block;
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
 }

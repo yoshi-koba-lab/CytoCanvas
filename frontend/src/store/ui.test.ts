@@ -54,6 +54,23 @@ describe("通知の寿命", () => {
     expect(texts()).toEqual([]);
   });
 
+  it("その場の操作が付いた通知は、押すまでの時間を残す", () => {
+    useUIStore.getState().push("info", "自動保存してあります", null, { label: "戻る", run: () => {} });
+    vi.advanceTimersByTime(19_000);
+    expect(texts()).toHaveLength(1);
+    vi.advanceTimersByTime(1_001);
+    expect(texts()).toEqual([]);
+  });
+
+  it("詳しい中身を開いた通知は消えない（閉じるまで残す）", () => {
+    useUIStore.getState().push("error", "3 件を開けませんでした", "a\nb\nc");
+    useUIStore.getState().hold(useUIStore.getState().messages[0].id);
+    vi.advanceTimersByTime(60_000);
+    expect(texts()).toHaveLength(1);
+    useUIStore.getState().dismiss(useUIStore.getState().messages[0].id);
+    expect(texts()).toEqual([]);
+  });
+
   it("clearMessages のあとにタイマーが動いても何も起きない", () => {
     useUIStore.getState().push("info", "消える予定");
     useUIStore.getState().clearMessages();

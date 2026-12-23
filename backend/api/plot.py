@@ -1,24 +1,24 @@
-"""/api/plot/* — 密度グリッドとヒストグラム（§5.2）。
+"""/api/plot/* — 密度グリッドとヒストグラム。
 
 ★大きな配列は JSON に載せない。512² の uint16 グリッドを
-  base64(zlib) で返す（圧縮後 144KB・**イベント数に依存しない定数**。§8.5 R5）。
-★ビニングは display space で行う（軸が非線形なので）。サブサンプリングはしない（R2）。
+  base64(zlib) で返す（圧縮後 144KB・**イベント数に依存しない定数**）。
+★ビニングは display space で行う（軸が非線形なので）。サブサンプリングはしない。
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable
 
 import numpy as np
 from fastapi import APIRouter
 
 from core import binning as core_binning
-from core import transforms as core_transforms
-from . import axis as axis_mod
-from . import deps
-from .models import (AxisRequest, GridRequest, GridResponse, HistogramRequest,
-                     HistogramResponse)
+from core.fits import FitError
+from . import deps, fitting
+from .models import (AxisRequest, DisplaySpec, GridRequest, GridResponse, HeatRequest,
+                     HistogramRequest, HistogramResponse, PlateRequest)
 
 router = APIRouter(prefix="/api/plot", tags=["plot"])
 
@@ -40,8 +40,19 @@ class PreparedAxis:
         self.transform = transform
         self.exact = exact
 
-    def ticks(self) -> list[dict[str, Any]]:
-        return axis_mod.ticks(self.spec, self.display_range, self.data_range)
+    def pct_off(self, mask: np.ndarray | None) -> list[float]:
+        """軸の下・上にはみ出す割合（%）。
+
+        ★対数の軸は 0 以下を下端（display 0）に寄せて描くので、下端に重なった分も
+          「下にはみ出した」と数える。
+        """
+        v = self.values if mask is None else self.values[mask]
+        if not v.size:
+            return [0.0, 0.0]
+        lo, hi = self.display_range
+        n = max(1, np.count_nonzero(np.isfinite(v)))
+        below = v <= 0.0 if self.spec.get("type") == "log" and lo <= 0.0 else v < lo
+        return [100.0 * np.count_nonzero(below) / n, 100.0 * np.count_nonzero(v > hi) / n]
 
     def n_in_range(self, mask: np.ndarray | None) -> np.ndarray:
         lo, hi = self.display_range
@@ -117,7 +128,7 @@ def _axis_values(store: deps.EventStore, state: deps.SessionState, sample_id: st
         return (spec, *got)
     cache.stats["axis_miss"] += 1
     col = store.column(sample_id, ax.channel, comp_key)
-    tr = deps.build_display(spec, col, lut=True)      # 罠 T5: for_data で包む
+    tr = deps.build_display(spec, col, lut=True)      # for_data で包む
     exact = deps.build_display(spec, None, lut=False)
     vals = np.asarray(tr.transform(col), dtype=np.float64)
     cache.values[vk] = (vals, tr, exact)
@@ -140,7 +151,7 @@ def _axis_range(ax: AxisRequest, vals: np.ndarray, exact: Any,
         inv = np.asarray(exact.inverse(np.asarray([lo, hi], dtype=np.float64)),
                          dtype=np.float64)
         return (lo, hi), (float(inv[0]), float(inv[1]))
-    # ★[0,1] に固定しない。負イベント 9.9〜18.1% が軸下端に積み上がる（罠 T10）
+    # ★[0,1] に固定しない。負イベント 9.9〜18.1% が軸下端に積み上がる
     drange = core_binning.auto_range(vals, pad=0.05, mask=mask)
     inv = np.asarray(exact.inverse(np.asarray(drange, dtype=np.float64)),
                      dtype=np.float64)
@@ -166,36 +177,69 @@ def prepare_axis(store: deps.EventStore, state: deps.SessionState, sample_id: st
     return PreparedAxis(ax.channel, spec, vals, drange, data_range, tr, exact)
 
 
-def _grid_core(req: GridRequest, cache: BatchCache
-               ) -> tuple[dict[str, Any], Any, PreparedAxis, PreparedAxis]:
-    """密度グリッドの本体。``(JSON 用の payload, 密度結果, x 軸, y 軸)``。
+def _joined_axis(store: deps.EventStore, state: deps.SessionState,
+                 parts: list[tuple[str, np.ndarray | None]], ax: AxisRequest, comp_key: str,
+                 cache: BatchCache) -> PreparedAxis:
+    """何本かのサンプルの細胞を並べた軸。``values`` は、マスクを掛けたあとの細胞だけ。"""
+    got = []
+    for sid, _ in parts:
+        got.append(_axis_values(store, state, sid, ax, comp_key, cache))
+        if ax.display is None:                             # 2本目からも、同じ目盛で
+            ax = ax.model_copy(update={"display": DisplaySpec(**got[0][0])})
+    vals = np.concatenate([v if m is None else v[m] for (_, v, _, _), (_, m) in zip(got, parts)])
+    spec, _, tr, exact = got[0]
+    drange, data_range = _axis_range(ax, vals, exact, None)
+    return PreparedAxis(ax.channel, spec, vals, drange, data_range, tr, exact)
 
-    ★``/api/plot/grid`` `/grids` `/api/export/png` `/api/export/page` の**唯一の**
-      実装。payload の中身を足すときはここだけ直す（経路ごとに書き足さない）。
+
+def _population(store: deps.EventStore, state: deps.SessionState, sample_id: str,
+                pool: list[str] | None, gate_id: str | None, comp_key: str, cache: BatchCache
+                ) -> tuple[Callable[[AxisRequest], PreparedAxis], np.ndarray | None]:
+    """描く細胞。軸を用意する関数と、その値に掛けるマスク（まとめるときは、もう掛けてあるので None）。"""
+    deps.require_sample(store, sample_id)
+    if not pool:
+        mask = _cached_mask(store, state, sample_id, gate_id, comp_key, cache)
+        return lambda ax: prepare_axis(store, state, sample_id, ax, comp_key, mask, cache), mask
+    for sid in pool:
+        deps.require_sample(store, sid)
+    parts = [(sid, _cached_mask(store, state, sid, gate_id, comp_key, cache))
+             for sid in dict.fromkeys(pool)]
+    return lambda ax: _joined_axis(store, state, parts, ax, comp_key, cache), None
+
+
+def _grid_core(req: GridRequest, cache: BatchCache) -> dict[str, Any]:
+    """密度グリッドの本体（JSON にそのまま流せる辞書）。
+
+    ★``/api/plot/grid`` と ``/grids`` の**唯一の**実装。
     """
     store = deps.get_store()
     state = deps.get_state()
-    deps.require_sample(store, req.sample_id)
     comp_key = deps.resolve_comp_key(store, req.comp_key)
-    mask = _cached_mask(store, state, req.sample_id, req.gate_id, comp_key, cache)
-
-    px = prepare_axis(store, state, req.sample_id, req.x, comp_key, mask, cache)
-    py = prepare_axis(store, state, req.sample_id, req.y, comp_key, mask, cache)
+    axis, mask = _population(store, state, req.sample_id, req.pool, req.gate_id, comp_key, cache)
+    px, py = axis(req.x), axis(req.y)
 
     if req.sigma < 0:
-        raise deps.bad_request("BAD_SIGMA", "sigma は 0 以上（σ=1〜1.5 bin 推奨。罠 R3）")
-    bins: Any = req.bins
-    if isinstance(bins, int) and not (8 <= bins <= 2048):
-        raise deps.bad_request("BAD_BINS", f"bins は 8〜2048 の範囲（受信: {bins}）")
+        raise deps.bad_request("BAD_SIGMA", "sigma は 0 以上（σ=1〜1.5 bin 推奨）")
+    if not 8 <= req.bins <= 2048:
+        raise deps.bad_request("BAD_BINS", f"bins は 8〜2048 の範囲（受信: {req.bins}）")
+
+    pz = axis(req.z) if req.z else None
+    #: 色にするのがクラスタの番号なら、その数 + 1（目盛りの上限）
+    top = next((c.top for c in store.meta(req.sample_id).channels
+                if pz and c.name == pz.channel and c.feature == "cluster"), None)
+    if top is not None:
+        pz.values = np.rint(pz.values * top) / top         # 表で引いた分の端数を落とす
 
     res = core_binning.density_result(
         px.values, py.values, px.display_range, py.display_range,
-        bins=bins, sigma=req.sigma, mask=mask,
-        max_outlier_points=req.max_outlier_points,
+        bins=req.bins, sigma=req.sigma, mask=mask, rank=req.rank,
+        z=(pz.values, pz.display_range) if pz else None, kinds=top is not None,
     )
     payload = res.to_payload()
-    if not req.show_outliers:
-        payload["outliers"] = []
+    if top is not None:
+        payload["clusters"] = [
+            {"cluster": round(z * top), "n": n, "at": at, "reach": reach}
+            for z, n, at, reach in core_binning.centers(px.values, py.values, pz.values, mask)]
 
     n_in = int(np.count_nonzero(px.n_in_range(mask) & py.n_in_range(mask)))
     payload.update({
@@ -204,60 +248,30 @@ def _grid_core(req: GridRequest, cache: BatchCache
         "comp_key": comp_key,
         "sigma": req.sigma,
         "n_in_range": n_in,
-        "n_outlier_bins": len(res.outliers),
-        "outlier_frac": res.outlier_frac,
-        "n_occupied": res.n_occupied,
-        "x": {"channel": px.channel, "display": px.spec,
+        "x": {"channel": px.channel, "display": px.spec, "off": px.pct_off(mask),
               "range": list(px.display_range), "range_data": list(px.data_range)},
-        "y": {"channel": py.channel, "display": py.spec,
+        "y": {"channel": py.channel, "display": py.spec, "off": py.pct_off(mask),
               "range": list(py.display_range), "range_data": list(py.data_range)},
         "x_range_data": list(px.data_range),
         "y_range_data": list(py.data_range),
-        "ticks": {"x": px.ticks(), "y": py.ticks()},
         "warnings": deps.comp_key_warnings(store, state, comp_key, req.sample_id),
     })
-    return payload, res, px, py
-
-
-def build_grid(req: GridRequest, cache: BatchCache | None = None) -> dict[str, Any]:
-    """サーバ側で図を焼く経路（``/api/export/png`` `/page`）が使う入口。
-
-    JSON には載せられない ``_result`` / ``_px`` / ``_py`` を付けて返す。
-    ページ書き出しのように**同じリクエスト内で何枚も焼く**ときは ``cache`` を
-    渡すこと（タイルごとに display 変換をやり直さなくなる）。
-    """
-    payload, res, px, py = _grid_core(
-        req, cache if cache is not None else BatchCache())
-    payload["_result"] = res          # 内部利用（export/png）。JSON 化前に取り除く
-    payload["_px"] = px
-    payload["_py"] = py
     return payload
-
-
-def build_grid_cached(req: GridRequest, cache: BatchCache) -> dict[str, Any]:
-    """``/api/plot/grids`` が使う入口（JSON にそのまま流せる payload だけ）。"""
-    return _grid_core(req, cache)[0]
 
 
 @router.post("/grid", response_model=GridResponse)
 def grid(req: GridRequest) -> Any:
-    payload = build_grid(req)
-    for k in ("_result", "_px", "_py"):
-        payload.pop(k, None)
-    return deps.jsonable(payload)
+    return deps.jsonable(_grid_core(req, BatchCache()))
 
 
 @router.post("/histogram", response_model=HistogramResponse)
 def histogram(req: HistogramRequest) -> Any:
     store = deps.get_store()
-    state = deps.get_state()
-    deps.require_sample(store, req.sample_id)
     comp_key = deps.resolve_comp_key(store, req.comp_key)
-    mask = deps.mask_for(store, state, req.sample_id, req.gate_id, comp_key)
-
-    ax = AxisRequest(channel=req.channel, display=req.display, range=req.range,
-                     range_space=req.range_space)
-    p = prepare_axis(store, state, req.sample_id, ax, comp_key, mask)
+    axis, mask = _population(store, deps.get_state(), req.sample_id, req.pool, req.gate_id, comp_key,
+                             BatchCache())
+    p = axis(AxisRequest(channel=req.channel, display=req.display, range=req.range,
+                         range_space=req.range_space))
     if not (8 <= req.bins <= 4096):
         raise deps.bad_request("BAD_BINS", f"bins は 8〜4096（受信: {req.bins}）")
 
@@ -265,6 +279,7 @@ def histogram(req: HistogramRequest) -> Any:
                                       bins=req.bins, mask=mask)
     n_in = int(np.count_nonzero(p.n_in_range(mask)))
     return deps.jsonable({
+        **({"fit": _fit(req, comp_key, p)} if req.model else {}),
         "bins": int(req.bins),
         "range": list(p.display_range),
         "range_data": list(p.data_range),
@@ -272,77 +287,110 @@ def histogram(req: HistogramRequest) -> Any:
         "counts_max": int(counts.max()) if counts.size else 0,
         "n_events": int(counts.sum()),
         "n_in_range": n_in,
+        "off": p.pct_off(mask),
         "channel": req.channel,
         "display": p.spec,
         "gate_id": req.gate_id,
         "comp_key": comp_key,
-        "ticks": p.ticks(),
     })
 
 
-@router.post("/ticks")
-def axis_ticks(spec: dict[str, Any], lo: float = 0.0, hi: float = 1.0) -> Any:
-    """display spec とレンジから目盛りだけを返す補助（軸だけ引き直したいとき）。"""
+def _fit(req: HistogramRequest, comp_key: str, p: PreparedAxis) -> dict[str, Any]:
+    """当てはめた結果。できなければ、その理由。"""
     try:
-        core_transforms.build_transform(spec)
-    except Exception as exc:
-        raise deps.bad_request("BAD_DISPLAY_SPEC", f"display spec が不正: {exc}")
-    return deps.jsonable({"ticks": axis_mod.ticks(spec, (lo, hi))})
+        fit = fitting.fitted(deps.get_store(), deps.get_state(), req.pool or [req.sample_id], req.gate_id,
+                             req.channel, comp_key, req.model)
+    except FitError as e:
+        return {"kind": req.model.kind, "problem": str(e)}
+    edges = np.asarray(p.exact.inverse(np.linspace(*p.display_range, req.bins + 1)), dtype=np.float64)
+    return {"kind": fit.kind, "at": fit.at, "n": fit.n, "values": fit.values,
+            "parts": fitting.curves(fit, edges)}
 
 
-# ---------------------------------------------------------------------------
-# GET /api/colormaps — 配色一覧
-#
-# ★これは**補助**。フロントは shared/colormaps.json を自分で読んで色を作る
-#   （§8.5 R6: 配色を変えるたびにサーバへ往復させない）。ここが返すのは
-#   セレクタの見出し・説明・推奨背景と、プレビュー用に間引いた RGB 列だけ。
-#   256 段の LUT を JSON で返したりはしない（14 × 256 × 3 を毎回運ぶ意味がない）。
-#
-# ★``router`` は prefix="/api/plot" なのでここには使えない（/api/plot/colormaps に
-#   なってしまう）。prefix 無しの専用 router を用意し、main.py で
-#   ``app.include_router(plot.colormaps_router)`` として登録する。
-# ---------------------------------------------------------------------------
-colormaps_router = APIRouter(tags=["colormaps"])
+@router.post("/plate")
+def plate(req: PlateRequest) -> Any:
+    """ウェルごとの、この集団の細胞と、チャネルの値の中央値（display）。
 
-
-@colormaps_router.get("/api/colormaps")
-def colormaps(preview_steps: int = 16) -> Any:
-    """選べる配色の一覧（id / label / desc / 推奨背景 / プレビュー用 RGB 列）。
-
-    Parameters
-    ----------
-    preview_steps
-        プレビューに載せる色数（2〜256、既定 16）。グラデーション帯を描くのに使う。
+    ウェルの番号は 行 × 列の数 + 列（0 始まり）。``events`` はウェルの順に並べた細胞の番号で、
+    ``counts`` 個ずつに分かれる。
     """
-    if not (2 <= preview_steps <= 256):
-        raise deps.bad_request("BAD_PREVIEW_STEPS",
-                               f"preview_steps は 2〜256（受信: {preview_steps}）")
-    cm = core_binning.load_colormaps()
-    items = []
-    for cid in cm["order"]:
-        info = cm["maps"][cid]
-        items.append({
-            "id": info.id,
-            "label": info.label,
-            "desc": info.desc,
-            "bg": info.bg,                       # 推奨背景 "light" | "dark"
-            "preview": info.preview(preview_steps),
-        })
+    store = deps.get_store()
+    wells = deps.require_sample(store, req.sample_id).plate
+    if wells is None:
+        raise deps.bad_request("NO_PLATE", "このサンプルには、ウェルの記録がありません。")
+    comp_key = deps.resolve_comp_key(store, req.comp_key)
+    mask = deps.mask_for(store, deps.get_state(), req.sample_id, req.gate_id, comp_key)
+    ax = AxisRequest(channel=req.channel, display=req.display, range=req.range,
+                     range_space=req.range_space)
+    p = prepare_axis(store, deps.get_state(), req.sample_id, ax, comp_key, mask)
+    n = wells.rows * wells.cols
+    placed = wells.well >= 0
+    at = np.flatnonzero(placed if mask is None else placed & mask)
+    at = at[np.argsort(wells.well[at], kind="stable")]
+    counts = np.bincount(wells.well[at], minlength=n)
+    values = np.split(np.asarray(p.values)[at], np.cumsum(counts)[:-1])
     return deps.jsonable({
-        "order": list(cm["order"]),
-        "count": len(items),
-        "colormaps": items,
-        "preview_steps": preview_steps,
-        "reverse_supported": True,               # LUT を逆順にするだけ = 実質28通り
-        "backgrounds": ["auto", "light", "dark"],
-        # 配布事故の診断用。fallback=true なら shared/colormaps.json が読めておらず
-        # flowjo しか出せない（フロントと色が食い違う恐れがある）。
-        "source": cm.get("source"),
-        "fallback": bool(cm.get("fallback")),
-        "error": cm.get("error"),
+        "rows": wells.rows,
+        "cols": wells.cols,
+        "counts": counts.tolist(),
+        "sorted": np.bincount(wells.well[placed], minlength=n).tolist(),
+        "values": [float(np.median(v)) if v.size else None for v in values],
+        "events": at.tolist(),
+        "range": list(p.display_range),
+        "off": p.pct_off(mask),
     })
 
 
+@router.post("/heat")
+def heat(req: HeatRequest) -> Any:
+    """集団（行）ごとの、チャネル（列）の値の中央値（display）。
+
+    ``pool`` があれば、そのサンプルの細胞を合わせる。行のゲートを使わないサンプルは、
+    その行には入らない。
+    """
+    store, state = deps.get_store(), deps.get_state()
+    comp_key = deps.resolve_comp_key(store, req.comp_key)
+    sids = list(dict.fromkeys(req.pool or [req.sample_id]))
+    metas = {sid: deps.require_sample(store, sid) for sid in sids}
+    cache = BatchCache()
+
+    def cells(sid: str, gate_id: str) -> np.ndarray:
+        try:
+            return np.flatnonzero(_cached_mask(store, state, sid, gate_id, comp_key, cache))
+        except deps.ApiError as e:
+            if e.detail["code"] != "GATE_NOT_APPLICABLE":
+                raise
+            return np.empty(0, dtype=np.intp)
+
+    rows = [[cells(sid, g) for sid in sids] for g in req.rows]
+    columns, ranges = [], []
+    for ax in req.channels:
+        got = []
+        for sid in sids:
+            got.append(_axis_values(store, state, sid, ax, comp_key, cache))
+            if ax.display is None:                         # 2本目からも、同じ目盛で
+                ax = ax.model_copy(update={"display": DisplaySpec(**got[0][0])})
+        values = [v for _, v, _, _ in got]
+        ranges.append(_axis_range(ax, np.concatenate(values), got[0][3], None)[0])
+        columns.append(values)
+
+    def median(job: tuple[int, int]) -> float | None:
+        r, c = job
+        v = np.concatenate([col[at] for col, at in zip(columns[c], rows[r])])
+        v = v[np.isfinite(v)]
+        return float(np.median(v)) if v.size else None
+
+    jobs = [(r, c) for r in range(len(rows)) for c in range(len(columns))]
+    with ThreadPoolExecutor(8) as ex:
+        found = iter(list(ex.map(median, jobs)))
+    whole = [_cached_mask(store, state, sid, req.gate_id, comp_key, cache) for sid in sids]
+    return deps.jsonable({
+        "n": sum(metas[sid].n_events if m is None else int(np.count_nonzero(m))
+                 for sid, m in zip(sids, whole)),
+        "rows": [{"gate_id": g, "n": int(sum(a.size for a in at)), "values": [next(found) for _ in columns]}
+                 for g, at in zip(req.rows, rows)],
+        "ranges": [list(r) for r in ranges],
+    })
 
 
 # ===========================================================================
@@ -354,21 +402,17 @@ def colormaps(preview_steps: int = 16) -> Any:
 # ===========================================================================
 
 import time as _time          # noqa: E402  — 追記セクションの依存をここに集める
-from fastapi import APIRouter as _APIRouter, HTTPException as _HTTPException  # noqa: E402
+from fastapi import HTTPException as _HTTPException  # noqa: E402
 from pydantic import ValidationError as _ValidationError  # noqa: E402
 
-from core import gating as core_gating  # noqa: E402
-from .models import (GridsRequest, GridsResponse, LayoutListResponse,  # noqa: E402
-                     LayoutSaveRequest)
+from .models import GridsRequest, GridsResponse  # noqa: E402
 
 MAX_BATCH_ITEMS = 128
 """1リクエストで受ける最大枚数。1ページ 12〜24 枚を大きく超える値は事故なので弾く。"""
 
-_SCATTER_FALLBACK = ("SSC-A", "SSC-H", "SSC-W", "FSC-A", "FSC-H", "FSC-W")
-
 
 def _error_payload(exc: Exception) -> dict[str, Any]:
-    """例外を ``{"code","message",...}`` に翻訳する（握りつぶさない。§5）。"""
+    """例外を ``{"code","message",...}`` に翻訳する（握りつぶさない）。"""
     if isinstance(exc, _HTTPException):
         detail = exc.detail
         out = dict(detail) if isinstance(detail, dict) else {
@@ -385,7 +429,7 @@ def _error_payload(exc: Exception) -> dict[str, Any]:
 
 @router.post("/grids", response_model=GridsResponse)
 def grids(req: GridsRequest) -> Any:
-    """複数の 2D プロットを1往復で描く（§5.2 の /grid のバッチ版）。
+    """複数の 2D プロットを1往復で描く（の /grid のバッチ版）。
 
     - **部分失敗を許容する**。失敗した要素だけ ``{"ok": false, "error": {...}}``
       を返し、残りは通常どおり返す（1枚の失敗で全体を落とさない）。
@@ -405,7 +449,7 @@ def grids(req: GridsRequest) -> Any:
         t1 = _time.perf_counter()
         try:
             item = GridRequest.model_validate(raw)
-            payload = build_grid_cached(item, cache)
+            payload = _grid_core(item, cache)
             payload["index"] = i
             payload["ok"] = True
             payload["elapsed_ms"] = round((_time.perf_counter() - t1) * 1e3, 2)
@@ -432,11 +476,8 @@ def grids(req: GridsRequest) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# /api/layout/* — ゲート階層に沿ったプロット仕様（gating strategy）
+# ワークシートの配置（保存するファイルの layouts[] に載る）
 # ---------------------------------------------------------------------------
-layout_router = _APIRouter(prefix="/api/layout", tags=["layout"])
-
-# ---- レイアウトの保存（ワークスペース JSON の layouts[] に載る）-------------
 def _next_layout_id(state: deps.SessionState) -> str:
     used = {str(L.get("id")) for L in state.layouts}
     i = 1
@@ -445,30 +486,24 @@ def _next_layout_id(state: deps.SessionState) -> str:
     return f"L{i}"
 
 
-@layout_router.get("/list", response_model=LayoutListResponse)
-def layout_list() -> Any:
-    state = deps.get_state()
-    return deps.jsonable({"layouts": list(state.layouts),
-                          "active_layout": state.ui.get("active_layout")})
+def upsert_layout(layout: dict[str, Any], activate: bool = True,
+                  check_refs: bool = True) -> str:
+    """レイアウトを1つ置き換える（無ければ足す）。使った id を返す。
 
-
-@layout_router.post("/save", response_model=LayoutListResponse)
-def layout_save(req: LayoutSaveRequest) -> Any:
-    """レイアウトを1つ upsert する（id が既にあれば置き換え）。
-
-    ここで入れた値がそのまま POST /api/workspace/save の ``layouts[]`` になる。
+    ``check_refs=False`` は画面の状態をそのまま預かる経路用。消したゲートを指す
+    タイルが残っていても、配置を丸ごと断らない（描画側が1枚ずつ「描けない」を出す）。
     """
-    from core import workspace as core_ws
+    from core import wscheck
 
     store = deps.get_store()
     state = deps.get_state()
-    layout = req.layout.model_dump(exclude_none=False)
+    layout = dict(layout)
     with state.lock:
         lid = str(layout.get("id") or _next_layout_id(state))
         layout["id"] = lid
-        sample_ids = {m.sample_id for m in store.list()}
-        errors = core_ws.validate_layout(layout, "layout", sample_ids,
-                                         set(state.gates))
+        errors = wscheck.validate_layout(
+            layout, "layout", {m.sample_id for m in store.list()},
+            set(state.gates), check_refs=check_refs)
         if errors:
             raise deps.bad_request("LAYOUT_INVALID",
                                    "レイアウトの内容が不正。", errors=errors)
@@ -478,23 +513,6 @@ def layout_save(req: LayoutSaveRequest) -> Any:
                 break
         else:
             state.layouts.append(layout)
-        if req.activate:
+        if activate:
             state.ui["active_layout"] = lid
-    return deps.jsonable({"layouts": list(state.layouts), "saved": lid,
-                          "active_layout": state.ui.get("active_layout")})
-
-
-@layout_router.delete("/{layout_id}", response_model=LayoutListResponse)
-def layout_delete(layout_id: str) -> Any:
-    state = deps.get_state()
-    with state.lock:
-        keep = [L for L in state.layouts if str(L.get("id")) != layout_id]
-        if len(keep) == len(state.layouts):
-            raise deps.not_found("LAYOUT_NOT_FOUND",
-                                 f"layout_id={layout_id!r} は存在しない。",
-                                 known=[L.get("id") for L in state.layouts])
-        state.layouts = keep
-        if state.ui.get("active_layout") == layout_id:
-            state.ui["active_layout"] = keep[0]["id"] if keep else None
-    return deps.jsonable({"layouts": list(state.layouts), "deleted": layout_id,
-                          "active_layout": state.ui.get("active_layout")})
+    return lid

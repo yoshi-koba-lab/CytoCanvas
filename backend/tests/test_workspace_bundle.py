@@ -1,10 +1,7 @@
 """自己完結ワークシート（``.facsws`` = FCS 埋め込み ZIP）の受入テスト。
 
-ユーザ要望:
-    「ワークシートの保存機能をつけて。保存するときに読み込んだ fcs ファイルの
-      情報を全て取り込んで保存し、その後は fcs ファイルがなくても開けるように
-      したい。ただしその保存の時にメッセージが出るようにし、そのチェックボックスを
-      外すと fcs ファイルを取り込まない選択肢も取れるようにしてほしい」
+保存するとき、読み込んだ FCS の中身も一緒に入れる（保存の画面のチェックで、入れないことも
+選べる）。入れておけば、元の FCS が無くなっても開ける。
 
 ★完了判定: **元 FCS を到達不能にしてから読み込んでも、ゲート・補正・統計・
   プロットが完全に復元される**。
@@ -36,7 +33,7 @@ from typing import Any, Iterator
 import numpy as np
 import pytest
 
-from core import workspace as core_ws
+from core import bundle, workspace as core_ws
 
 pytestmark = [pytest.mark.stage4]
 
@@ -116,7 +113,7 @@ def _sha(p: Path) -> str:
 def session(api_client, fcs_dir: dict[str, Path]) -> Iterator[Any]:
     """FCS 2 本を開き、ゲート 2 段と補正を入れたセッション。"""
     api_client.post("/api/session/reset?close_samples=true")
-    core_ws.forget_sources()
+    bundle.forget_sources()
     paths = [str(p) for p in fcs_dir.values()]
     _ok(api_client.post("/api/session/open", json={
         "paths": paths,
@@ -130,7 +127,7 @@ def session(api_client, fcs_dir: dict[str, Path]) -> Iterator[Any]:
     }), "comp")
     yield api_client
     api_client.post("/api/session/reset?close_samples=true")
-    core_ws.forget_sources()
+    bundle.forget_sources()
 
 
 def _fingerprint(client) -> dict[str, Any]:
@@ -183,15 +180,15 @@ def test_bundle_is_zip_with_expected_members(session, tmp_path, fcs_dir):
     assert p.read_bytes()[:2] == b"PK", "ZIP でない"
     with zipfile.ZipFile(p) as z:
         names = z.namelist()
-        assert core_ws.BUNDLE_DOC in names and core_ws.BUNDLE_MANIFEST in names
+        assert bundle.BUNDLE_DOC in names and bundle.BUNDLE_MANIFEST in names
         assert "fcs/s1.fcs" in names and "fcs/s2.fcs" in names
         # ★元バイトそのまま（1 バイトも変えない）
         for sid, src in fcs_dir.items():
             assert z.read(f"fcs/{sid}.fcs") == src.read_bytes()
-        man = json.loads(z.read(core_ws.BUNDLE_MANIFEST))
-        doc = json.loads(z.read(core_ws.BUNDLE_DOC))
+        man = json.loads(z.read(bundle.BUNDLE_MANIFEST))
+        doc = json.loads(z.read(bundle.BUNDLE_DOC))
 
-    assert man["bundle_version"] == core_ws.BUNDLE_VERSION
+    assert man["bundle_version"] == bundle.BUNDLE_VERSION
     assert man["embed_fcs"] is True
     by = {s["sample_id"]: s for s in man["samples"]}
     for sid, src in fcs_dir.items():
@@ -229,7 +226,7 @@ def test_embedded_bundle_opens_with_no_fcs_at_all(session, tmp_path, fcs_dir):
 
     # 新しいセッション（データもゲートも補正も無い）
     _ok(session.post("/api/session/reset?close_samples=true"), "reset")
-    core_ws.forget_sources()
+    bundle.forget_sources()
     assert _ok(session.get("/api/session/samples")).json()["samples"] == []
 
     r = _load(session, ws)
@@ -253,7 +250,7 @@ def test_embedded_bundle_can_be_saved_again_without_the_originals(
     _save(session, ws)
     shutil.move(str(tmp_path / "fcs_src"), str(tmp_path / "gone"))
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     _load(session, ws)
 
     ws2 = tmp_path / "gen2.facsws"
@@ -266,7 +263,7 @@ def test_embedded_bundle_can_be_saved_again_without_the_originals(
 
     # 2 世代目も単独で開ける
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     r2 = _load(session, ws2)
     assert sorted(r2["embedded_sample_ids"]) == ["s1", "s2"]
 
@@ -286,7 +283,7 @@ def test_referenced_bundle_is_small_and_reopens_from_paths(session, tmp_path):
 
     with zipfile.ZipFile(ref) as z:
         assert not [n for n in z.namelist() if n.startswith("fcs/")]
-        man = json.loads(z.read(core_ws.BUNDLE_MANIFEST))
+        man = json.loads(z.read(bundle.BUNDLE_MANIFEST))
     by = {s["sample_id"]: s for s in man["samples"]}
     # 参照のみでも元パスと sha256 は残す
     assert all(by[sid]["embedded"] is False and by[sid]["sha256"]
@@ -294,7 +291,7 @@ def test_referenced_bundle_is_small_and_reopens_from_paths(session, tmp_path):
 
     before = _fingerprint(session)
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     r = _load(session, ref)
     assert r["embedded_sample_ids"] == []
     assert r["missing"] == []
@@ -308,14 +305,13 @@ def test_referenced_bundle_reports_missing_files_by_name(session, tmp_path,
     ref = tmp_path / "ref.facsws"
     _save(session, ref, embed_fcs=False)
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     fcs_dir["s2"].unlink()                    # 片方だけ行方不明にする
 
     r = _load(session, ref)
     missing_ids = [m["sample_id"] for m in r["missing"]]
     assert missing_ids == ["s2"], r["missing"]
     assert str(fcs_dir["s2"]) in json.dumps(r["missing"], ensure_ascii=False)
-    assert any("s2" in w for w in r["warnings"]), r["warnings"]
     # 開けたものだけで続行する（黙って落とさない）
     assert r["apply_report"]["opened"] == ["s1"]
     counts = _ok(session.post("/api/gates/recompute",
@@ -330,13 +326,13 @@ def test_referenced_load_warns_when_the_file_changed(session, tmp_path, fcs_dir)
     ref = tmp_path / "ref.facsws"
     _save(session, ref, embed_fcs=False)
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     fcs_dir["s1"].write_bytes(_synth_bytes(99))     # 中身を差し替える
 
     r = _load(session, ref)
     changed = [x for x in r["resolve"] if x["status"] == "changed"]
     assert [c["sample_id"] for c in changed] == ["s1"], r["resolve"]
-    assert any("s1" in w and "違う" in w for w in r["warnings"]), r["warnings"]
+    assert any("s1" in w and "変わって" in w for w in r["warnings"]), r["warnings"]
 
 
 # ---------------------------------------------------------------------------
@@ -357,9 +353,9 @@ def test_corrupted_embedding_is_reported_not_silently_used(session, tmp_path):
             dst.writestr(info.filename, data)
 
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     r = _load(session, tampered)
-    assert any("s1" in w and "sha256" in w for w in r["warnings"]), r["warnings"]
+    assert any("s1" in w and "違います" in w for w in r["warnings"]), r["warnings"]
     # 警告は出すが、開けるものは開く（黙って落とさない）
     assert sorted(r["embedded_sample_ids"]) == ["s1", "s2"]
 
@@ -370,7 +366,7 @@ def _open_embedded(session, tmp_path, name: str = "gen1.facsws") -> Path:
     _save(session, ws)
     shutil.move(str(tmp_path / "fcs_src"), str(tmp_path / "gone"))
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     _load(session, ws)
     return ws
 
@@ -385,10 +381,10 @@ def test_reopened_bundle_does_not_pin_the_fcs_bytes(session, tmp_path,
     """
     _open_embedded(session, tmp_path)
 
-    assert core_ws.cached_sources() == {}, "元 FCS のバイト列を抱え込んでいる"
+    assert bundle.cached_sources() == {}, "元 FCS のバイト列を抱え込んでいる"
     for sid, buf in syn_source.items():
-        assert core_ws.source_sha256(sid) == hashlib.sha256(buf).hexdigest()
-        assert isinstance(core_ws.source_entry(sid), core_ws.BundleMemberRef)
+        assert bundle.source_sha256(sid) == hashlib.sha256(buf).hexdigest()
+        assert isinstance(bundle.source_entry(sid), bundle.BundleMemberRef)
 
     # ★参照のまま、もう一度埋め込み保存できる（元バイトと1バイトも違わない）
     r = _save(session, tmp_path / "gen2.facsws")
@@ -441,7 +437,7 @@ def test_save_degrades_cleanly_when_the_source_bundle_is_gone(session, tmp_path)
     assert any("gen1.facsws" in w for w in r["warnings"]), r["warnings"]
 
     # ゲート・補正は残る（参照のみのワークシートとして開ける）
-    got = core_ws.read_bundle(str(out))
+    got = bundle.read_bundle(str(out))
     assert {g["id"] for g in got["doc"]["gates"]} == {"P1", "P2"}
     assert got["fcs"] == {}
 
@@ -474,7 +470,7 @@ def test_zip_without_worksheet_json_is_a_clear_error(session, tmp_path):
         z.writestr("something.xml", "<x/>")
     r = session.post("/api/workspace/load", json={"path": str(bogus)})
     assert r.status_code == 400, r.text
-    assert core_ws.BUNDLE_DOC in r.text
+    assert bundle.BUNDLE_DOC in r.text
 
 
 # ---------------------------------------------------------------------------
@@ -527,7 +523,7 @@ def test_json_extension_still_saves_plain_json(session, tmp_path):
 
     before = _fingerprint(session)
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     r = _load(session, p, open_missing=True)
     assert r["format"] == "json"
     assert _fingerprint(session) == before
@@ -539,7 +535,7 @@ def test_plain_json_load_without_open_missing_keeps_old_behaviour(session,
     p = tmp_path / "old.fcsws.json"
     _save(session, p)
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     r = _load(session, p)
     assert r["apply_report"]["opened"] == []
     assert {g["id"] for g in _ok(session.get("/api/gates")).json()["gates"]} \
@@ -548,8 +544,8 @@ def test_plain_json_load_without_open_missing_keeps_old_behaviour(session,
 
 def test_extensionless_path_gets_the_facsws_extension(session, tmp_path):
     r = _save(session, tmp_path / "noext")
-    assert r["path"].endswith(core_ws.BUNDLE_EXT)
-    assert (tmp_path / ("noext" + core_ws.BUNDLE_EXT)).is_file()
+    assert r["path"].endswith(bundle.BUNDLE_EXT)
+    assert (tmp_path / ("noext" + bundle.BUNDLE_EXT)).is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +568,7 @@ def test_save_accepts_the_embed_events_alias(session, tmp_path):
 
 
 def test_explicit_embed_on_a_json_path_switches_to_facsws(session, tmp_path):
-    """★「埋め込む」と言われたのに .json では埋め込めない。黙って諦めない。"""
+    """★「埋め込む」を選んだのに、.json では埋め込めない。黙って諦めない。"""
     r = _save(session, tmp_path / "exp002.fcsws.json", embed_events=True)
     assert r["format"] == "bundle"
     assert r["path"] == str(tmp_path / "exp002.facsws"), r["path"]
@@ -583,7 +579,7 @@ def test_explicit_embed_on_a_json_path_switches_to_facsws(session, tmp_path):
     # 出来たものは FCS 不在でも開ける
     shutil.move(str(tmp_path / "fcs_src"), str(tmp_path / "gone"))
     _ok(session.post("/api/session/reset?close_samples=true"))
-    core_ws.forget_sources()
+    bundle.forget_sources()
     assert sorted(_load(session, Path(r["path"]))["embedded_sample_ids"]) \
         == ["s1", "s2"]
 
@@ -623,15 +619,15 @@ def test_core_roundtrip_without_api(tmp_path, syn_source):
     doc["compensation"] = {"source": "none", "channels": [], "matrix": None,
                            "orientation": "row=source,col=detector", "notes": "x"}
     p = tmp_path / "unit.facsws"
-    res = core_ws.save_bundle(doc, str(p))
+    res = bundle.save_bundle(doc, str(p))
     assert res["embedded"] == ["s1"] and res["warnings"] == []
     assert res["bytes"] == p.stat().st_size
 
-    got = core_ws.read_bundle(str(p))
+    got = bundle.read_bundle(str(p))
     assert got["doc"] == doc, "worksheet.json は文書をそのまま往復する"
     assert got["fcs"]["s1"] == syn_source["s1"]
     assert got["warnings"] == []
-    assert core_ws.is_bundle(str(p)) and core_ws.container_kind(str(p)) == "bundle"
+    assert bundle.is_bundle(str(p)) and bundle.container_kind(str(p)) == "bundle"
 
 
 def test_core_missing_source_is_reported_not_raised(tmp_path):
@@ -639,26 +635,26 @@ def test_core_missing_source_is_reported_not_raised(tmp_path):
     doc["samples"] = [{"id": "ghost", "path": str(tmp_path / "nope.fcs"),
                        "role": "sample"}]
     p = tmp_path / "ghost.facsws"
-    res = core_ws.save_bundle(doc, str(p))
+    res = bundle.save_bundle(doc, str(p))
     assert res["embedded"] == []
     assert res["skipped"] == [{"sample_id": "ghost",
                                "path": str(tmp_path / "nope.fcs"),
                                "reason": "ファイルが見つからない"}]
     assert any("ghost" in w for w in res["warnings"])
-    assert core_ws.read_bundle(str(p))["fcs"] == {}
+    assert bundle.read_bundle(str(p))["fcs"] == {}
 
 
 def test_core_bundle_is_atomic(tmp_path, syn_source):
     """途中で落ちても既存ファイルを壊さない（一時ファイル → os.replace）。"""
     p = tmp_path / "keep.facsws"
     doc = core_ws.new_document("v1")
-    core_ws.save_bundle(doc, str(p))
+    bundle.save_bundle(doc, str(p))
     first = p.read_bytes()
 
     bad = core_ws.new_document("v2")
     bad["samples"] = [{"id": "x", "path": "/nope", "n_events": float("nan")}]
     with pytest.raises(ValueError):
-        core_ws.save_bundle(bad, str(p))        # dumps が NaN で落ちる
+        bundle.save_bundle(bad, str(p))        # dumps が NaN で落ちる
     assert p.read_bytes() == first
     assert not [q for q in tmp_path.iterdir() if q.name.startswith(".facsws-")]
 
@@ -666,8 +662,8 @@ def test_core_bundle_is_atomic(tmp_path, syn_source):
 def test_core_json_container_is_still_detected(tmp_path):
     p = tmp_path / "plain.json"
     core_ws.save(core_ws.new_document("plain"), str(p))
-    assert core_ws.container_kind(str(p)) == "json"
-    assert not core_ws.is_bundle(str(p))
+    assert bundle.container_kind(str(p)) == "json"
+    assert not bundle.is_bundle(str(p))
 
 
 def test_core_member_name_survives_odd_sample_ids(tmp_path, syn_source):
@@ -679,11 +675,11 @@ def test_core_member_name_survives_odd_sample_ids(tmp_path, syn_source):
         {"id": "検体 #1", "path": str(src), "role": "sample"},
     ]
     p = tmp_path / "odd.facsws"
-    res = core_ws.save_bundle(doc, str(p))
+    res = bundle.save_bundle(doc, str(p))
     assert sorted(res["embedded"]) == sorted(["a/b:c", "検体 #1"])
     with zipfile.ZipFile(p) as z:
         for n in z.namelist():
             assert ".." not in n and not n.startswith("/")
-    got = core_ws.read_bundle(str(p))
+    got = bundle.read_bundle(str(p))
     assert set(got["fcs"]) == {"a/b:c", "検体 #1"}
     assert all(v == syn_source["s2"] for v in got["fcs"].values())

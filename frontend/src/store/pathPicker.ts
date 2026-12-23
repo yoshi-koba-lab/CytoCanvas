@@ -33,6 +33,15 @@ export function baseOf(path: string): string {
   return i < 0 ? p : p.slice(i + 1);
 }
 
+/**
+ * サーバがそのまま解釈できるパスか。相対パスはサーバの作業フォルダを基準に
+ * 解決されてしまうので、画面からは渡さない（`~` はサーバが展開する）。
+ */
+export function isAbsolutePath(path: string): boolean {
+  const p = String(path ?? "").trim();
+  return p.startsWith("/") || p === "~" || p.startsWith("~/");
+}
+
 /** ディレクトリとファイル名を繋ぐ。`/` の重複を作らない。 */
 export function joinPath(dir: string, name: string): string {
   const d = stripTrailingSlash(dir);

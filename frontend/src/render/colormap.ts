@@ -1,11 +1,11 @@
 /**
- * 密度ランク -> 色（§4.10）。
+ * 密度ランク -> 色。
  *
  * サーバは密度を equal-area（パーセンタイル）写像した **ランク** [0,1] で返す
- * （§8.5 R4: 線形写像だと最頻集団だけ赤で他が全部青になる）。ここでは
+ * （線形写像だと最頻集団だけ赤で他が全部青になる）。ここでは
  * ランクを色に写すだけで、非線形化は一切かけない。
  *
- * ★色付けをクライアントでやる理由（§8.5 R6）: カラーマップ変更で
+ * ★色付けをクライアントでやる理由: カラーマップ変更で
  *   サーバ往復させないため。グリッドは1回取れば色は何度でも変えられる。
  *
  * ★ランク 0 は「データ無し（背景）」。サーバの density_rank が support 外に
@@ -84,16 +84,6 @@ export function recommendedBackground(cmap: string | null | undefined): Backgrou
   return colormapInfo(cmap).bg;
 }
 
-export const COLORMAP_LABELS: Record<Colormap, string> = Object.fromEntries(
-  COLORMAPS.map((id) => [id, RAW_MAPS[id].label || id]),
-) as Record<Colormap, string>;
-
-/** 背景の実色（画面の canvas も書き出しもこれで塗る）。 */
-export const BACKGROUND_RGB: Record<Background, [number, number, number]> = {
-  light: [255, 255, 255],
-  dark: [0, 0, 0],
-};
-
 export function backgroundCss(bg: Background): string {
   return bg === "dark" ? "#000000" : "#ffffff";
 }
@@ -101,6 +91,18 @@ export function backgroundCss(bg: Background): string {
 /** 背景の上に載せる文字・線の色（ゲート名のハロー等）。 */
 export function backgroundInk(bg: Background): string {
   return bg === "dark" ? "#f2f2f2" : "#141414";
+}
+
+/**
+ * ゲートの線と名前の色。ゲートの色は濃い色ばかりで、黒い背景には沈むので、
+ * 黒の上では色相を変えずに明るくする。
+ */
+export function gateInk(color: string, bg: Background): string {
+  const m = bg === "dark" && /^#([0-9a-f]{6})$/i.exec(color);
+  if (!m) return color;
+  const c = [0, 2, 4].map((i) => parseInt(m[1]!.slice(i, i + 2), 16) + 1);
+  const k = 176 / Math.max(...c);
+  return "#" + c.map((v) => Math.round(v * k + 64).toString(16).padStart(2, "0")).join("");
 }
 
 /**
@@ -115,9 +117,6 @@ export function backgroundInk(bg: Background): string {
  * ★黒背景の色は白背景の色の**明度だけを反転**したもの（等高線とヒストグラムは
  *   同じ青の系統のまま明るくする）。背景を切り替えても「どの線が何か」が
  *   変わって見えないようにするため。
- * ★外れ値の不透明度（0.72 / 0.78）は、点が密な領域で塊にならないための値。
- *   サーバ（backend/core/binning.py の outlier_color）も背景の明るさで
- *   同じ向きに反転する。
  */
 export interface PlotInk {
   /** 散布（ドット）プロットの点。 */
@@ -128,8 +127,6 @@ export interface PlotInk {
   histFill: string;
   /** ヒストグラムの外形線。 */
   histStroke: string;
-  /** 密度プロットに重ねる外れ値の点。 */
-  outlier: string;
 }
 
 const PLOT_INK: Record<Background, Readonly<PlotInk>> = {
@@ -138,14 +135,12 @@ const PLOT_INK: Record<Background, Readonly<PlotInk>> = {
     contour: "#1f4e79",
     histFill: "rgba(31, 78, 121, 0.35)",
     histStroke: "#1f4e79",
-    outlier: "rgba(30, 30, 30, 0.72)",
   }),
   dark: Object.freeze({
     dot: "#e4e4e4",
     contour: "#8dbbe8",
     histFill: "rgba(141, 187, 232, 0.35)",
     histStroke: "#8dbbe8",
-    outlier: "rgba(238, 238, 238, 0.78)",
   }),
 };
 
@@ -155,6 +150,34 @@ const PLOT_INK: Record<Background, Readonly<PlotInk>> = {
  */
 export function plotInk(bg: Background): Readonly<PlotInk> {
   return PLOT_INK[bg === "dark" ? "dark" : "light"];
+}
+
+/** ほかのものを重ねたときの、土台の色。重ねた色が目立つように、色味を抜く。 */
+export const neutralInk = (bg: Background): string => (bg === "dark" ? "#6d737b" : "#9aa0a8");
+
+/**
+ * 当てはめた集団の色。細胞周期は、色覚の違いがあっても見分けられる3色。分裂回数は1つの色の
+ * 濃淡で、回数が多い（色素が薄い）ほど背景に近づく。
+ */
+const FIT_INK: Record<Background, Readonly<Record<string, string>>> = {
+  light: {
+    g1: "#257de0", s: "#f47230", g2m: "#00b894",
+    0: "#012956", 1: "#013872", 2: "#01488f", 3: "#0258ad", 4: "#1e6bc2", 5: "#337ed7", 6: "#4791ec", 7: "#5ca5ff", 8: "#83b9fe",
+  },
+  dark: {
+    g1: "#338ced", s: "#e76624", g2m: "#00a888",
+    0: "#dfedff", 1: "#bdd9fe", 2: "#9ac6fe", 3: "#75b2ff", 4: "#539df9", 5: "#3f89e3", 6: "#2a76ce", 7: "#1262b9", 8: "#03519f",
+  },
+};
+
+/** @param part 集団の名前（backend/core/fits.py の parts） */
+export const fitInk = (part: string, bg: Background): string => FIT_INK[bg === "dark" ? "dark" : "light"][part] ?? neutralInk(bg);
+
+/** 土台の密度の色（薄い → 濃い）。 */
+export function neutralLUT(bg: Background): Uint8Array {
+  const [from, to] = bg === "dark" ? [48, 150] : [214, 104];
+  return Uint8Array.from({ length: LUT_BYTES }, (_, i) =>
+    Math.round(from + ((to - from) * Math.floor(i / 3)) / (LUT_SIZE - 1)) + (i % 3) * 3);
 }
 
 const LUT_SIZE = 256;
@@ -226,105 +249,6 @@ export function colormapGradient(
     parts.push(`${colormapCss(cmap, t, reverse)} ${(t * 100).toFixed(1)}%`);
   }
   return `linear-gradient(to right, ${parts.join(", ")})`;
-}
-
-export interface ColorOptions {
-  /** LUT を逆順にする。 */
-  reverse?: boolean;
-  /**
-   * データ無し（rank<=0）のビンの扱い。
-   *  - 省略 / "light" … 透明のまま（**現状維持**。白い版面に載せる）
-   *  - "dark"          … 不透明の黒で塗る（magma/inferno を黒背景で見せる）
-   */
-  background?: Background;
-}
-
-/**
- * ランク配列を RGBA バッファに焼く（ImageData を作らない下位関数）。
- *
- * `transpose=true` のとき入力は **サーバ配置**（row-major で
- * `index = ix * bins + iy`、ix が x ビン・iy が y ビンで y は上向き）と解釈し、
- * 画像配置（左上原点・y 下向き）に直しながら書き込む。bin2d が
- * `idx = ix*bins + iy` で作るのでこの向きになる（§4.6）。
- */
-export function applyColormapToBuffer(
-  rank: Float32Array,
-  w: number,
-  h: number,
-  cmap: Colormap,
-  opts: {
-    transpose?: boolean;
-    out?: Uint8ClampedArray<ArrayBuffer>;
-  } & ColorOptions = {},
-): Uint8ClampedArray<ArrayBuffer> {
-  const lut = colormapLUT(cmap, opts.reverse ?? false);
-  const out = opts.out ?? new Uint8ClampedArray(new ArrayBuffer(w * h * 4));
-  const transpose = opts.transpose ?? false;
-  const last = LUT_SIZE - 1;
-  // ★背景を焼き込むのは dark のときだけ。light は従来どおり透明にする
-  //   （既存の書き出し・画面と1画素も変わらないようにするため）。
-  const dark = opts.background === "dark";
-  const bg = dark ? BACKGROUND_RGB.dark : ([0, 0, 0] as [number, number, number]);
-  const bgA = dark ? 255 : 0;
-  for (let row = 0; row < h; row++) {
-    for (let col = 0; col < w; col++) {
-      const src = transpose ? col * h + (h - 1 - row) : row * w + col;
-      const v = rank[src];
-      const o = (row * w + col) * 4;
-      if (!(v > 0)) {
-        out[o] = bg[0];
-        out[o + 1] = bg[1];
-        out[o + 2] = bg[2];
-        out[o + 3] = bgA;
-        continue;
-      }
-      // ★ランク -> LUT 添字の丸めは **Python 側 (np.rint) と厳密に同じ**にする。
-      //   ここを切り捨て (`i | 0`) にすると、LUT が1バイトも違わなくても
-      //   画面と書き出しで色がずれる（実測: 量子化ランク 65536 点のうち
-      //   32,640 点 = 49.8% が不一致、最大 8/255 ずれた。turbo が最悪）。
-      //   np.rint は half-to-even なので、ちょうど .5 のときだけ偶数側へ倒す。
-      const f = (v >= 1 ? 1 : v) * last;
-      let i = Math.round(f);
-      if (i - f === 0.5 && (i & 1) === 1) i -= 1;
-      out[o] = lut[i * 3];
-      out[o + 1] = lut[i * 3 + 1];
-      out[o + 2] = lut[i * 3 + 2];
-      out[o + 3] = 255;
-    }
-  }
-  return out;
-}
-
-/**
- * ★§4.10 の契約関数。`rank` は **画像配置**（row-major、row 0 が上端）。
- * サーバ配置のグリッドから直接作るときは {@link rankGridToImageData} を使う。
- */
-export function applyColormap(
-  rank: Float32Array,
-  w: number,
-  h: number,
-  cmap: Colormap,
-  opts: ColorOptions = {},
-): ImageData {
-  const buf = applyColormapToBuffer(rank, w, h, cmap, opts);
-  return new ImageData(buf, w, h);
-}
-
-/**
- * サーバ配置（`ix*bins + iy`、y 上向き）のランクグリッドから
- * そのまま ImageData を作る。転置と上下反転を色付けと同じ1パスで済ませる。
- */
-export function rankGridToImageData(
-  rank: Float32Array,
-  bins: number,
-  cmap: Colormap,
-  opts: ColorOptions = {},
-): ImageData {
-  const buf = applyColormapToBuffer(rank, bins, bins, cmap, {
-    ...opts,
-    transpose: true,
-  });
-  return new ImageData(buf, bins, bins);
 }
 
 /** ドロップダウンに出す一覧（JSON の order 順）。 */

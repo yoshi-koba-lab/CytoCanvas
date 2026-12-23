@@ -1,18 +1,16 @@
-"""§7 段階0〜6 の受入判定を **API 経由** で通しで確認する。
+"""段階0〜6 の受入判定を **API 経由** で通しで確認する。
 
-`core/` 単体では通っても結線で落ちることがあるので、§5 のエンドポイントを
+`core/` 単体では通っても結線で落ちることがあるので、エンドポイントを
 実際に叩いて同じ数字が出ることを固定する。サーバは起動せず
 `fastapi.testclient.TestClient` を使う（uvicorn プロセスを残さない）。
 
 通す筋
   1. `/api/session/open` で実データ9本を開く（二重エクスポートを検出）
   2. `/api/plot/grid` で FSC-A x SSC-A -> グリッド合計 10000（段階0）
-  3. `/api/transform/suggest` で PE-A が logicle・T=262144（段階1）
-  4. `/api/comp/*` で残差 生1.35 → file 0.28 → recommended 0.07（段階2）
-  5. `/api/import/bdexperiment` + `/api/gates` で 45.83% / 90.25%（段階3・5）
-  6. `/api/workspace/save` → `/api/workspace/load` で復元（段階4）
-  7. `/api/export/*` で CSV / 統計CSV / PNG（段階6）
-  8. `/api/qc` が PERFORMANCE QC STATUS=Fail と飽和を検出する
+  3. `/api/comp/*` で残差 生1.35 → file 0.28 → recommended 0.07（段階2）
+  4. `/api/import/bdexperiment` + `/api/gates` で 45.83% / 90.25%（段階3・5）
+  5. `/api/workspace/save` → `/api/workspace/load` で復元（段階4）
+  6. `/api/export/*` で CSV / FCS（段階6）、`/api/stats` で統計
 """
 
 from __future__ import annotations
@@ -70,7 +68,7 @@ def _decode_grid(b64: str, bins: int) -> np.ndarray:
 # ---------------------------------------------------------------------------
 @pytest.mark.stage0
 def test_session_open_detects_duplicate_export(session):
-    """9ファイル読み込み、Tube_001_001 に duplicate_of が立つ（§8.1 P8）。"""
+    """9ファイル読み込み、Tube_001_001 に duplicate_of が立つ。"""
     samples = {s["sample_id"]: s for s in session["samples"]}
     assert len(samples) == 9
     assert samples["Tube_001_001"]["duplicate_of"] == "Tube_001"
@@ -80,7 +78,7 @@ def test_session_open_detects_duplicate_export(session):
 
 @pytest.mark.stage0
 def test_session_open_reports_raw_compensation_state(session):
-    """★§1.4: 開いた時点で「未補正」と判定して返す。"""
+    """★開いた時点で「未補正」と判定して返す。"""
     st = session.get("compensation_state")
     assert st is not None
     assert st["state"] == "raw"
@@ -104,35 +102,11 @@ def test_plot_grid_sums_to_10000(api_client, session):
     assert d["grid_max"] == int(grid.max())
     # 転送量はイベント数に依存しない
     assert len(d["grid"]) < 200_000
-    assert len(d["ticks"]["x"]) > 1
 
 
 # ---------------------------------------------------------------------------
 # 段階1
 # ---------------------------------------------------------------------------
-@pytest.mark.stage1
-def test_transform_suggest_matches_contract(api_client, session):
-    """★T=262144、蛍光は logicle、Time は軸範囲が狭い（罠 T6 / T10）。"""
-    r = _ok(api_client.post("/api/transform/suggest",
-                            json={"sample_id": "All",
-                                  "include_diagnostics": True}),
-            "transform/suggest")
-    d = r.json()
-    assert "_meta" in d
-    by_ch = {k: v for k, v in d.items() if not k.startswith("_")}
-    assert set(by_ch) >= set(FLUOR_LABELS) | {"FSC-A", "SSC-A", "Time"}
-
-    pe = by_ch["PE-A"]
-    assert pe["type"] == "logicle"
-    assert pe["T"] == 262144.0
-    assert 0.1 <= pe["W"] <= 2.25
-    assert pe["display_min"] < 0.0, "★負値が軸外に出ないよう下端を下げる"
-
-    assert by_ch["FSC-A"]["type"] == "linear"
-    # ★罠 T10: Time を [0,1] に固定すると画面の 0.6% に潰れる
-    assert by_ch["Time"]["display_max"] < 0.01
-
-
 @pytest.mark.stage1
 def test_histogram_shows_pe_negative_events(api_client, session):
     """PE-A のヒストグラムで負イベントが複数ビンに分かれる（潰れない）。"""
@@ -176,7 +150,7 @@ def _residuals(api_client, matrix, trusted_pairs_api, source="manual"):
 @pytest.mark.stage2
 def test_residual_pipeline_reproduces_table(api_client, session, S_file,
                                             S_recommended, trusted_pairs_api):
-    """★§1.6 表② を API 経由で再現: 生 1.3546 → file 0.2756 → rec 0.0664。"""
+    """★表② を API 経由で再現: 生 1.3546 → file 0.2756 → rec 0.0664。"""
     assert len(trusted_pairs_api) == 13
 
     raw = _residuals(api_client, None, trusted_pairs_api)
@@ -204,36 +178,8 @@ def test_residual_pipeline_reproduces_table(api_client, session, S_file,
 
 
 @pytest.mark.stage2
-def test_comp_validate_accepts_offdiagonal_above_one(api_client, S_recommended):
-    """★§2-A: 非対角 >1 を棄却しない。"""
-    r = _ok(api_client.post("/api/comp/validate", json={
-        "channels": FLUOR_LABELS,
-        "matrix": [[float(v) for v in row] for row in S_recommended],
-    }), "comp/validate")
-    d = r.json()
-    assert d["ok"] is True
-    assert d["errors"] == []
-    i = FLUOR_LABELS.index("PerCP-Cy5.5-A")
-    j = FLUOR_LABELS.index("BV711-A")
-    assert S_recommended[i, j] > 1.0
-
-
-@pytest.mark.stage2
-def test_comp_validate_flags_identity_row_of_file_matrix(api_client, S_file):
-    """★§8.2 C7: 同梱行列の Alexa 488-A 恒等行を警告する。"""
-    r = _ok(api_client.post("/api/comp/validate", json={
-        "channels": FLUOR_LABELS,
-        "matrix": [[float(v) for v in row] for row in S_file],
-    }), "comp/validate")
-    d = r.json()
-    assert d["ok"] is True
-    rows = [w["ch"] for w in d["warnings"] if w["code"] == "IDENTITY_ROW"]
-    assert rows == ["Alexa 488-A"]
-
-
-@pytest.mark.stage2
 def test_comp_estimate_from_single_stains(api_client, session, trusted_pairs_api):
-    """§5.5 `/api/comp/estimate`。暗い対照は usable=False で弾かれる。"""
+    """`/api/comp/estimate`。暗い対照は usable=False で弾かれる。"""
     r = _ok(api_client.post("/api/comp/estimate", json={
         "controls": CONTROLS_API,
         "unstained_sample_id": "Tube_001",
@@ -254,7 +200,7 @@ def test_comp_estimate_from_single_stains(api_client, session, trusted_pairs_api
 
 @pytest.mark.stage2
 def test_changing_matrix_invalidates_masks(api_client, session, S_recommended):
-    """§3.1: 行列を変えるとマスクが破棄され、以後 COMP_KEY_MISMATCH が出る。"""
+    """行列を変えるとマスクが破棄され、以後 COMP_KEY_MISMATCH が出る。"""
     r = _ok(api_client.put("/api/comp", json={
         "channels": FLUOR_LABELS,
         "matrix": [[float(v) for v in row] for row in S_recommended],
@@ -303,7 +249,7 @@ def test_imported_gates_reproduce_45_83_and_90_25(api_client, imported_gates):
 
 @pytest.mark.stage3
 def test_stats_table_matches_gate_counts(api_client, imported_gates):
-    """§5.4 `/api/stats` が同じ母数を返す。"""
+    """`/api/stats` が同じ母数を返す。"""
     r = _ok(api_client.post("/api/stats", json={
         "sample_ids": ["All"],
         "channels": ["FSC-A", "PE-A"],
@@ -313,16 +259,6 @@ def test_stats_table_matches_gate_counts(api_client, imported_gates):
     by_name = {(row["sample_id"], row["name"]): row for row in rows}
     assert by_name[("All", "P1")]["n"] == 4583
     assert by_name[("All", "P2")]["n"] == 4136
-
-
-@pytest.mark.stage3
-def test_saturation_endpoint_matches_section_1_8(api_client, session):
-    """★§1.8: FSC-A 21.19% / SSC-A 16.16%。"""
-    r = _ok(api_client.get("/api/stats/saturation/All"), "saturation")
-    d = r.json()
-    rep = d.get("channels", d)
-    assert rep["FSC-A"]["pct_at_max"] == pytest.approx(21.19, abs=0.01)
-    assert rep["SSC-A"]["pct_at_max"] == pytest.approx(16.16, abs=0.01)
 
 
 # ---------------------------------------------------------------------------
@@ -338,7 +274,8 @@ def test_workspace_save_load_roundtrip(api_client, imported_gates, tmp_path):
     assert r.json()["ok"] is True
     assert path.is_file()
 
-    before = _ok(api_client.get("/api/workspace/doc"), "workspace/doc").json()["doc"]
+    from api.workspace import build_doc
+    before = build_doc()
 
     r = _ok(api_client.post("/api/workspace/load",
                             json={"path": str(path), "apply": True}),
@@ -375,33 +312,34 @@ def test_export_csv(api_client, imported_gates):
     assert all(len(row) == 3 for row in rows[1:])
 
 
-@pytest.mark.stage6
-def test_export_stats_csv(api_client, imported_gates):
-    """統計CSV。母集団ごとに n / %parent / チャネル指標が列に並ぶ。"""
-    r = _ok(api_client.post("/api/export/stats", json={
-        "sample_ids": ["All"], "channels": ["PE-A"], "include_root": True,
+@pytest.mark.stage3
+def test_stats_values(api_client, imported_gates):
+    """集団ごとの n・親に対する割合・チャネルの値。"""
+    rows = _ok(api_client.post("/api/stats", json={
+        "sample_ids": ["All"], "channels": ["PE-A", "FSC-A", "SSC-A"], "include_root": True,
         "comp_key": "raw",      # ★どの行列で出した統計かを明示する
-    }), "export/stats")
-    rows = list(csv.DictReader(io.StringIO(r.text)))
+    }), "stats").json()["rows"]
     by_name = {row["name"]: row for row in rows}
     assert set(by_name) == {"All Events", "P1", "P2"}
 
-    assert int(by_name["All Events"]["n"]) == N_EVENTS
-    assert int(by_name["P1"]["n"]) == 4583
-    assert float(by_name["P1"]["pct_parent"]) == pytest.approx(45.83, abs=0.005)
-    assert int(by_name["P2"]["n"]) == 4136
-    assert float(by_name["P2"]["pct_parent"]) == pytest.approx(90.25, abs=0.005)
-    # §1.8: 生データの PE-A 負値割合 10.86%（x<0 の定義）
-    assert float(by_name["All Events"]["PE-A:pct_negative"]) == \
-        pytest.approx(10.86, abs=0.02)
+    assert by_name["All Events"]["n"] == N_EVENTS
+    assert by_name["P1"]["n"] == 4583
+    assert by_name["P1"]["pct_parent"] == pytest.approx(45.83, abs=0.005)
+    assert by_name["P2"]["n"] == 4136
+    assert by_name["P2"]["pct_parent"] == pytest.approx(90.25, abs=0.005)
+    # 生データの PE-A 負値割合 10.86%（x<0 の定義）と、測れる上限に張り付いた割合
+    ch = by_name["All Events"]["channels"]
+    assert ch["PE-A"]["pct_negative"] == pytest.approx(10.86, abs=0.02)
+    assert ch["FSC-A"]["pct_saturated"] == pytest.approx(21.19, abs=0.01)
+    assert ch["SSC-A"]["pct_saturated"] == pytest.approx(16.16, abs=0.01)
 
 
 @pytest.mark.stage6
 def test_compensation_increases_negative_fraction(api_client, session,
                                                   S_recommended):
-    """★§8.2 C12 の帰結: 補正するとノイズが増幅されて負値が増える。
+    """★補正するとノイズが増幅されて負値が増える。
 
-    生 10.86% → 補正後 35% 台。BV711 では §1.5 欠陥3 のとおり 7.5→47.4 になる。
+    生 10.86% → 補正後 35% 台。BV711 では 7.5→47.4 になる。
     統計を出すときはどの comp_key で出したかを必ず添えること。
     """
     _ok(api_client.put("/api/comp", json={
@@ -412,34 +350,14 @@ def test_compensation_increases_negative_fraction(api_client, session,
     comped_key = _ok(api_client.get("/api/comp"), "GET /api/comp").json()["comp_key"]
 
     def pct_negative(comp_key: str) -> float:
-        r = _ok(api_client.post("/api/export/stats", json={
+        rows = _ok(api_client.post("/api/stats", json={
             "sample_ids": ["All"], "channels": ["PE-A"],
             "include_root": True, "comp_key": comp_key,
-        }), "export/stats")
-        row = next(x for x in csv.DictReader(io.StringIO(r.text))
-                   if x["name"] == "All Events")
-        return float(row["PE-A:pct_negative"])
+        }), "stats").json()["rows"]
+        return next(x for x in rows if x["name"] == "All Events")["channels"]["PE-A"]["pct_negative"]
 
     assert pct_negative("raw") == pytest.approx(10.86, abs=0.02)
     assert pct_negative(comped_key) > 25.0
-
-
-@pytest.mark.stage6
-def test_export_png_is_a_valid_image(api_client, imported_gates):
-    """★段階6: 論文 fig に貼れる PNG が返る。"""
-    r = _ok(api_client.post("/api/export/png", json={
-        "sample_id": "All",
-        "x": {"channel": "FSC-A"}, "y": {"channel": "SSC-A"},
-        "gate_id": imported_gates["gates"][0]["id"],
-        "width": 600, "height": 600, "bins": 256,
-    }), "export/png")
-    data = r.content
-    assert data[:8] == b"\x89PNG\r\n\x1a\n", "PNG シグネチャが無い"
-    assert len(data) > 2000
-    # IHDR から実寸を読む
-    w = int.from_bytes(data[16:20], "big")
-    h = int.from_bytes(data[20:24], "big")
-    assert w >= 600 and h >= 600
 
 
 @pytest.mark.stage6
@@ -455,44 +373,3 @@ def test_export_fcs_is_reparseable(api_client, imported_gates, tmp_path):
     assert ds.tot == 4583
     assert ds.data.shape[0] == 4583
     assert ds.datatype == "F"
-
-
-# ---------------------------------------------------------------------------
-# QC（§9.3: このツールの価値はここにあると結論されている）
-# ---------------------------------------------------------------------------
-@pytest.mark.stage6
-def test_qc_reports_the_known_problems(api_client, session):
-    """★§1.8 / §8.2: QC が既知の問題を全て構造化して返す。
-
-    §9.3 は「このツールの価値はここにある」と結論している部分。
-    """
-    controls = CONTROLS_API + [
-        {"sample_id": "CD8PE-Cy7", "primary_channel": "PE-Cy7-A"},
-    ]
-    r = _ok(api_client.post("/api/qc", json={
-        "controls": controls,
-        "unstained_sample_id": "Tube_001",
-    }), "qc")
-    d = r.json()
-    codes = {w["code"] for w in d["warnings"]}
-
-    assert "PERFORMANCE_QC_FAIL" in codes      # ★全ファイルで Fail（§1.8）
-    assert "HIGH_SATURATION" in codes          # FSC-A 21.19% / SSC-A 16.16%
-    assert "DUPLICATE_SAMPLE" in codes         # Tube_001_001（§8.1 P8）
-    assert "DIM_CONTROL" in codes              # CD8 PE-Cy7（§8.2 C10）
-
-    samples = {s["sample_id"]: s for s in d["samples"]}
-    all_s = samples["All"]
-    assert all_s["performance_qc_status"] == "Fail"
-    assert all_s["cytometer"] == "BD FACSLyric"
-    assert all_s["compensation_state"]["state"] == "raw"
-    assert all_s["saturation"]["FSC-A"]["pct_at_max"] == pytest.approx(21.19, abs=0.01)
-    assert all_s["saturation"]["SSC-A"]["pct_at_max"] == pytest.approx(16.16, abs=0.01)
-    assert samples["Tube_001_001"]["duplicate_of"] == "Tube_001"
-
-    by_ctrl = {c["sample_id"]: c for c in d["controls"]}
-    dim = by_ctrl["CD8PE-Cy7"]
-    assert dim["brightness_ratio"] == pytest.approx(4.5, abs=0.1)
-    assert dim["usable"] is False
-    assert by_ctrl["CD19A488"]["usable"] is True
-    assert d["ok"] is False

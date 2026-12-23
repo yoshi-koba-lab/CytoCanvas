@@ -2,7 +2,7 @@
 
 ★HTTP ヘッダは **latin-1 しか通らない**。`str.isalnum()` は日本語も True を
   返すので、素朴なサニタイズだと日本語の tube 名がそのままヘッダに載り、
-  `UnicodeEncodeError` で **500** になる（CSV / PNG / FCS が全滅する）。
+  `UnicodeEncodeError` で **500** になる（CSV / PDF / FCS が全滅する）。
   ASCII の ``filename`` と UTF-8 の ``filename*``（RFC 5987）を両方出すこと。
 
 実データを使わない純粋な単体テスト。
@@ -13,8 +13,6 @@ from __future__ import annotations
 import pytest
 
 from api.export import _disposition, _safe_name
-from api.export_page import _disposition as _page_disposition
-from api.export_page import _safe_name as _page_safe_name
 
 # 実際に出てくる名前（tube 名・ゲート名は日本語で付けられる）
 NAMES = [
@@ -47,18 +45,11 @@ def test_disposition_is_latin1_encodable(name: str) -> None:
     assert "filename*=UTF-8''" in h
 
 
-@pytest.mark.parametrize("name", NAMES)
-def test_page_disposition_is_latin1_encodable(name: str) -> None:
-    h = _page_disposition(name, "png")
-    h.encode("latin-1")
-    assert "filename*=UTF-8''" in h
-
-
 def test_ascii_names_survive_readably() -> None:
     """ASCII の名前は今までどおりそのまま出る（既存の挙動を変えない）。"""
     assert _safe_name("Tube_001_analysis.csv") == "Tube_001_analysis.csv"
     assert 'filename="Tube_001.fcs"' in _disposition("Tube_001.fcs")
-    assert _page_safe_name("layout-1") == "layout-1"
+    assert _safe_name("layout-1") == "layout-1"
 
 
 def test_utf8_part_carries_the_real_name() -> None:
