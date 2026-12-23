@@ -1,10 +1,10 @@
-"""§7 段階0 — `core/binning.py`（密度グリッド）。
+"""`core/binning.py`（密度グリッド）。
 
 ★完了判定: **All.fcs の FSC-A x SSC-A で `bin2d` の合計 = 10000**。
 
 `bin2d` は「範囲外を端のビンにクリップして落とさない」契約なので、
 `grid.sum() == len(x)` が常に成り立つ。これが崩れるとイベントが黙って
-消えるので、密度プロットの数字が信用できなくなる（§4.6 / §8.5 R1）。
+消えるので、密度プロットの数字が信用できなくなる。
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def test_bin2d_sum_is_conserved_for_any_bin_count(store, sample_id, bins):
 
 @pytest.mark.realdata
 def test_bin2d_clips_out_of_range_instead_of_dropping(store, sample_id):
-    """★§4.6: 範囲外は端のビンにクリップされ、落とされない。
+    """★範囲外は端のビンにクリップされ、落とされない。
 
     フロントの申し送り（ズームすると端に積み上がりが出る）の根拠を固定する。
     """
@@ -109,7 +109,7 @@ def test_encode_grid_roundtrip(store, sample_id):
 # 数値の性質（実データ不要）
 # ---------------------------------------------------------------------------
 def test_bin2d_matches_histogram2d():
-    """np.bincount 実装が np.histogram2d と同じ答えを出す（§8.5 R1）。"""
+    """np.bincount 実装が np.histogram2d と同じ答えを出す。"""
     rng = np.random.default_rng(42)
     x = rng.normal(0.5, 0.2, 50_000)
     y = rng.normal(0.5, 0.2, 50_000)
@@ -145,10 +145,20 @@ def test_bin2d_handles_empty_and_nan():
     assert g.sum() == 1, "非有限値は数えない"
 
 
-def test_suggest_bins_avoids_512_for_small_n():
-    """§4.6: n=10^4 で 512^2 だと占有ビンの98%が count 1〜2 になる。"""
-    assert binning.suggest_bins(10_000) <= 128
-    assert binning.suggest_bins(10_000_000) == 512
+def test_mean2d_is_the_mean_of_the_events_in_each_bin():
+    """色にするチャネルは、マスの中の平均。空のマスは 0、範囲の外は端の色。"""
+    x = np.array([0.05, 0.05, 0.95, 0.95, 0.55, np.nan, 0.15])
+    y = np.array([0.05, 0.05, 0.95, 0.95, 0.55, 0.15, 0.15])
+    z = np.array([0.2, 0.6, 9.0, 9.0, -5.0, 0.5, np.nan])
+    g = binning.mean2d(x, y, z, (0, 1), (0, 1), (0, 1), bins=10)
+    assert g[0, 0] == pytest.approx(0.4)
+    assert g[9, 9] == 1.0                    # 上にはみ出した値
+    assert 0 < g[5, 5] < 1e-4                # 下にはみ出しても、細胞のいるマスは消えない
+    assert g[1, 1] == 0                      # 値の無い細胞だけのマスは描かない
+    assert (g > 0).sum() == 3
+    # ゲートの中だけの平均
+    m = np.array([True, False, True, True, True, True, True])
+    assert binning.mean2d(x, y, z, (0, 1), (0, 1), (0, 1), bins=10, mask=m)[0, 0] == pytest.approx(0.2)
 
 
 @pytest.mark.realdata
@@ -158,13 +168,12 @@ def test_histogram1d_conserves_events(store, sample_id):
     counts = binning.histogram1d(x, (0.0, 262144.0), bins=256)
     assert counts.shape == (256,)
     assert int(counts.sum()) == N_EVENTS
-    # ★§1.8: FSC-A は 21.19% が 262143 に張り付いているので最上位ビンが立つ
+    # ★FSC-A は 21.19% が 262143 に張り付いているので最上位ビンが立つ
     assert counts[-1] >= N_EVENTS * 0.20
 
 
 @pytest.mark.realdata
-def test_density_rank_and_outlier_bins(store, sample_id):
-    """描画用の補助（§4.6）。rank は [0,1]、外れビンは [x_bin, y_bin] の順。"""
+def test_density_rank_is_between_0_and_1(store, sample_id):
     x = store.column(sample_id, "FSC-A")
     y = store.column(sample_id, "SSC-A")
     grid = binning.bin2d(x, y, (0.0, 262144.0), (0.0, 262144.0), bins=128)
@@ -172,9 +181,6 @@ def test_density_rank_and_outlier_bins(store, sample_id):
     rank = binning.density_rank(grid)
     assert rank.shape == grid.shape
     assert float(rank.min()) >= 0.0 and float(rank.max()) <= 1.0
-
-    out = np.asarray(binning.outlier_bins(grid, max_count=2))
-    assert out.ndim == 2 and out.shape[1] == 2
-    assert out[:, 0].max() < 128 and out[:, 1].max() < 128
-    # 外れビンは全て count <= 2
-    assert grid[out[:, 0], out[:, 1]].max() <= 2
+    # 平滑しても、細胞のあるビンは必ず色が付く（1個でも消えない）
+    soft = binning.density_rank(binning.smooth(grid), support=grid > 0)
+    assert ((soft > 0) == (grid > 0)).all()

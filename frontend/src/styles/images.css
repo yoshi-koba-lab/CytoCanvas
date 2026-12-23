@@ -1,0 +1,381 @@
+/* =============================================================================
+   細胞画像（BD FACSDiscover S8 / A8 の CellView）
+   -----------------------------------------------------------------------------
+   ・右パネルの「画像」タブ（.imgs-panel）と中央の「画像」ビュー（.imgs-full）
+   ・単一プロットのホバー（.cellhover）と選んだ細胞の印（.cellmark）
+   ★画像そのものは canvas が不透明に塗る（暗いところは黒）。ここは器だけ。
+   ★色は tokens.css のトークンだけ。生の色を書かない。
+   ========================================================================== */
+
+.imgs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-height: 0;
+  flex: 1 1 auto;
+}
+.imgs-full {
+  padding: var(--sp-4) var(--sp-5);
+}
+.imgs-panel {
+  height: 100%;
+  padding: var(--sp-3);
+}
+.imgs-empty {
+  padding: var(--sp-5);
+  gap: var(--sp-4);
+}
+.imgs-empty.placeholder {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ---- 操作の帯 ------------------------------------------------------------ */
+.imgs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-4);
+}
+.imgs-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.imgs-field select {
+  max-width: 10rem;
+}
+.imgs-field:first-child select {
+  max-width: 16rem;
+}
+.imgs-panel .imgs-field select {
+  max-width: 9.375rem;
+}
+.imgs-size {
+  color: var(--text-3);
+}
+.imgs-size input[type="range"] {
+  width: 5.25rem;
+}
+.imgs-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+.imgs-range {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+/* ---- 出所と注意 ---------------------------------------------------------- */
+.imgs-notes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.imgs-src {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.imgs-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--info-surface);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+}
+.imgs-note.warn {
+  background: var(--warn-surface);
+  color: var(--text);
+}
+.imgs-note.warn > svg {
+  color: var(--warn);
+  flex: none;
+  margin-top: 2px;
+}
+.imgs-note.err {
+  flex-direction: column;
+  background: var(--err-surface);
+  color: var(--text);
+}
+
+/* ---- 表示の調整 ---------------------------------------------------------- */
+.imgs-tune {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.imgs-tune-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-4);
+}
+.imgs-tune-row.off .imgs-tune-name {
+  color: var(--text-3);
+}
+.imgs-tune-name {
+  display: inline-block;
+  min-width: 7.5rem;
+  max-width: 10.625rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.imgs-tune-row input[type="color"] {
+  width: 1.625rem;
+  height: var(--control-h-sm);
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+.imgs-tune-slider,
+.imgs-tune-num {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.imgs-tune-slider input[type="range"] {
+  width: 4.75rem;
+}
+.imgs-tune-num input[type="number"] {
+  width: 3.5rem;
+}
+
+/* ---- 一覧と詳細 ---------------------------------------------------------- */
+.imgs-body {
+  display: flex;
+  gap: var(--sp-4);
+  min-height: 0;
+  flex: 1 1 auto;
+}
+.imgs-panel .imgs-body {
+  flex-direction: column;
+}
+/* ★右パネルでは詳細を一覧の**上**に出す（一覧は下へ長く伸びてスクロールする）。 */
+.imgs-panel .imgs-detail {
+  order: -1;
+}
+.imgs-wall {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: var(--sp-2);
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--sp-1);
+}
+.imgs-cell {
+  /* ★ボタンの既定の見た目（高さ・余白・面）を外して、画像の器だけにする */
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  height: auto;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line-faint);
+  cursor: pointer;
+}
+.imgs-cell:hover {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.imgs-cell.sel {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.imgs-cell .cellimg {
+  border-radius: calc(var(--r-sm) - 2px);
+}
+.imgs-cell-wait {
+  display: block;
+  border-radius: calc(var(--r-sm) - 2px);
+  background: var(--surface-3);
+}
+.imgs-cell-id {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  line-height: 1.2;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.imgs-cell-v {
+  color: var(--text-2);
+}
+
+.imgs-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+  min-width: 0;
+}
+.imgs-full .imgs-detail {
+  flex: 0 0 18.75rem;
+  overflow-y: auto;
+}
+.imgs-detail-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.imgs-detail-head .spacer { flex: 1; }
+.imgs-detail-ch {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(4.75rem, 1fr));
+  gap: var(--sp-3) var(--sp-2);
+}
+.imgs-detail-ch figure {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+}
+.imgs-detail-ch figure.off {
+  opacity: 0.55;
+}
+.imgs-detail-ch figcaption {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.imgs-values {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-xs);
+}
+.imgs-values th {
+  /* ★base.css の th（大文字・字間あり）を外す。チャネル名は大文字にすると読めない
+     （"Eccentricity (SSC (Imaging))" が "ECCENTRICITY (SSC (IMAGING))" になる）。 */
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  font-weight: var(--fw-normal);
+  text-align: left;
+  padding: 2px var(--sp-3) 2px 0;
+  max-width: 10.625rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.imgs-values td {
+  text-align: right;
+  padding: 2px 0;
+  color: var(--text);
+}
+.imgs-values tr + tr th,
+.imgs-values tr + tr td {
+  border-top: 1px solid var(--line-faint);
+}
+
+/* ---- 画像が無いとき ------------------------------------------------------- */
+.imgs-howto {
+  margin: 0;
+  padding-left: var(--sp-6);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+}
+.imgs-howto code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.imgs-attach {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  max-width: 28.75rem;
+}
+
+/* ---- canvas --------------------------------------------------------------- */
+.cellimg {
+  display: block;
+  flex: none;
+}
+
+/* ---- 単一プロットのホバー -------------------------------------------------- */
+.cellhover {
+  position: absolute;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-md), 0 0 0 1px var(--line);
+  pointer-events: none;
+}
+/* 右寄りの点では左に出す（枠の外へはみ出して切れないように） */
+.cellhover.flip {
+  translate: -100% 0;
+}
+.cellhover-id {
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  padding: 0 2px;
+}
+.cellhover-wait {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 4rem;
+  height: 5.5rem;
+}
+.cellhover-ring {
+  position: absolute;
+  z-index: var(--z-overlay);
+  width: 0.875rem;
+  height: 0.875rem;
+  translate: -50% -50%;
+  border-radius: var(--r-full);
+  box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 3px var(--bg);
+  pointer-events: none;
+}
+
+/* ---- 選んだ細胞の印（SVG） ------------------------------------------------- */
+.cellmark circle,
+.cellmark line,
+.cellmark path {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+.cellmark .cellmark-halo {
+  stroke: var(--bg);
+  stroke-width: 4;
+}
+.cellmark .cellmark-dots { stroke-width: 4.5; stroke-linecap: round; }
+.cellmark .cellmark-dots.halo { stroke: var(--bg); stroke-width: 7; }
+.cellmark .cellmark-rug { stroke-width: 1.2; }
+.cellmark .cellmark-rug.halo { stroke: var(--bg); stroke-width: 3; }

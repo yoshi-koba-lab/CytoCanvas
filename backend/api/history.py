@@ -6,12 +6,11 @@
 
 ★メモリ: 履歴は「ドキュメント状態を JSON にしたテキスト」しか持たない。
   イベント配列（1本 760KB〜数百MB）への参照は1つも入らない。実際に抱えている
-  バイト数は ``approx_bytes`` で毎回返す（画面に出せるようにという要望）。
+  バイト数は ``approx_bytes`` で毎回返す。
 
 - ``GET  /api/history``       … can_undo / can_redo / past / future / limit / approx_bytes
 - ``POST /api/history/undo``  … 1つ戻す。何を戻したか（label）と適用後の状態を返す
 - ``POST /api/history/redo``  … 1つやり直す
-- ``POST /api/history/clear`` … 履歴を捨てる
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from typing import Any
 from fastapi import APIRouter
 
 from core import history as core_history
-from . import deps
+from . import deps, groups
 from .models import Res
 from .session import channel_labels_payload
 
@@ -67,7 +66,7 @@ def _state_body() -> dict[str, Any]:
     state = deps.get_state()
     return {
         "gates": state.gate_list(),
-        "comp_key": store.comp_key,
+        **groups.payload(store, state),
         "compensation": state.comp.to_workspace(),
         "channel_labels": channel_labels_payload(store),
     }
@@ -110,6 +109,7 @@ def _apply(direction: str) -> Any:
     # 一度に抱えないため）。
     body["changed_gates"] = list(res.get("changed_gates") or [])
     body["comp_changed"] = bool(res.get("comp_changed"))
+    body["derived_changed"] = bool(res.get("derived_changed"))     # サンプルの列が増減した
     body["recount"] = res.get("recount") or "none"
     body["warnings"] = list(res.get("warnings") or []) + \
         deps.comp_key_warnings(store, state, store.comp_key)
@@ -127,11 +127,3 @@ def undo() -> Any:
 def redo() -> Any:
     """1つやり直す。無ければ 400 ``NOTHING_TO_REDO``。"""
     return _apply("redo")
-
-
-@router.post("/clear", response_model=HistoryResponse)
-def clear() -> Any:
-    n = deps.clear_history()
-    body = _history_body()
-    body["cleared"] = int(n)
-    return deps.jsonable(body)

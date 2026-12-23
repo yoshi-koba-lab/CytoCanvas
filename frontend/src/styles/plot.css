@@ -1,920 +1,450 @@
 /* =============================================================================
-   CytoCanvas — プロット領域（ツールバー / 枠 / 軸コントロール / 状態表示）
-   =============================================================================
+   プロット1枚（components/plot）と、その上の列。
 
-   ★色・影・所要時間は **必ず** tokens.css の変数から取る。ここに 16 進数を
-     1つ書いた時点でテーマ切替が壊れる（以前は #e6e9ec / #1f4e79 / #fff が
-     直書きされていて、暗いテーマでレールが白い棒に見えていた）。
-
-   ★**寸法（px）は別扱い**。軸コントロールの px は「実測して決めた値」で、
-     AxisControl.tsx の ROT / RAIL_THICK / KNOB_LEN と対になっている。
-     トークン化すると、トークンを触った人が知らないうちに
-     「"440015" が "40015" に見える」文字切れや「レールがデータに乗る」を
-     復活させる。だから px は literal のまま、理由をその場に書く。
-
-   ★階層は **面の高さ**で作る。濃い 1px 罫線を足さない（古く見える正体）。
-     - ツールバー = surface-2（少し手前）
-     - プロットの台 = surface-1 ＋ 内側のごく薄い縁 ＋ shadow-sm
-     - 枠（データ領域の境界）= --plot-frame
-
-   ★**プロットの描画背景（白/黒）は UI テーマとは別のユーザー設定**
-     （display ストアの background）。ここで作るのは「その周りの器」なので、
-     どちらを選んでも成り立つように、器は必ずトークン側の面を使う。
-
-   ★プロット内部の見た目は **このファイルだけ** が決める。
-     他の領域（gates.css / worksheet.css）はプロットの面・目盛・軸名に
-     触れない約束にしてある（gates.css に残るのはドラッグ中のカーソルだけ）。
-     以前は gates.css と LayoutView の実行時注入 <style> が灰色や白を
-     後から上書きしていたため、`.plotview` を前置して詳細度を上げていた。
-     相手はもう居ないが、前置は害が無いので防御として残す。
+   枠・目盛・軸の置き場所は frame.ts が px で決めて style で渡す。ここは見た目だけ。
    ========================================================================== */
 
-.plotview {
+/* ---- 上の列（単一プロット・ワークシートで共通） ------------------------------ */
+.toolbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-1);
+}
+.toolbar .sep { margin: 0 var(--sp-1); }
+.toolbar .spacer { flex: 1 1 0; }
+.toolbar.narrow { gap: var(--sp-2); }
+.toolbar.narrow :is(.tb-label, .tb-label ~ svg) { display: none; }
+/* 名前の欄は、狭ければ縮む。先に次の段へ送られると、ボタンだけが下の段に残る */
+.toolbar.narrow > .tb-sample { flex: 100 1 8rem; max-width: 12.5rem; }
+.toolbar.narrow > .tb-sample > select { flex: 1 1 0; width: 0; min-width: 0; }
+.toolbar.narrow > .tb-pop { flex: 100 1 6.5rem; min-width: 0; max-width: 9rem; }
+.tb-pop {
+  max-width: 16rem;
+  gap: var(--sp-2);
+}
+.tb-pop > svg { flex: none; color: var(--text-3); }
+.tb-sample {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.tb-sample > select {
+  max-width: 18rem;
+  text-overflow: ellipsis;
+}
+.plot-n {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.plot-n b { color: var(--text); font-weight: var(--fw-semi); }
+.plot-n.warn b:first-child { color: var(--warn); }
+
+.single-view {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
 }
-
-/* タイルの見出し。★LayoutView.tsx の注入 CSS に勝つため `.plotview` を前置。 */
-.plotview .plot-tile-title {
-  flex: 0 0 auto;
-  padding: var(--sp-1) var(--sp-4);
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semi);
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.single-view > .plot {
+  margin: var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
 }
 
-/* =============================================================================
-   ツールバー
-   ★「種別 / 母集団 / 解像度 / 配色 / 操作」の**塊**に分ける。
-     塊の境目は .sep（base.css）だけで示し、塊の中は gap を詰める。
-     以前は全部が同じ 8px 間隔で並んでいたので、どれが関係する組か
-     読み取れなかった（＝90年代のフォーム感の主因）。
-   ========================================================================== */
-.plot-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  /* 行間 / 列間。折り返したときに行がくっつかない。 */
-  gap: var(--sp-3) var(--sp-4);
-  padding: var(--sp-3) var(--sp-5);
-  /* ★罫線ではなく面で持ち上げる。--ring は内側の明るい縁（暗いテーマでは
-     影が効かないので、光の縁で「手前にある」ことを示す）。 */
-  background: var(--surface-2);
-  box-shadow: var(--ring);
-}
-
-/* 関係する部品のひと塊。ラベル（.eyebrow）＋操作を1つの単位に見せる。 */
-.plot-toolbar .tb-group {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  min-width: 0;
-}
-/* <label> を塊にしたもの（ラベル文字を押しても中の欄にフォーカスが入る）。 */
-.plot-toolbar label.tb-group {
-  cursor: pointer;
-}
-.plot-toolbar .eyebrow {
-  flex: none;
-  /* ★小さい大文字ラベルは、隣の操作と同じ行で**沈んで**見えるのが正解。
-     押せるものと見分けが付かないと、全部がボタンに見える。 */
-  user-select: none;
-}
-.plot-toolbar .spacer {
+/* ---- 枠 ------------------------------------------------------------------ */
+.plot {
+  position: relative;
   flex: 1 1 auto;
-  min-width: var(--sp-4);
-}
-
-/* σ・ビンなどの短い数値欄。既定の input 幅は広すぎて塊が崩れる。 */
-.plot-toolbar .tb-num {
-  width: 54px;
-}
-/* 母集団（ゲート）のセレクトは名前が伸びるので、上限を切って省略させる。 */
-.plot-toolbar .tb-gate {
-  max-width: 180px;
-}
-
-/* 表示変換のパラメータ（logicle の W / asinh の cofactor）。
-   ★出す物が無いとき（linear / log）は PlotView が塊ごと描かないので、
-     .sep だけが残る事故は起きない。念のため空なら畳む。 */
-.scale-ctl {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-.scale-ctl:empty {
-  display: none;
-}
-.scale-ctl input[type="number"] {
-  width: 62px;
-}
-.scale-ctl-lbl {
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-semi);
-  letter-spacing: var(--ls-caps);
-}
-
-/* 右端の件数表示。★数字は等幅（桁で揺れると大小が読めない）。 */
-.plot-status {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-}
-.plot-status .mono {
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-/* レンジ外が端のビンに積み上がっている状態。**必ず気づかせる**
-   （§: nInRange < nEvents は黙って隠してはいけない）。 */
-.plot-status.warn {
-  color: var(--warn);
-}
-.plot-status.warn .mono {
-  color: var(--warn);
-}
-
-/* =============================================================================
-   配色（カラーマップ）ピッカー
-   ★<option> には色が付けられないので自前のドロップダウン。
-     ボタンの顔＝**グラデーションそのもの**。文字だけの select では
-     「jet か viridis か」を読まないと分からない。
-   ========================================================================== */
-.cmap-ctl {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-4);
-}
-/* 配色は密度プロット以外では効かない。★opacity だけでなく操作も止める
-   （見た目が死んでいるのに押せると、効かない操作を延々試させる）。
-   ★背景（.plot-bg-ctl）は全種別に効くので、この外に置いてある。 */
-.cmap-ctl.off {
-  opacity: 0.45;
-  pointer-events: none;
-}
-
-.cmap-btn {
-  gap: var(--sp-3);
-  padding-left: var(--sp-2);
-  padding-right: var(--sp-3);
-}
-/* グラデーション帯。★background は **データ（LUT）** なので JSX 側の
-   インラインで入る。ここでは器（寸法・角丸・縁）だけを持つ。 */
-.cmap-swatch {
-  display: inline-block;
-  flex: none;
-  width: 58px;
-  height: 14px;
-  border-radius: var(--r-xs);
-  /* 白から始まる LUT（greys など）が面に溶けないよう、必ず縁を付ける。 */
-  box-shadow: inset 0 0 0 1px var(--plot-frame);
-}
-.cmap-swatch.wide {
-  width: 84px;
-  height: 16px;
-}
-.cmap-name {
-  max-width: 92px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-2);
-}
-.cmap-btn:hover .cmap-name {
-  color: var(--text);
-}
-.cmap-btn .cmap-caret {
-  flex: none;
-  color: var(--text-3);
-}
-/* プロットの背景（白 / 黒）。配色の組とは独立（種別を問わず効く）。 */
-.plot-bg-ctl {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-}
-
-/* 候補一覧。base.css の .menu に載せる（位置と余白だけ足す）。 */
-.cmap-menu {
-  top: calc(100% + var(--sp-2));
-  left: 0;
-  width: 296px;
-  max-height: 340px;
-  overflow-y: auto;
-}
-/* .menu-item は 26px 固定なので、2行（名前＋説明）に開く。 */
-.cmap-menu .cmap-item {
-  height: auto;
-  gap: var(--sp-4);
-  padding: var(--sp-3) var(--sp-3);
-  align-items: center;
-}
-.cmap-item-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  flex: 1;
-}
-.cmap-item-name {
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-medium);
-  line-height: var(--lh-tight);
-}
-.cmap-menu .cmap-item.on .cmap-item-name {
-  color: var(--accent);
-  font-weight: var(--fw-semi);
-}
-.cmap-item-bg {
-  color: var(--text-3);
-  font-weight: var(--fw-normal);
-}
-.cmap-item-desc {
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-  line-height: var(--lh-tight);
-  white-space: normal;
-}
-/* 選択中。base.css の .menu-item:hover と喧嘩しないように面だけ変える。 */
-.cmap-menu .cmap-item.on {
-  background: var(--accent-bg);
-}
-
-/* =============================================================================
-   プロットの台（.plot-body / .plot-area）
-   -----------------------------------------------------------------------------
-   ★**プロットが商品**。ここが器として成立していないと、キャンバスが
-     フォーム部品の海に裸で浮いて見える（今回の作り直しの出発点）。
-   ★枠は border ではなく **inset の box-shadow** で描く。
-     border を足すと .plot-area の padding box が 1px 内側へ動き、
-     canvas の `left: offX` と X レールの `left: offX` が 1px ずれて
-     「レールが軸に重ならない」に化ける（レールは .axis-side.x 側の座標系）。
-   ========================================================================== */
-.plot-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-}
-/* 単独表示だけ、器として浮かせる。
-   ★**compact（タイル）には余白を付けない**。タイルの高さは
-     layout/tileChrome.ts の tileHeightFor が px で積算していて、
-     .plot-body の margin はその式に入っていない。付けると行の高さが
-     足りず overflow:hidden で軸コントロールが切れる（実測済みの罠）。 */
-.plotview:not(.compact) .plot-body {
-  margin: var(--sp-5);
-  border-radius: var(--r-lg);
-  background: var(--surface-1);
-  box-shadow: inset 0 0 0 1px var(--line-faint), var(--shadow-sm);
-}
-/* タイルは .lay-tile 自身が枠を持つので、面だけ合わせる。 */
-.plotview.compact .plot-body {
-  background: var(--surface-1);
-}
-
-.plot-main {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
   min-width: 0;
   min-height: 0;
-}
-
-/* ★プロットの描画背景（利用者が選ぶ白/黒）は **canvas 自身が塗る**
-   （PlotView の backgroundCss）。ここを白にすると、暗い UI では
-   軸ラベルの帯まで白い箱になる。台は .plot-body が持つので透明にする。 */
-.plotview .plot-main .plot-area {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  /* 台は .plot-body が持つ。ここは透明にして二重の面を作らない。 */
-  background: transparent;
-  /* ドラッグズームでテキスト選択が起きないようにする */
   user-select: none;
   -webkit-user-select: none;
+}
+.plot-ticks {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.plot-ticks line { stroke: var(--text-3); }
+.plot-ticks text {
+  fill: var(--text-2);
+  font-size: var(--fs-2xs);
+}
+.plot-area {
+  position: absolute;
+  box-shadow: 0 0 0 1px var(--plot-frame);
+  cursor: crosshair;
   touch-action: none;
 }
-.plotview .plot-canvas {
+.plot-area.bare {
+  box-shadow: none;
+  cursor: default;
+}
+.plot-picture {
   position: absolute;
-  /* ★密度は bin 単位の絵。補間すると「隣の bin と混ざった色」が出る。 */
-  image-rendering: pixelated;
+  inset: 0;
+  overflow: hidden;
+  transition: opacity 120ms;
 }
-.plotview .plot-svg {
+.plot-picture > canvas {
+  display: block;
+  transform-origin: 0 0;
+}
+/* 取り直しが長引いたときだけ薄くする */
+.plot.loading .plot-picture {
+  opacity: 0.55;
+  transition: opacity 200ms 250ms;
+}
+.plot-over {
   position: absolute;
-  left: 0;
-  top: 0;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
 }
-/* データ領域の境界。★キャンバスの外周に出す唯一の線。 */
-.plotview .plot-svg .plot-frame {
-  stroke: var(--plot-frame);
-}
-/* 目盛の線。文字より弱く。 */
-.plotview .plot-svg .tick-mark {
-  stroke: var(--text-3);
-}
-/* 目盛の数字。
-   ★等幅。目盛は数値なので、桁ごとに幅が揺れると軸が波打って見える。
-   ★font-size は 10px のまま（compact は JSX の tickStyle が 9px を入れる）。
-     ここを大きくすると Y の目盛が軸名の列（NAME_COL_W）に食い込む。 */
-.plotview .plot-svg .tick {
-  fill: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-/* 軸名（＝チャネル名）。クリックでチャネル選択の的になっている。 */
-.plotview .plot-svg .axis-label {
-  fill: var(--text-2);
-  font-size: 12px;
-  font-weight: var(--fw-medium);
-}
-/* ドラッグでズームする矩形。
-   ★ここだけは **半透明（--accent-bg）が正解**。囲んでいるデータそのものを
-     見ながら範囲を決める操作なので、不透明の状態面（--*-surface）に
-     揃えてはいけない。 */
-.plotview .plot-svg .zoom-marquee {
+.plot-zoom {
   fill: var(--accent-bg);
   stroke: var(--accent);
 }
-
-/* =============================================================================
-   軸名（チャネル名）＝ **クリックでチャネル選択**
-
-   ★当たり判定は <g class="axis-name-hit"> の中の透明 rect。目盛ラベルの
-     帯（ダブルクリックで範囲エディタ）とは**隣り合うだけで重ならない**
-     ので、同じ点で両方は起きない。
-   ★押せることが分かるように、帯に触れたら軸名の色を変えて下線を出す。
-   ========================================================================== */
-.plotview .plot-svg .axis-name-hit rect {
-  cursor: pointer;
+.plot-message {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-3);
+  width: max-content;
+  max-width: 90%;
+  padding: var(--sp-4) var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  translate: -50% -50%;
+  pointer-events: none;
 }
-.plotview .plot-svg .axis-name-hit:hover .axis-label {
-  fill: var(--accent);
-  text-decoration: underline;
+.plot-message.error { background: var(--err-surface); color: var(--text); }
+.plot-message.error > svg { color: var(--err); }
+.plot-message.wait { background: none; }
+
+/* 軸の上限を超えたイベントの割合 */
+.off-chip {
+  position: absolute;
+  z-index: 3;
+  height: 1.125rem;
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--warn-surface);
+  box-shadow: none;
+  color: var(--warn);
+  font-size: var(--fs-2xs);
+  opacity: 0.9;
 }
-.plotview .plot-svg .axis-name-hit.off rect {
+.off-chip.of-x { right: var(--sp-2); bottom: var(--sp-2); }
+.off-chip.of-y { left: var(--sp-2); top: var(--sp-2); }
+
+/* 当てはめの基準の山の位置（components/plot/FitMark.tsx） */
+.fit-mark { --ink: var(--accent); cursor: ew-resize; pointer-events: all; }
+.fit-mark.dark { --ink: #8fb4ff; }
+.fit-mark line { stroke: var(--ink); stroke-dasharray: 3 2; }
+.fit-mark path { fill: var(--ink); }
+.fit-mark rect { fill: none; }
+.fit-mark:hover line, .fit-mark.on line { stroke-dasharray: none; }
+
+/* ---- プレート ------------------------------------------------------------- */
+.plate {
+  position: absolute;
+  inset: 0;
   cursor: default;
 }
-/* 軸が未選択のときの促し文（"クリックしてチャネルを選ぶ"）。
-   ★compact の文字寸法はインラインの axisLabelStyle が持つので触らない。
-   ★修飾子は `hint` ではなく `axis-hint`。base.css に同名の共有クラス
-     `.hint`（欄の下の補足文: margin / color / font-size）があり、同じ名前だと
-     向こうの変更がそのまま SVG の軸名に流れ込む。 */
-.plotview .plot-svg .axis-label.axis-hint {
-  fill: var(--accent);
-  font-style: italic;
-  font-size: 10.5px;
-  font-weight: var(--fw-normal);
+.plate-ring {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.5;
 }
-
-/* =============================================================================
-   軸コントロール（components/AxisControl.tsx）
-   -----------------------------------------------------------------------------
-   **それぞれのプロットの軸のすぐ隣**に出す。
-     X … プロットの下に横一列（変換 最小 – 最大 固/自）
-     Y … プロットの左に縦積み（上端＝最大 / 下端＝最小）＋ 全部 90° 回転
-   ★ここから下の px は **実測で決めた値**。AxisControl.tsx の
-     ROT / RAIL_THICK / KNOB_LEN / tileChrome.ts の AXIS_SIDE_W と対。
-     直すときは両方同時に直す。
-   ========================================================================== */
-.axis-side {
-  flex: 0 0 auto;
-}
-/* Y はプロットの縦位置に合わせて絶対配置するので基準にする */
-.axis-side.y {
-  position: relative;
-  min-width: 0;
-}
-/* X も、軸に沿ったレールを絶対配置するので基準にする。
-   ★上の padding は **レールの居場所**（11px + 1px）。ここを削ると
-     レールが数値欄に重なる。 */
-.axis-side.x {
-  position: relative;
-  padding: 12px 4px 5px;
-  min-width: 0;
-}
-.axis-side.x.compact {
-  /* 上 10px = compact のレール 10px ちょうど。下は詰める
-     （極端に狭いタイルでは 1px がタイルからのはみ出しに直結する）。 */
-  padding: 10px 3px 2px;
-}
-
-.axis-inline {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--text-2);
-  font-size: 11.5px;
-  box-sizing: border-box;
-}
-.axis-inline.x {
-  width: 100%;
-  min-width: 0;
-  /* ★中身は軸のバー（スケールカーソル）の**中央**に揃える。左右の padding は
-     AxisControl.tsx が「軸の左の余り / 右の余り」を入れるので、これで
-     中身の中心 = 軸の中心 になる（検証済み dCenter 0.00）。
-     ★**折り返さない**（要望:一列）。軸より広くなったら中央寄せのまま左右へ
-       均等にはみ出す（はみ出す先は目盛の外の余白で、データには掛からない）。
-       先に縮むのは変換セレクトだけ（数値欄は flex:0 0 で詰めない ＝ 桁が
-       切れない）。 */
-  justify-content: center;
-  flex-wrap: nowrap;
-  /* ★軸のすぐ隣へ寄せる（translate）ときにプロット枠の外側の余白へ入るので、
-     .plot-area の面に隠れないように持ち上げる。データ領域には掛からない。 */
-  position: relative;
-  z-index: 3;
-}
-.axis-inline.x.compact {
-  gap: 3px;
-}
-.axis-inline.y {
-  position: absolute;
-  left: 2px;
-  /* ★右端はレール（11px + 隙間3px）に譲る。数値欄がレールの下に潜らない。 */
-  right: 14px;
-  /* ★.plot-main は DOM 順で後ろなので、寄せた分が隠れないように上へ出す。 */
-  z-index: 3;
-  flex-direction: column;
-  /* ★ひと続きの一列を、軸のバーの**中央**に揃える。帯は top=軸の上端 /
-     height=軸の長さ なので center = 軸の中心。 */
-  justify-content: center;
-  align-items: center;
-  gap: 2px;
-}
-.axis-inline.y.compact {
-  right: 13px; /* compact のレールは 10px */
-}
-
-/* ------------------------------------------------------------------
-   反時計回り 90° に回した小物（Y 帯の 変換セレクト / 固・自 / 数値欄）
-
-   ★transform:rotate は **レイアウトの箱を変えない**（回す前の幅で場所を
-     取る）ので、そのままでは帯の幅が縮まない。包み箱に「回した後の
-     大きさ」（--rot-thick × --rot-len）を持たせ、その中で絶対配置して
-     回す。帯の幅を決めるのは回した後の厚み（20px / 18px）だけになる。
-   ★当たり判定は transform を通るのでズレない（実測で確認済み）。
-     margin:0 を効かせて、回した中身が箱の中心にぴったり載るようにする。
-   ------------------------------------------------------------------ */
-.axis-rot90 {
-  position: relative;
-  display: block;
-  flex: 0 0 auto;
-  width: var(--rot-thick, 20px);
-  height: var(--rot-len, 60px);
-}
-.axis-rot90 > * {
+.plate-ring.sweep { opacity: 0.45; }
+.plate-make {
   position: absolute;
   left: 50%;
-  top: 50%;
-  width: var(--rot-len, 60px);
-  height: var(--rot-thick, 20px);
-  min-height: 0;
-  margin: 0;
-  transform: translate(-50%, -50%) rotate(-90deg);
-  transform-origin: 50% 50%;
+  translate: -50% 0;
 }
-/* 回した中身は箱の大きさで決まる（flex の縮み・max-width は効かせない） */
-.axis-inline .axis-rot90 > select.axis-scale,
-.axis-inline .axis-rot90 > button {
-  flex: none;
-  max-width: none;
-  box-sizing: border-box;
+.plate-tip {
+  display: flex;
+  gap: var(--sp-3);
+  padding: 1px var(--sp-2);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
 }
+.plate-tip b { color: var(--text); }
 
-/* ---- 変換セレクト --------------------------------------------------------
-   ★height を **明示**する。base.css の select は var(--control-h)=26px で、
-     min-height だけでは 26px のままになる。回した Y 側は .axis-rot90 > * が
-     20/18px を入れるので、打ち消さないと X と Y で厚みが違って見えるうえ、
-     X の帯が 6px 太る＝**プロットがその分小さくなる**。
-   ★20px / 18px は AxisControl.tsx の ROT.normal.thick / ROT.compact.thick と
-     **同じ値でなければならない**（回した Y の厚み = 回さない X の高さ）。
-     18px は --control-h-xs と一致している。
-   ★font-size は literal のまま。ROT.sel（96/62px）はこの字寸で
-     "biexponential" を測った値なので、変えると回した帯の長さが足りずに
-     隣の数値欄へ乗り上げる。
-   ★padding も literal。base.css の select は caret のために右 20px 空けるが、
-     それを許すと 96px の箱で本文に 68px しか残らず "biexponential"（76px）が
-     **切れる**。右は caret ぶんだけに詰める。 */
-.axis-inline select.axis-scale {
-  height: 20px;
-  min-height: 20px;
-  padding: 0 13px 0 4px;
-  border-radius: var(--r-xs);
-  font-size: 11px;
-  min-width: 0;
-  flex: 0 1 auto;
-  max-width: 100%;
-  /* 既定の caret 位置は 26px 高向け。小さい箱では右へ詰める。 */
-  background-position: calc(100% - 9px) calc(50% + 1px),
-    calc(100% - 5px) calc(50% + 1px);
-}
-.axis-inline.compact select.axis-scale {
-  height: var(--control-h-xs);
-  min-height: var(--control-h-xs);
-  font-size: 10.5px;
-  /* ★一列に収めるとき、先に縮むのはここ（数値欄は詰めない）。ただし
-     これ以下にすると "リニア" が1文字も読めなくなるので下限を切る。
-     ★**横並び（X 軸）のときだけ**の下限。回した Y 軸には効かせない
-       （下の打ち消しを参照）。 */
-  min-width: 46px;
-}
-/* ★回した小物の長さは包み箱（--rot-len）だけが決める。
-   横並び用に付けた min-width がここまで効くと、AxisControl.tsx が
-   ROT.selMin で見積もった長さより実際が長くなり、隣の数値欄へ乗り上げる
-   （compact の縦帯・プロット 174〜186px で実測 ~6px はみ出していた）。
-   打ち消しは compact 規則より **後ろ** かつ同等以上の詳細度で書くこと。 */
-.axis-inline .axis-rot90 > select.axis-scale,
-.axis-inline.compact .axis-rot90 > select.axis-scale {
-  min-width: 0;
-  /* ★回した側は caret を出さない。
-     - 回すと caret は横を向くので、ドロップダウンの合図として働かない。
-     - base.css の caret ぶん（右 20px）を残すと、96px の箱の本文が 68px に
-       なり "biexponential"（76px）が切れる。ROT.sel は本文 92px（= 96 − 左右
-       2px）で足りるように測った値なので、そこを削ってはいけない。
-     ★padding も legacy と同じ 2px に戻す（compact の 62px 箱で
-       "hyperlog"（53px）が入る余裕を残すため）。 */
-  padding: 0 2px;
-  background-image: none;
-}
-
-/* ---- 最小 / 最大の数値欄 --------------------------------------------------
-   ★幅 62px（compact 58px）は **絶対に詰めない**。詰めると "440015" が
-     "40015" に見える文字切れがそのまま戻る（実際に起きたバグ）。
-     AxisControl.tsx の ROT.num と同じ値。base.css の既定 68px も
-     padding 8px も、ここで打ち消して literal に戻す
-     （padding 8px を許すと本文が 46px になり 6桁 + 符号が入らない）。
-   ★height も明示する（base.css の var(--control-h)=26px を打ち消して、
-     回した Y 側の厚み --rot-thick と揃える）。 */
-.axis-inline input[type="number"] {
-  width: 62px;
-  flex: 0 1 62px;
-  min-width: 0;
-  height: 20px;
-  min-height: 20px;
-  padding: 0 3px;
-  border-radius: var(--r-xs);
-  font-size: 11.5px;
-  box-sizing: border-box;
-  appearance: textfield;
-  -moz-appearance: textfield;
-}
-.axis-inline.compact input[type="number"] {
-  width: 58px;
-  /* ★縮ませない。縮むと "440015" が "40015" に見える（罠） */
-  flex: 0 0 58px;
-  height: var(--control-h-xs);
-  min-height: var(--control-h-xs);
-  font-size: 10.5px;
-  padding: 0 2px;
-}
-.axis-inline input[type="number"]::-webkit-outer-spin-button,
-.axis-inline input[type="number"]::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-/* Y は帯の幅いっぱいに使う（上端＝最大 / 下端＝最小）。
-   ★これは「回さない」ときだけ（軸が短くて縦に収まらないタイル）。 */
-.axis-inline.y input.axis-v {
-  width: 100%;
-  flex: 0 0 auto;
-}
-/* ★回した数値欄（要望: Y の上限・下限も軸名と同じ向きに）。
-   長さ（回転後の縦の伸び）は --rot-len、厚みは --rot-thick。
-   ここで width を **明示**しないと .axis-inline input[type=number] の 62px と
-   .axis-rot90 > * の var(--rot-len) のどちらが効くかが分かりにくくなる。 */
-.axis-inline.y .axis-rot90 > input.axis-vrot {
-  width: var(--rot-len, 62px);
-  height: var(--rot-thick, 20px);
-  min-height: 0;
-  flex: none;
-  max-width: none;
-  /* 回すと右端が上を向く。数値は上詰め（＝軸名や変換セレクトと同じ読み向き）。 */
-  text-align: right;
-}
-/* 弾かれた入力。★面で示す（枠線の色だけだと 1px なので見落とす）。 */
-.axis-inline input[type="number"].bad,
-.axis-row .axis-num input.bad {
-  border-color: var(--err);
-  background: var(--err-bg);
-}
-
-.axis-dash {
-  flex: 0 0 auto;
-  color: var(--text-3);
-}
-
-/* ---- 固定 / 自動 のトグル -------------------------------------------------
-   ★色は base.css の button[aria-pressed="true"] に任せる（accent の面と
-     文字色）。以前はここで accent 塗り＋白文字にしていたが、軸の小物が
-     画面でいちばん強い色になっていた。**一番強い色はデータ（配色 LUT）**。
-   ★height は ROT.thick（20 / 18px）と同値でなければならない。base.css の
-     var(--control-h)=26px を必ず打ち消す（回した Y の厚みとずれる）。
-   ★押し込みは base.css が `translate` でやる。ここで `transform` を足すと
-     .axis-rot90 > * の rotate(-90deg) を上書きして、押した瞬間に回転が
-     外れて文字が横倒しになる。 */
-button.axis-mode2 {
-  flex: 0 0 auto;
-  height: 20px;
-  min-height: 20px;
-  padding: 0 5px;
-  border-radius: var(--r-xs);
-  font-size: 11px;
-}
-.axis-inline.compact button.axis-mode2 {
-  height: var(--control-h-xs);
-  min-height: var(--control-h-xs);
-  padding: 0 3px;
-  font-size: 10px;
-}
-
-/* ---- エラー文 ------------------------------------------------------------- */
-.axis-err {
-  color: var(--err);
-  font-size: 11px;
-}
-.axis-inline .axis-err {
-  font-size: 10px;
-  line-height: 1.2;
-  white-space: normal;
-}
-/* Y 帯は幅 58px しかないので、外へ浮かせて読ませる。
-   ★幅 160px は帯（58px）から右へはみ出し、目盛の帯とプロットの上に載る。
-     だから面は **不透明**の --err-surface。半透明の --err-bg だと
-     下の密度プロットが文字の後ろに透けて読めない。 */
-.axis-err.vert {
+/* ---- ヒートマップ --------------------------------------------------------- */
+.heat {
   position: absolute;
-  left: 0;
-  top: 50%;
-  z-index: 30;
-  width: 160px;
-  padding: var(--sp-2) var(--sp-3);
-  border-radius: var(--r-sm);
-  background: var(--err-surface);
-  box-shadow: var(--ring), var(--shadow-md);
-  line-height: var(--lh-tight);
+  inset: 0;
+  cursor: default;
 }
+.heat-row,
+.heat-cell {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.heat-cell { stroke-width: 1.25; }
 
-/* =============================================================================
-   軸に沿ったバー（最大値のつまみ）— AxisControl.tsx の axisRail
-
-   ★置き場所は「軸の真横」。Y はプロット左の縦帯の**右端**（目盛の脇）、
-     X はプロット下の目盛のすぐ下。**データ領域には絶対に重ねない**
-     （交差 0px² を維持する。重ねると低FSC・高SSC が隠れる）。
-   ★レール全体が当たり判定。つまみだけを狙わせると小さいタイルで掴めない。
-   ★寸法は AxisControl.tsx の RAIL_THICK / KNOB_LEN と揃える（inline style で
-     入ってくる）。ここでは色と手触りだけを持つ。
-   ★見た目の狙い: 溝＋つまみで「掴んで動かす物」と一目で分かること。
-     以前は track が透明に近い灰色で、触れるものだと気づかれていなかった。
-   ========================================================================== */
-.axis-rail-slot {
+/* ---- 軸の操作 ------------------------------------------------------------- */
+.axis-zone { position: absolute; }
+.axis-bar-slot { position: absolute; }
+.axis-bar {
   position: absolute;
-  /* スロット自体は当たり判定を持たない（レールだけが拾う） */
-  pointer-events: none;
-  z-index: 4;
-}
-.axis-rail-slot.y {
-  left: 0;
-  right: 0;
-  top: 0;
-  bottom: 0;
-}
-.axis-rail-slot.x {
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 12px;
-}
-.axis-rail {
-  position: absolute;
-  pointer-events: auto;
-  box-sizing: border-box;
+  inset: 0;
   border-radius: var(--r-full);
-  background: transparent;
-  user-select: none;
-  -webkit-user-select: none;
   touch-action: none;
 }
-.axis-rail.y {
-  right: 0;
-  cursor: ns-resize;
-}
-.axis-rail.x {
-  top: 0;
-  cursor: ew-resize;
-}
-.axis-rail[aria-disabled="true"] {
-  cursor: default;
-  opacity: 0.4;
-}
-.axis-rail:focus-visible {
-  box-shadow: var(--focus);
-}
-/* 溝（つまみの通り道）。★border ではなく inset の影で縁を描く
-   （box-sizing と絶対配置の left/right が絡むので、線で寸法を動かさない）。 */
-.axis-rail-track {
+.axis.x .axis-bar { cursor: ew-resize; }
+.axis.y .axis-bar { cursor: ns-resize; }
+.axis-bar > i,
+.axis-bar > b {
   position: absolute;
-  box-sizing: border-box;
   border-radius: var(--r-full);
-  background: var(--surface-3);
-  box-shadow: inset 0 0 0 1px var(--plot-frame);
   transition: background var(--t-fast) var(--ease);
 }
-.axis-rail.y .axis-rail-track {
-  left: 2px;
-  right: 2px;
-  top: 0;
-  bottom: 0;
-}
-.axis-rail.x .axis-rail-track {
-  top: 2px;
-  bottom: 2px;
-  left: 0;
-  right: 0;
-}
-/* つまみ。掴みやすいように溝いっぱいの太さで、色で「触れる」ことを示す。 */
-.axis-rail-knob {
+.axis-bar > i { background: var(--line); }
+.axis-bar > b { background: var(--text-3); }
+.axis.x .axis-bar > i { inset: 38% 0; }
+.axis.y .axis-bar > i { inset: 0 38%; }
+.axis.x .axis-bar > b { top: 10%; bottom: 10%; }
+.axis.y .axis-bar > b { left: 10%; right: 10%; }
+.plot:hover .axis-bar > b,
+.plot.active .axis-bar > b { background: var(--accent); }
+.axis-bar:hover > i,
+.axis-bar.on > i { background: var(--line-strong); }
+.axis-bar:hover > b,
+.axis-bar.on > b { background: var(--accent-hover); }
+body.axis-dragging-y,
+body.axis-dragging-y * { cursor: ns-resize !important; user-select: none !important; }
+body.axis-dragging-x,
+body.axis-dragging-x * { cursor: ew-resize !important; user-select: none !important; }
+
+/* 名前は中央。種類・最小・最大・固定は、その両脇に出る（狭いと、種類と固定は出ない） */
+.axis-row {
+  --ends: 11.5rem;
   position: absolute;
-  border-radius: var(--r-full);
-  background: var(--accent);
-  box-shadow: var(--shadow-sm), var(--ring);
-  transition:
-    background var(--t-fast) var(--ease),
-    box-shadow var(--t-fast) var(--ease);
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
-.axis-rail.y .axis-rail-knob {
-  left: 0;
-  right: 0;
-}
-.axis-rail.x .axis-rail-knob {
-  top: 0;
-  bottom: 0;
-}
-.axis-rail:hover .axis-rail-knob {
-  background: var(--accent-hover);
-}
-.axis-rail:hover .axis-rail-track {
-  background: var(--surface-hover);
-}
-/* 掴んでいる間。つまみを光らせて「これを動かしている」と示す。 */
-.axis-rail.on .axis-rail-knob {
-  background: var(--accent-hover);
-  box-shadow: var(--shadow-md), var(--ring);
-}
-.axis-rail.on .axis-rail-track {
-  background: var(--accent-bg);
-}
-.axis-rail[aria-disabled="true"] .axis-rail-knob {
-  background: var(--text-3);
+.axis-row.slim { --ends: 7rem; }
+.axis.y .axis-row { transform: rotate(-90deg); }
+.axis-row button,
+.axis-row input {
+  height: 100%;
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  background: none;
   box-shadow: none;
 }
-/* ★掴んでいる間はプロットの外へ出てもカーソルを保つ（body に付ける）。 */
-body.axis-dragging-y,
-body.axis-dragging-y * {
-  cursor: ns-resize !important;
-  user-select: none !important;
-}
-body.axis-dragging-x,
-body.axis-dragging-x * {
-  cursor: ew-resize !important;
-  user-select: none !important;
-}
-
-/* =============================================================================
-   目盛ラベルのダブルクリックで出す小窓（AxisRangeRow）
-   ========================================================================== */
-.axis-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  flex-wrap: wrap;
-}
-.axis-row .axis-name {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--sp-3);
-  min-width: 34px;
-  color: var(--text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semi);
-}
-.axis-row .axis-ch {
-  max-width: 180px;
+.axis-name {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 var(--sp-3);
   overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: 1;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-3);
-  font-size: var(--fs-xs);
-  font-weight: var(--fw-normal);
 }
-/* 固定 | 自動。★連結と押下の見た目は base.css の .btn-group / .on に任せる。 */
-.axis-mode-group {
-  flex: none;
-}
-.axis-row .axis-num {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-}
-/* ★幅は "-314573" / "440057"（エラー文に出す上下限）が切れない値にする。
-   ここを詰めると小窓でも文字切れが起きる。 */
-.axis-row .axis-num input {
-  width: 92px;
-}
-.axis-popup .axis-num input {
-  width: 86px;
-}
-/* 小窓は目盛の脇に出るので、部品は1段小さい高さに揃える
-   （base.css の 26px のままだと帯がプロットへ張り出す）。 */
-.axis-row.compact button,
-.axis-row.compact input,
-.axis-row.compact select {
-  height: var(--control-h-sm);
-}
-
-/* 小窓の器。base.css の .menu に載せ、位置と横一列だけ足す。 */
-.axis-popup {
+.axis-name.none { color: var(--accent); }
+.axis-name:disabled { opacity: 1; cursor: default; }
+.axis-row button:active:not(:disabled) { translate: none; }
+.axis-row button:hover:not(:disabled) { background: var(--surface-hover); color: var(--accent); }
+.axis-end {
   position: absolute;
-  z-index: var(--z-overlay);
+  left: 0;
   display: flex;
   align-items: center;
+  gap: 1px;
+  height: 100%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-fast) var(--ease);
+}
+.axis-end.high { left: auto; right: 0; }
+.plot.active .axis-row:not(.tight) .axis-end,
+.axis-zone:hover .axis-end,
+.axis-zone:focus-within .axis-end,
+.axis.open .axis-end {
+  opacity: 1;
+  pointer-events: auto;
+}
+.plot.active .axis-row:not(.tight) .axis-name,
+.axis-zone:hover .axis-name,
+.axis-zone:focus-within .axis-name,
+.axis.open .axis-name { max-width: calc(100% - var(--ends)); }
+.axis-end > button {
+  padding: 0 0.1875rem;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+}
+.axis-end > button[aria-pressed="true"] { color: var(--accent); }
+.axis-row input.axis-num {
+  width: 3.375rem;
+  padding: 0 2px;
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  text-align: center;
+}
+.axis-row input.axis-num:hover { border-color: var(--line-strong); }
+.axis-row input.axis-num:focus { border-color: var(--accent); background: var(--surface-1); color: var(--text); }
+.axis-row input.axis-num.bad { border-color: var(--err); background: var(--err-bg); }
+
+/* ---- 見せ方（「表示」） ---------------------------------------------------- */
+.menu.look {
+  width: 19rem;
+  padding: var(--sp-3);
+}
+.look-maps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+.look-maps > button {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  height: auto;
+  padding: var(--sp-2);
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-normal);
+  text-align: left;
+}
+.look-maps > button:hover:not(:disabled) { background: var(--surface-hover); }
+.look-maps > button[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent); }
+.look-maps i {
+  height: 0.75rem;
+  border-radius: 2px;
+}
+.look-check { cursor: pointer; }
+.look-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4);
-  width: max-content;
-}
-.axis-popup .axis-row {
-  flex-wrap: nowrap;
-}
-button.axis-popup-x {
-  flex: none;
+  height: 1.875rem;
+  padding: 0 var(--sp-4);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
 }
 
-/* =============================================================================
-   軸名クリックで開くチャネル選択メニュー（body へ portal）
-   ★19ch あるので、絞り込み欄＋等幅の検出器名で「探せる」形にする。
-   ★.menu（base.css）に載せるが、画面座標で出すので position は fixed。
-     このファイルは base.css より後に読まれるので、ここの fixed が勝つ。
-   ========================================================================== */
+.look-row > select { min-width: 0; max-width: 11rem; }
+
+/* ---- 重ねるもの（components/plot/LayerMenu.tsx） ---------------------------- */
+.menu.layers {
+  width: 17rem;
+  padding: var(--sp-3);
+}
+.menu.layers > input { width: 100%; margin-bottom: var(--sp-2); }
+.layer-list {
+  max-height: 11.5rem;
+  overflow: auto;
+}
+.layer-list.tall { max-height: 20rem; }
+.layers .menu-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.layer-row {
+  position: relative;
+}
+.layer-color {
+  position: absolute;
+  top: 0.3125rem;
+  right: var(--sp-3);
+  width: 1rem;
+  height: 1rem;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  box-shadow: none;
+}
+.layer-row > .menu-item { padding-right: 2rem; }
+.layer-row > .menu-item.off { color: var(--text-3); }
+/* サンプルを運んでいる間、落とす先 */
+.tile.layer-drop,
+.single-view.layer-drop > .plot { outline: 2px solid var(--accent); outline-offset: -2px; }
+.layer-drop .plot-area::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--accent);
+  opacity: 0.12;
+  pointer-events: none;
+}
+
+/* ---- チャネルを選ぶ一覧（components/ChannelPicker.tsx） ---------------------- */
 .chan-menu {
   position: fixed;
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
-  width: 244px;
+  width: 18.5rem;
   padding: var(--sp-3);
 }
-.chan-menu-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-3);
-  padding: 0 var(--sp-2);
-}
-.chan-menu-count {
-  font-variant-numeric: tabular-nums;
-}
-/* 絞り込み欄。左にアイコンを置くぶんだけ padding を空ける。 */
-.chan-menu-search {
-  position: relative;
-  display: flex;
-}
+.chan-menu-search { position: relative; display: flex; }
 .chan-menu-search > svg {
   position: absolute;
   left: var(--sp-4);
   top: 50%;
-  transform: translateY(-50%);
+  translate: 0 -50%;
   color: var(--text-3);
   pointer-events: none;
 }
-.chan-menu-q {
-  width: 100%;
-  padding-left: var(--sp-8);
-}
+.chan-menu-q { width: 100%; padding-left: var(--sp-8); }
 .chan-menu-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  max-height: 320px;
+  max-height: min(29rem, 60vh);
   overflow-y: auto;
-  /* スクロールバーが出たときに文字へ被らない */
   padding-right: var(--sp-1);
 }
-/* 一覧の項目は base.css の .menu-item。ここは「名前＋検出器」の2列だけ。 */
-.chan-menu-item {
-  gap: var(--sp-4);
+.chan-menu-sec {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--sp-2);
+  width: 100%;
+  height: 1.5rem;
+  padding: 0 var(--sp-3);
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  text-align: left;
 }
+button.chan-menu-sec:hover { color: var(--text); background: var(--surface-hover); }
+.chan-menu-sec .n { margin-left: auto; }
+.chan-menu-item.at { background: var(--surface-hover); }
 .chan-menu-item .chan-menu-name {
   flex: 1;
   min-width: 0;
@@ -922,117 +452,17 @@ button.axis-popup-x {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 検出器名（$PnN）。★等幅。"APC-A" / "BV510-A" が縦に揃うと目で追える。 */
 .chan-menu-item .chan-menu-det {
   flex: none;
   color: var(--text-3);
-  font-family: var(--font-mono);
   font-size: var(--fs-2xs);
 }
-.chan-menu-item:hover .chan-menu-det {
-  color: var(--accent);
-}
-.chan-menu-item.on {
-  background: var(--accent-bg);
-  color: var(--accent);
-  font-weight: var(--fw-semi);
-}
-.chan-menu-item.on .chan-menu-det {
-  color: var(--accent);
-}
-.chan-menu-item.none {
-  color: var(--text-3);
-}
+.chan-menu-item.on { background: var(--accent-bg); color: var(--accent); font-weight: var(--fw-semi); }
+.chan-menu-item:hover .chan-menu-det,
+.chan-menu-item.on .chan-menu-det { color: var(--accent); }
 .chan-menu-empty {
-  padding: var(--sp-4) var(--sp-4);
+  padding: var(--sp-4);
   color: var(--text-3);
   font-size: var(--fs-xs);
   text-align: center;
-}
-
-/* =============================================================================
-   状態（読み込み中 / 空 / エラー）
-   ★どれも「落ち着いて中央」。以前は素のテキストが枠の真ん中に浮いていて、
-     エラーなのか説明なのか区別が付かなかった。
-   ★面は **不透明**の状態面（--info-surface / --err-surface）。これらは
-     キャンバスの上に浮くので、半透明の --info-bg / --err-bg を使うと
-     下の密度プロットが文字の後ろに透けて読めない（黒背景のプロットで顕著）。
-   ★pointer-events:none。ただの表示なので、下のプロット・ゲート操作を
-     取り上げない（空の状態で軸名を押してチャネルを選ぶ動線を塞がない）。
-   ★詳細度は `.plotview` 前置。LayoutView.tsx が実行時に注入する
-     `.plot-loading` より後勝ちさせるため。
-   ========================================================================== */
-.plotview .plot-empty,
-.plotview .plot-error,
-.plotview .plot-loading {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  z-index: var(--z-overlay);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--sp-4);
-  max-width: 78%;
-  padding: var(--sp-6) var(--sp-7);
-  border-radius: var(--r-lg);
-  background: var(--info-surface);
-  box-shadow: var(--ring), var(--shadow-md);
-  color: var(--text-2);
-  font-size: var(--fs-sm);
-  line-height: var(--lh-normal);
-  text-align: center;
-  pointer-events: none;
-}
-/* 添えるアイコンは「静かな案内」。色相で状態の種類を示し、主張は文字に任せる。 */
-.plotview .plot-empty > svg,
-.plotview .plot-loading > svg {
-  color: var(--info);
-}
-/* ★本文は --text（読ませる）、赤はアイコンと面の色味だけ。
-     エラー文（サーバの userMessage）は長く、全文を赤で組むと
-     落ち着かないうえに読みにくい。失敗であることは面とアイコンで十分伝わる。 */
-.plotview .plot-error {
-  color: var(--text);
-  background: var(--err-surface);
-  /* エラー文は長いので折り返す。 */
-  max-width: 82%;
-  word-break: break-word;
-}
-.plotview .plot-error > svg {
-  color: var(--err);
-}
-/* タイルは狭いので詰める（大きな箱を置くとプロットが見えない）。 */
-.plotview.compact .plot-empty,
-.plotview.compact .plot-error {
-  gap: var(--sp-2);
-  padding: var(--sp-4) var(--sp-4);
-  border-radius: var(--r-md);
-  font-size: var(--fs-2xs);
-}
-/* タイルの読み込み中は**隅のチップ**。中央に出すと、前のプロットが
-   見えているのに全部隠してしまう（共有リサイズで毎フレーム出る）。
-   ★上の中央版（.plotview .plot-loading）より詳細度が1段高いので、
-     読み込み順に関係なくこちらが勝つ。 */
-.plotview.compact .plot-loading {
-  left: auto;
-  top: var(--sp-3);
-  right: var(--sp-3);
-  transform: none;
-  flex-direction: row;
-  gap: var(--sp-3);
-  max-width: none;
-  padding: var(--sp-1) var(--sp-3);
-  border-radius: var(--r-sm);
-  font-size: var(--fs-2xs);
-}
-
-/* ドラッグでズームする当たり面。
-   ★カーソルは **インライン style に書かない**。インラインは最も強いので、
-     ゲート層がハンドルやゲート内部の上で出したいカーソル（move / 各方向の
-     resize / copy）が一切出せなくなる（以前はそのために gates.css が
-     !important を持っていた）。 */
-.plot-svg .zoom-hit {
-  cursor: crosshair;
 }

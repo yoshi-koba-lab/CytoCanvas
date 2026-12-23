@@ -1,4 +1,4 @@
-"""§7 段階2 — `core/comp.py`（★このアプリの中心）。
+"""`core/comp.py`（★このアプリの中心）。
 
 ★完了判定
   1. `detect_compensation_state(All.fcs) == "raw"`
@@ -6,14 +6,14 @@
   3. 残差 RMS: 生 1.35 → `S_recommended` で 0.07 台（閾値 RMS<0.15 / max<0.30）
   4. ★回帰: `S_file` 単独では RMS 0.27 までしか下がらず **A488→PE が 0.574 のまま残る**
 
-罠の回帰（§8.2）
-  * C1/C2 `APPLY COMPENSATION` と負値の有無を判定に使わない
-  * C3  補正の向き（`TRUE = OBS @ inv(S)`）。逆向きだと漏れ込みが約2倍
-  * C10 暗い対照（CD8 PE-Cy7 = 未染色比 4.5）から行を作らない
-  * C11 ★非対角 >1 を異常扱いしない（§2-A の裁定）
-  * C12 ノイズ増幅を常に返す（BV711 は file 3.84 / recommended 3.10）
-  * C16 cond で行列を選ばない
-  * C17 行単位で置換しない（APC 行の BV711/BV786 が消える）
+過去の不具合の再発防止
+  * `APPLY COMPENSATION` と負値の有無を判定に使わない
+  * 補正の向き（`TRUE = OBS @ inv(S)`）。逆向きだと漏れ込みが約2倍
+  * 暗い対照（CD8 PE-Cy7 = 未染色比 4.5）から行を作らない
+  * ★非対角 >1 を異常扱いしない
+  * ノイズ増幅を常に返す（BV711 は file 3.84 / recommended 3.10）
+  * cond で行列を選ばない
+  * 行単位で置換しない（APC 行の BV711/BV786 が消える）
 """
 
 from __future__ import annotations
@@ -22,11 +22,11 @@ import numpy as np
 import pytest
 
 from conftest import FLUOR_LABELS, MATRIX_DIR
-from core import comp
+from core import comp, compfit
 
 pytestmark = [pytest.mark.stage2]
 
-#: §1.4 / §1.5 の再現に使う固定閾値。
+#: A488 の陽性・陰性を分ける固定閾値。
 #: ★Otsu ではなくこの固定閾値でないと doc の 11,517 / 103.6 と厳密一致しない。
 A488_POS_THRESHOLD = 5000.0
 A488_NEG_THRESHOLD = 200.0
@@ -37,7 +37,7 @@ A488_NEG_THRESHOLD = 200.0
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_all_fcs_is_detected_as_raw(all_ds, fluor_idx):
-    """★`detect_compensation_state(All.fcs) == "raw"`（§1.4 量子化格子テスト）。"""
+    """★`detect_compensation_state(All.fcs) == "raw"`（量子化格子テスト）。"""
     st = comp.detect_compensation_state(all_ds.data, fluor_idx, all_ds.text)
     assert st["state"] == "raw", st["evidence"]
 
@@ -46,7 +46,7 @@ def test_all_fcs_is_detected_as_raw(all_ds, fluor_idx):
     assert len(per) == 12
     assert all(v["on_lattice"] for v in per.values()), per
 
-    # q は TEXT の LASERnASF と厳密一致（§1.4）
+    # q は TEXT の LASERnASF と厳密一致
     qs = sorted({round(v["q"], 7) for v in per.values()})
     assert qs == [0.6392929, 0.7715072, 0.8291656]
 
@@ -64,7 +64,7 @@ def test_state_becomes_compensated_after_applying_matrix(all_ds, fluor_idx,
 
 @pytest.mark.realdata
 def test_apply_compensation_keyword_is_not_used(all_ds, fluor_idx):
-    """★§8.2 C1: `APPLY COMPENSATION = TRUE` でもデータは未補正。
+    """★`APPLY COMPENSATION = TRUE` でもデータは未補正。
 
     値は 'TRUE'/'True' とファイルで揺れるので文字列比較も危険。
     """
@@ -79,7 +79,7 @@ def test_apply_compensation_keyword_is_not_used(all_ds, fluor_idx):
 
 @pytest.mark.realdata
 def test_negative_values_do_not_imply_compensated(all_ds, fluor_idx, fluor_names):
-    """★§8.2 C2: 未補正でも蛍光12chの 9.9〜18.1% が負。"""
+    """★未補正でも蛍光12chの 9.9〜18.1% が負。"""
     pct = [100.0 * float((all_ds.data[:, i] < 0).mean()) for i in fluor_idx]
     assert min(pct) > 6.0 and max(pct) < 20.0, dict(zip(fluor_names, pct))
     assert comp.detect_compensation_state(
@@ -102,7 +102,7 @@ def cd19(parse_fcs_cached, fluor_idx):
 
 @pytest.mark.realdata
 def test_cd19_raw_pe_median_is_11517(cd19):
-    """§1.4: A488陽性集団の PE-A 中央値 11,517（陰性集団 103.6）。
+    """A488陽性集団の PE-A 中央値 11,517（陰性集団 103.6）。
 
     PE 抗体は使っていないので全量がスピルオーバー。
     """
@@ -116,7 +116,7 @@ def test_cd19_raw_pe_median_is_11517(cd19):
 def test_cd19_pe_median_collapses_with_recommended_matrix(cd19, S_recommended):
     """★完了判定: 補正後に PE-A 陽性中央値が 11,517 から約2桁落ちる。
 
-    ★設計書の「補正後 ~100」を**符号付きで assert してはいけない**。
+    ★補正後の中央値を**符号付きで assert してはいけない**。
     補正は乗算モデルで背景項を持たないため、実測では −375 になる
     （S_recommended の A488→PE = 0.5737 がこの明るいゲートでの実測傾き
     0.5529 をわずかに上回るため）。判定は「落ち幅」で行う。
@@ -156,11 +156,11 @@ def test_cd19_pe_median_stays_high_with_file_matrix(cd19, S_file):
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def residuals(controls, trusted_pairs, S_file, S_recommended):
-    """信頼13エントリ × 対照5本 = 19ペアで測った残差（§1.6 表②）。"""
+    """信頼13エントリ × 対照5本 = 19ペアで測った残差（表②）。"""
     assert len(trusted_pairs) == 13, trusted_pairs
     out = {}
     for name, S in (("raw", None), ("file", S_file), ("recommended", S_recommended)):
-        out[name] = comp.residual_spillover(controls, FLUOR_LABELS, S,
+        out[name] = compfit.residual_spillover(controls, FLUOR_LABELS, S,
                                             chan_pairs=trusted_pairs)
     return out
 
@@ -173,7 +173,7 @@ def test_residual_measurement_uses_19_pairs(residuals):
 
 @pytest.mark.realdata
 def test_raw_residual_rms_is_1_35(residuals):
-    """§1.6 表②: 生（無補正）の残差 RMS 1.3546 / max 3.1083。"""
+    """表②: 生（無補正）の残差 RMS 1.3546 / max 3.1083。"""
     r = residuals["raw"]
     assert r["rms_comp"] == pytest.approx(1.3546, abs=0.01)
     assert r["max_comp"] == pytest.approx(3.1083, abs=0.01)
@@ -185,14 +185,14 @@ def test_recommended_matrix_reaches_rms_below_0_15(residuals):
     r = residuals["recommended"]
     assert r["rms_comp"] < 0.15, f"RMS {r['rms_comp']:.4f}"
     assert r["max_comp"] < 0.30, f"max {r['max_comp']:.4f}"
-    # 実測値（§1.6 表②）
+    # 実測値（表②）
     assert r["rms_comp"] == pytest.approx(0.0664, abs=0.005)
     assert r["max_comp"] == pytest.approx(0.2013, abs=0.01)
 
 
 @pytest.mark.realdata
 def test_matrix_ranking_by_residual(residuals):
-    """§1.6: 順位は 生 >> file > recommended。★採否は残差で決める（§8.2 C16）。"""
+    """順位は 生 >> file > recommended。★採否は残差で決める。"""
     raw = residuals["raw"]["rms_comp"]
     file_ = residuals["file"]["rms_comp"]
     rec = residuals["recommended"]["rms_comp"]
@@ -212,7 +212,7 @@ def test_regression_file_matrix_only_reaches_rms_0_27(residuals):
 
 @pytest.mark.realdata
 def test_regression_file_matrix_leaves_a488_to_pe_at_0_574(residuals, S_file):
-    """★★回帰の核心: `S_file` では A488→PE が 0.574 のまま残る（§1.5 欠陥1）。
+    """★★回帰の核心: `S_file` では A488→PE が 0.574 のまま残る（欠陥1）。
 
     ファイル行列の Alexa 488 行は完全な恒等行なので、この漏れ込みは
     まったく補正されない。
@@ -240,11 +240,11 @@ def test_regression_file_matrix_leaves_a488_to_pe_at_0_574(residuals, S_file):
 
 
 # ---------------------------------------------------------------------------
-# §1.6 行列の指標
+# 行列の指標
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_matrix_metrics_match_table(S_file, S_recommended):
-    """§1.6 の表: cond 22.68 → 16.15、det 0.9016 / 0.9040、恒等行 1 → 0。"""
+    """表: cond 22.68 → 16.15、det 0.9016 / 0.9040、恒等行 1 → 0。"""
     mf = comp.check_matrix(S_file, FLUOR_LABELS)
     mr = comp.check_matrix(S_recommended, FLUOR_LABELS)
     assert mf["cond_2"] == pytest.approx(22.68, abs=0.05)
@@ -255,7 +255,7 @@ def test_matrix_metrics_match_table(S_file, S_recommended):
 
 @pytest.mark.realdata
 def test_noise_gain_is_always_reported(S_file, S_recommended):
-    """★§8.2 C12: BV711 は file 3.84 / recommended 3.10 で閾値 3.0 超のまま。
+    """★BV711 は file 3.84 / recommended 3.10 で閾値 3.0 超のまま。
 
     = このパネルは PerCP-Cy5.5 と BV711 の同時使用に無理があるというサイン。
     """
@@ -269,7 +269,7 @@ def test_noise_gain_is_always_reported(S_file, S_recommended):
 
 @pytest.mark.realdata
 def test_validate_matrix_never_rejects_offdiagonal_above_one(S_recommended):
-    """★★§2-A / §8.2 C11 の裁定を固定する。
+    """★★非対角が 1 を超えても、行列を退けない。
 
     PerCP-Cy5.5→BV711 = 2.86 は実測された正当な値。「非対角<1」を検証条件に
     すると正しい行列を誤って棄却する。
@@ -287,7 +287,7 @@ def test_validate_matrix_never_rejects_offdiagonal_above_one(S_recommended):
 
 @pytest.mark.realdata
 def test_validate_matrix_flags_identity_row_of_file_matrix(S_file, S_recommended):
-    """★§8.2 C7: 同梱行列の Alexa 488-A 恒等行を警告する（棄却はしない）。"""
+    """★同梱行列の Alexa 488-A 恒等行を警告する（棄却はしない）。"""
     v = comp.validate_matrix(S_file, FLUOR_LABELS)
     assert v["ok"] is True
     rows = [w["ch"] for w in v["warnings"] if w["code"] == "IDENTITY_ROW"]
@@ -319,14 +319,14 @@ def test_validate_matrix_rejects_broken_matrices():
 
 
 # ---------------------------------------------------------------------------
-# §8.2 C3: 補正の向き
+# 補正の向き
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_compensation_direction_is_solve_not_multiply(cd19, S_recommended):
-    """★§8.2 C3: `TRUE = OBS @ inv(S)`。向きを間違えると漏れ込みが約2倍になる。"""
+    """★`TRUE = OBS @ inv(S)`。向きを間違えると漏れ込みが約2倍になる。"""
     F = cd19["F"]
     pos = cd19["pos"]
-    ia, ipe = cd19["ia"], cd19["ipe"]
+    ipe = cd19["ipe"]
 
     right = comp.compensate(F, S_recommended, list(range(12)))
     wrong = F @ S_recommended            # ★間違った向き
@@ -342,7 +342,7 @@ def test_compensation_direction_is_solve_not_multiply(cd19, S_recommended):
 @pytest.mark.realdata
 def test_compensate_only_touches_fluorescence_columns(all_ds, fluor_idx,
                                                       S_recommended):
-    """§8.2 C4: `$SPILLOVER` は蛍光12chのみ。scatter と Time は変えない。"""
+    """`$SPILLOVER` は蛍光12chのみ。scatter と Time は変えない。"""
     C = comp.compensate(all_ds.data, S_recommended, fluor_idx)
     other = [i for i in range(all_ds.par) if i not in fluor_idx]
     assert np.array_equal(C[:, other], all_ds.data[:, other])
@@ -350,38 +350,38 @@ def test_compensate_only_touches_fluorescence_columns(all_ds, fluor_idx,
 
 
 # ---------------------------------------------------------------------------
-# §8.2 C10: 暗い対照
+# 暗い対照
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_dim_control_is_rejected_by_brightness_ratio(parse_fcs_cached, fluor_idx,
                                                      unstained):
-    """★§1.3 / §8.2 C10: CD8 PE-Cy7 は未染色比 4.5 で行を作れない。"""
+    """★CD8 PE-Cy7 は未染色比 4.5 で行を作れない。"""
     ds = parse_fcs_cached("CD8PE-Cy7.fcs")
     i = FLUOR_LABELS.index("PE-Cy7-A")
-    br = comp.brightness_ratio(ds.data[:, fluor_idx][:, i], unstained["fluor"][:, i])
+    br = compfit.brightness_ratio(ds.data[:, fluor_idx][:, i], unstained["fluor"][:, i])
     assert br == pytest.approx(4.5, abs=0.1)
     assert br < 10.0, "★10 未満の対照から行を採用してはいけない"
 
 
 @pytest.mark.realdata
 def test_usable_controls_brightness_ratios(controls, unstained):
-    """§1.3 の未染色比 p99.5（×64 / ×26 / ×16 / ×11.1 / ×145）。"""
+    """未染色比 p99.5（×64 / ×26 / ×16 / ×11.1 / ×145）。"""
     expect = {"CD19A488": 64.0, "CD11bPerCP-Cy5_5": 26.0,
               "CD45PerCP-Cy5_5": 16.0, "CD4APC": 11.1,
               "CD3APCFire750": 145.0}
     for c in controls:
         i = FLUOR_LABELS.index(c["primary_channel"])
-        br = comp.brightness_ratio(c["fluor"][:, i], unstained["fluor"][:, i])
+        br = compfit.brightness_ratio(c["fluor"][:, i], unstained["fluor"][:, i])
         assert br == pytest.approx(expect[c["key"]], rel=0.05), c["key"]
         assert br >= 10.0
 
 
 # ---------------------------------------------------------------------------
-# §8.2 C17: merge はエントリ単位
+# merge はエントリ単位
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_merge_matrices_is_entrywise_not_rowwise(S_file, S_recommended):
-    """★§8.2 C17 / §1.6: 行ごと置換すると APC 行の実在の漏れ込みが消える。"""
+    """★行ごと置換すると APC 行の実在の漏れ込みが消える。"""
     ia = FLUOR_LABELS.index("APC-A")
     i711 = FLUOR_LABELS.index("BV711-A")
     i786 = FLUOR_LABELS.index("BV786-A")
@@ -410,7 +410,7 @@ def test_merge_matrices_reproduces_s_recommended(S_file, S_recommended,
         report.setdefault(src, {"snr": {}})["snr"][dst] = 99.0
     np.fill_diagonal(S_meas, 1.0)
 
-    S, prov = comp.merge_matrices(S_file, S_meas, report, FLUOR_LABELS, snr_min=5.0)
+    S, prov = compfit.merge_matrices(S_file, S_meas, report, FLUOR_LABELS, snr_min=5.0)
     assert np.array_equal(S, S_recommended)
 
     n_measured = sum(1 for row in prov for v in row if v == "measured")
@@ -420,23 +420,23 @@ def test_merge_matrices_reproduces_s_recommended(S_file, S_recommended,
 
 @pytest.mark.realdata
 def test_low_snr_entries_are_not_merged(S_file, S_recommended, trusted_pairs):
-    """SNR が閾値未満のエントリは土台のまま（§8.2 C9）。"""
+    """SNR が閾値未満のエントリは土台のまま。"""
     S_meas = np.eye(12)
     src, dst = trusted_pairs[0]
     i, j = FLUOR_LABELS.index(src), FLUOR_LABELS.index(dst)
     S_meas[i, j] = S_recommended[i, j]
     report = {src: {"snr": {dst: 2.9}}}          # CD4 の APC→V500-C 相当
-    S, prov = comp.merge_matrices(S_file, S_meas, report, FLUOR_LABELS, snr_min=5.0)
+    S, prov = compfit.merge_matrices(S_file, S_meas, report, FLUOR_LABELS, snr_min=5.0)
     assert S[i, j] == S_file[i, j]
     assert prov[i][j] == "file"
 
 
 # ---------------------------------------------------------------------------
-# §8.2 C16: cond で選ばない
+# cond で選ばない
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_condition_number_must_not_decide_matrix_choice(S_recommended):
-    """★§8.2 C16 / §1.6 の warning box。
+    """★条件数の良さだけで、行列を選ばない。
 
     `S_hybrid` は cond が最良（13.39）だが**採用しない**。
     file 0.00306 / 実測 0.0 のどちらでもない 0.3716 が
@@ -455,7 +455,7 @@ def test_condition_number_must_not_decide_matrix_choice(S_recommended):
 
 
 # ---------------------------------------------------------------------------
-# §5.5 /api/comp/estimate の中身
+# /api/comp/estimate の中身
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_compute_from_controls_end_to_end(controls, unstained, S_file,
@@ -466,7 +466,7 @@ def test_compute_from_controls_end_to_end(controls, unstained, S_file,
     APC→APC-Cy7 と PerCP-Cy5.5→APC が落ちる）。それでも残差 RMS は
     0.09 で S_file(0.28) より大幅に良い。
     """
-    res = comp.compute_from_controls(controls, FLUOR_LABELS, base=S_file,
+    res = compfit.compute_from_controls(controls, FLUOR_LABELS, base=S_file,
                                      unstained=unstained)
     assert res["qc"]["ok"] is True
     S = np.asarray(res["matrix"])
@@ -474,7 +474,7 @@ def test_compute_from_controls_end_to_end(controls, unstained, S_file,
     assert np.allclose(np.diag(S), 1.0)
 
     n_measured = sum(1 for row in res["provenance"] for v in row if v == "measured")
-    assert 10 <= n_measured <= 13, n_measured
+    assert 13 <= n_measured <= 15, n_measured
 
     # ★Alexa 488 行の欠落が埋まる（これが自動推定の一番の価値）
     ia, ipe = FLUOR_LABELS.index("Alexa 488-A"), FLUOR_LABELS.index("PE-A")
@@ -482,8 +482,8 @@ def test_compute_from_controls_end_to_end(controls, unstained, S_file,
     assert res["provenance"][ia][ipe] == "measured"
 
     # 残差で受け入れる（★max は暗い対照 CD4-APC の1エントリで 0.30 を超える）
-    r = comp.residual_spillover(controls, FLUOR_LABELS, S, chan_pairs=trusted_pairs)
-    assert r["rms_comp"] < 0.15, f"RMS {r['rms_comp']:.4f}"
+    r = compfit.residual_spillover(controls, FLUOR_LABELS, S, chan_pairs=trusted_pairs)
+    assert r["rms_comp"] < 0.10, f"RMS {r['rms_comp']:.4f}"
     assert r["max_comp"] < 0.35, f"max {r['max_comp']:.4f}"
 
     # 暗い対照は per_control で usable=False にできる形で出ている
@@ -495,25 +495,25 @@ def test_compute_from_controls_end_to_end(controls, unstained, S_file,
 
 @pytest.mark.realdata
 def test_af_matched_beats_naive_median_difference(controls, unstained):
-    """★§8.2 C8 / §2-E: 素の median(pos)-median(neg) は自家蛍光に支配される。
+    """★素の median(pos)-median(neg) は自家蛍光に支配される。
 
     既定の af_matched(regress) の方が残差が良いことを実測で示す。
     """
-    reg = comp.compute_from_controls(controls, FLUOR_LABELS, base=None,
+    reg = compfit.compute_from_controls(controls, FLUOR_LABELS, base=None,
                                      unstained=unstained,
                                      row_estimator="regress")
-    med = comp.compute_from_controls(controls, FLUOR_LABELS, base=None,
+    med = compfit.compute_from_controls(controls, FLUOR_LABELS, base=None,
                                      unstained=unstained,
                                      row_estimator="median_shift")
     assert reg["qc"]["residual_rms"] <= med["qc"]["residual_rms"] * 1.05
 
 
 # ---------------------------------------------------------------------------
-# §1.5 $SPILLOVER の規約
+# $SPILLOVER の規約
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_spillover_orientation_is_row_source_col_detector(all_ds, S_file):
-    """§1.5: 行=送り出す色素 / 列=受ける検出器。転置読みは 600倍外れる。"""
+    """行=送り出す色素 / 列=受ける検出器。転置読みは 600倍外れる。"""
     labels, S = all_ds.spillover()
     assert labels == FLUOR_LABELS
     i = FLUOR_LABELS.index("PerCP-Cy5.5-A")
@@ -526,7 +526,7 @@ def test_spillover_orientation_is_row_source_col_detector(all_ds, S_file):
 
 @pytest.mark.realdata
 def test_all_fcs_spillover_differs_from_single_stain_file(all_ds, S_file):
-    """§1.5 / §8.2 C6: All.fcs だけ PE-Cy7 の行と列が 1% 違う。
+    """All.fcs だけ PE-Cy7 の行と列が 1% 違う。
 
     → `base_sample_id` を明示的に選ばせる設計の根拠。
     """
@@ -545,7 +545,7 @@ def test_all_fcs_spillover_differs_from_single_stain_file(all_ds, S_file):
 # 数値の健全性（実データ不要）
 # ---------------------------------------------------------------------------
 def test_compensate_does_not_build_explicit_inverse():
-    """§8.2 C13: `np.linalg.solve(S.T, obs.T)` と数学的に同じ答えになる。"""
+    """`np.linalg.solve(S.T, obs.T)` と数学的に同じ答えになる。"""
     rng = np.random.default_rng(3)
     S = np.eye(6) + rng.uniform(0, 0.3, (6, 6)) * (1 - np.eye(6))
     X = rng.uniform(-100, 5000, (2000, 6))
@@ -563,3 +563,86 @@ def test_parse_spillover_matches_fcs_parser():
     b = fcs._parse_spillover(raw)
     assert a[0] == b[0]
     assert np.array_equal(a[1], b[1])
+
+
+# ---------------------------------------------------------------------------
+# 未染色のサンプルが無いとき・古典法（合成データ）
+# ---------------------------------------------------------------------------
+_NAMES = ["A", "B", "C", "D"]
+_TRUE = np.array([[1, 0.30, 0.0, 0.05],
+                  [0.0, 1, 0.20, 0.0],
+                  [0.0, 0.0, 1, 0.40],
+                  [0.0, 0.0, 0.0, 1]])
+
+
+def _tube(rng, dye: int | None, bright: float = 60.0, n: int = 12000, af_width: float = 0.7,
+          stained: float = 0.4):
+    """自家蛍光の幅が広い細胞。`bright` は、自家蛍光の上端（99.5%）に対する染まりの強さ。"""
+    size = rng.lognormal(0, 0.35, n)
+    af = 100 * size[:, None] * rng.lognormal(0, af_width, (n, 1)) * np.array([1, 1.4, 0.8, 1.2])
+    F = af + rng.normal(0, 15, (n, 4))
+    if dye is not None:
+        on = rng.random(n) < stained
+        top = np.percentile(af[:, dye], 99.5)
+        F += np.outer(on * bright * top * rng.lognormal(0, 0.4, n), _TRUE[dye])
+    sc = np.column_stack([size * 5e4, size * 3e4 * rng.lognormal(0, 0.2, n)])
+    return F, sc
+
+
+def _controls(rng, bright=(60, 60, 60, 60), which=(0, 1, 2, 3), **kw):
+    out = []
+    for d in which:
+        F, sc = _tube(rng, d, bright[d], **kw)
+        out.append({"key": f"t{d}", "primary_channel": _NAMES[d], "fluor": F, "scatter": sc})
+    return out
+
+
+@pytest.mark.parametrize("method", ["af_matched", "classical"])
+@pytest.mark.parametrize("blank", [True, False])
+def test_estimate_finds_the_spill_with_or_without_an_unstained_tube(method, blank):
+    rng = np.random.default_rng(4)
+    un = dict(zip(("fluor", "scatter"), _tube(rng, None))) if blank else None
+    r = compfit.compute_from_controls(_controls(rng), _NAMES, unstained=un, method=method)
+    for i in range(4):
+        for j in range(4):
+            if i != j and _TRUE[i, j] > 0:
+                assert r["provenance"][i][j] == "measured", (method, blank, i, j)
+                assert abs(r["matrix"][i, j] - _TRUE[i, j]) < 0.03
+            elif i != j:
+                assert abs(r["matrix"][i, j]) < 0.03
+
+
+def test_weaker_evidence_counts_when_both_estimators_agree():
+    """S/N が 5 に届かなくても、回帰と中央値の差の答えが揃えば採る。"""
+    rng = np.random.default_rng(6)
+    un = dict(zip(("fluor", "scatter"), _tube(rng, None)))
+    tubes = _controls(rng, bright=(12, 12, 12, 12))         # 漏れ込みが自家蛍光の数倍しかない
+    count = {}
+    for name, snr in (("auto", None), ("strict", 5.0)):
+        r = compfit.compute_from_controls(tubes, _NAMES, unstained=un, snr_min=snr)
+        got = [(i, j) for i in range(4) for j in range(4) if r["provenance"][i][j] == "measured"]
+        assert all(abs(r["matrix"][i, j] - _TRUE[i, j]) < 0.06 for i, j in got)
+        count[name] = len(got)
+    assert count["auto"] > count["strict"]
+
+
+def test_dim_control_is_refused_with_or_without_an_unstained_tube():
+    rng = np.random.default_rng(5)
+    un = dict(zip(("fluor", "scatter"), _tube(rng, None)))
+    for blank in (un, None):
+        r = compfit.compute_from_controls(_controls(rng, bright=(60, 1.5, 60, 60)), _NAMES,
+                                       unstained=blank)
+        assert [c["usable"] for c in r["per_control"]] == [True, False, True, True]
+        assert r["provenance"][1][2] != "measured"
+
+
+def test_a_single_tube_is_used_only_when_its_positives_stand_apart():
+    rng = np.random.default_rng(6)
+    beads = _controls(rng, which=(0,), af_width=0.05)
+    r = compfit.compute_from_controls(beads, _NAMES)
+    assert r["per_control"][0]["usable"] and r["provenance"][0][1] == "measured"
+    # 陽性の無い組織の細胞。自家蛍光の明るい側を「陽性」と読み違えない
+    F, sc = _tube(rng, None)
+    r = compfit.compute_from_controls([{"primary_channel": "A", "fluor": F, "scatter": sc}], _NAMES)
+    assert not r["per_control"][0]["usable"]
+    assert not any(p == "measured" for row in r["provenance"] for p in row)

@@ -1,11 +1,11 @@
-"""/api/comp/* — 補正（★このアプリの中心。§5.5）。
+"""/api/comp/* — 補正（★このアプリの中心）。
 
-守っている前提（§8.2 の罠）:
-- `APPLY COMPENSATION` は判定に使わない（C1）。負値の有無も使わない（C2）。
-- 向きは `TRUE = OBS @ inv(S)` に固定（C3）。行列は「行=送り出す色素 / 列=受ける検出器」。
-- **非対角 >1 は異常ではない**（C11 / §2-A）。PerCP-Cy5.5→BV711 = 2.86 は実測値。
-- 行単位の置換は禁止。マージは**エントリ単位**（C17）。
-- 採否は cond ではなく**残差**で判定する（C16）。/api/comp/residuals がその窓口。
+守っている前提:
+- `APPLY COMPENSATION` は判定に使わない。負値の有無も使わない。
+- 向きは `TRUE = OBS @ inv(S)` に固定。行列は「行=送り出す色素 / 列=受ける検出器」。
+- **非対角 >1 は異常ではない**。PerCP-Cy5.5→BV711 = 2.86 は実測値。
+- 行単位の置換は禁止。マージは**エントリ単位**。
+- 採否は cond ではなく**残差**で判定する。/api/comp/residuals がその窓口。
 """
 
 from __future__ import annotations
@@ -17,14 +17,13 @@ from typing import Any
 import numpy as np
 from fastapi import APIRouter
 
-from core import comp as core_comp
+from core import comp as core_comp, compfit
 from core import history as core_history
-from . import deps
+from . import deps, groups
 from .models import (CompDragRequest, CompDragResponse, CompEstimateRequest,
-                     CompEstimateResponse, CompPutRequest,
+                     CompEstimateResponse, CompPreviewResponse, CompPutRequest,
                      CompPutResponse, CompResidualsRequest,
-                     CompResidualsResponse, CompResponse, CompValidateRequest,
-                     CompValidateResponse)
+                     CompResidualsResponse, CompResponse, CompValidateRequest)
 
 router = APIRouter(prefix="/api/comp", tags=["comp"])
 
@@ -32,23 +31,33 @@ router = APIRouter(prefix="/api/comp", tags=["comp"])
 # ---------------------------------------------------------------------------
 # 補助
 # ---------------------------------------------------------------------------
-def _spillover_samples(store: deps.EventStore) -> list[dict[str, Any]]:
+def _spillover_samples(samples: list[Any]) -> list[dict[str, Any]]:
     out = []
-    for m in store.list():
+    for m in samples:
         if m.spillover:
             out.append({"sample_id": m.sample_id, "tube_name": m.tube_name,
                         "names": m.spillover["names"]})
     return out
 
 
-def _pick_base_sample(store: deps.EventStore, want: str | None) -> str | None:
+def _pick_base_sample(store: deps.EventStore, samples: list[Any],
+                      want: str | None) -> str | None:
     if want:
         deps.require_sample(store, want)
         return want
-    for m in store.list():
-        if m.spillover:
-            return m.sample_id
-    return None
+    return next((m.sample_id for m in samples if m.spillover), None)
+
+
+def _target(state: deps.SessionState, group: str | None) -> deps.CompState:
+    """書き換える補正。グループの id、None なら共通の補正。"""
+    if group is None:
+        return state.comp
+    g = state.group(group)
+    if g.comp is None:
+        raise deps.bad_request(
+            "GROUP_USES_COMMON",
+            f"グループ「{g.name}」は共通の補正を使っている。先に補正を分けること。")
+    return g.comp
 
 
 def _names_for(store: deps.EventStore, req: CompEstimateRequest,
@@ -64,9 +73,22 @@ def _names_for(store: deps.EventStore, req: CompEstimateRequest,
         meta = deps.require_sample(store, sid)
         if meta.spillover:
             return list(meta.spillover["names"])
-        return list(store.fluor_names(sid))
+        return meta.main_fluor_names
     raise deps.bad_request("NO_CHANNELS",
                            "行列のチャネル順が決まらない。channels を明示すること。")
+
+
+def _scatter_for(store: deps.EventStore, sample_id: str) -> tuple[str, str]:
+    """自家蛍光をそろえるのに使う散乱の2列（前方・側方）。"""
+    meta = deps.require_sample(store, sample_id)
+    pair = meta.scatter_pair
+    roles = {c.name: c.is_scatter for c in meta.channels}
+    if pair is None or not all(roles[n] for n in pair):
+        raise deps.bad_request(
+            "NO_SCATTER",
+            "散乱の列（FSC・SSC）が2つ無いので、単染色から補正を計算できません。",
+            sample_id=sample_id, available=meta.channel_names)
+    return pair
 
 
 def _control_payload(store: deps.EventStore, sample_id: str, primary: str,
@@ -89,10 +111,10 @@ def _control_payload(store: deps.EventStore, sample_id: str, primary: str,
 
 
 def qc_for_workspace(qc: dict[str, Any] | None) -> dict[str, Any] | None:
-    """validate_matrix の返り値を §6 の `compensation.qc` の形に整える。
+    """validate_matrix の返り値を `compensation.qc` の形に整える。
 
-    §6 は cond_2 / det / residual_rms / residual_max / noise_gain_per_ch /
-    warnings を並べた平らな形を要求している。estimate が返す qc は既にこの形
+    保存する形は cond_2 / det / residual_rms / residual_max / noise_gain_per_ch /
+    warnings を並べた平らなもの。estimate が返す qc は既にこの形
     なので、そのときは中身を保ったままにする。
     """
     if qc is None:
@@ -117,7 +139,7 @@ def qc_for_workspace(qc: dict[str, Any] | None) -> dict[str, Any] | None:
 def qc_for_api(qc: dict[str, Any] | None) -> dict[str, Any] | None:
     """API レスポンス用の qc。
 
-    §5.5 の例は `qc` の直下に cond_2 / det / noise_gain_per_ch がある形。
+    画面は `qc` の直下に cond_2 / det / noise_gain_per_ch がある形を読む。
     `validate_matrix` はこれらを `metrics` の下に置くので、**平らなキーを足した上で
     metrics も残す**（診断用の cond_inf / sv_min などを落とさないため）。
     統合検証で GET/PUT /api/comp だけがこの形になっていなかったのを揃えた。
@@ -133,48 +155,61 @@ def qc_for_api(qc: dict[str, Any] | None) -> dict[str, Any] | None:
     return out
 
 
+def _label(state: deps.SessionState, source: str, n: int, group: str | None) -> str:
+    """履歴に出す操作の名前。"""
+    return core_history.comp_label(source, n, state.group(group).name if group else None)
+
+
 def _apply_matrix(store: deps.EventStore, state: deps.SessionState,
                   S: np.ndarray | None, names: list[str], source: str,
-                  notes: str, provenance: Any, qc: dict[str, Any] | None) -> str:
+                  notes: str, provenance: Any, qc: dict[str, Any] | None,
+                  group: str | None = None) -> str:
+    comp = _target(state, group)
     # ★記録フック（undo 用）。PUT / clear（source='none'）/ estimate?apply=true は
     #   すべてここを通るので、行列を差し替える直前の状態を1箇所で積める。
-    deps.record_change(core_history.comp_label(
-        source, len(names) if S is not None else 0))
+    deps.record_change(_label(state, source, len(names) if S is not None else 0, group))
     try:
-        key = store.set_compensation(S, names)
+        key = store.add_matrix(S, names)
     except ValueError as exc:
         deps.discard_change()                # 適用できなかったので履歴にも残さない
         raise deps.bad_request("BAD_MATRIX", f"補正行列を設定できない: {exc}")
     with state.lock:
-        state.comp.comp_key = key
-        state.comp.channels = list(names)
-        state.comp.matrix = None if S is None else np.asarray(S, dtype=float).tolist()
-        state.comp.source = source
-        state.comp.notes = notes
+        comp.comp_key = key
+        comp.channels = list(names)
+        comp.matrix = None if S is None else np.asarray(S, dtype=float).tolist()
+        comp.source = source
+        comp.notes = notes
         # ★ndarray / NaN のまま保持しない。ワークスペース JSON に載る値なので
         #   ここで JSON 安全な型に落とす（validate_matrix の metrics は ndarray を含む）。
-        state.comp.provenance = deps.jsonable(provenance)
-        state.comp.qc = deps.jsonable(qc_for_workspace(qc))
-    return key
+        comp.provenance = deps.jsonable(provenance)
+        comp.qc = deps.jsonable(qc_for_workspace(qc))
+        return state.apply_groups(store) if group else store.set_compensation(S, names)
 
 
 # ---------------------------------------------------------------------------
 # GET /api/comp — 現在の行列と QC
 # ---------------------------------------------------------------------------
 @router.get("", response_model=CompResponse)
-def get_comp() -> Any:
+def get_comp(group: str | None = None) -> Any:
+    """補正の行列。``group`` を省くと共通のもの。"""
     store = deps.get_store()
     state = deps.get_state()
-    S, names = deps.matrix_for_key(store, store.comp_key)
+    comp = _target(state, group)
+    S, names = (np.asarray(comp.matrix, dtype=np.float64), list(comp.channels)) \
+        if comp.matrix is not None else (None, [])
     qc = core_comp.validate_matrix(S, names) if S is not None else None
-    body = state.comp.to_workspace()
+    samples = groups.scope_samples(store, state, group)
+    body = comp.to_workspace()
     body.update({
-        "comp_key": store.comp_key,
-        "channels": names if S is not None else state.comp.channels,
+        "group": group,
+        "channels": names if S is not None else comp.channels,
         "matrix": None if S is None else S.tolist(),
-        "qc": qc_for_api(qc) if qc is not None else state.comp.qc,
-        "available_spillovers": _spillover_samples(store),
+        "qc": qc_for_api(qc) if qc is not None else comp.qc,
+        "available_spillovers": _spillover_samples(samples),
         "orientation": "row=source,col=detector",
+        "not_applied": [m.sample_id for m in samples if S is not None
+                        and not store.fits(m.sample_id, names)],
+        **groups.payload(store, state),
     })
     return deps.jsonable(body)
 
@@ -201,11 +236,12 @@ def put_comp(req: CompPutRequest) -> Any:
         notes = req.notes or f"{req.from_sample_id} の $SPILLOVER をそのまま採用"
     elif req.matrix is None or req.channels is None:
         if req.source == "none" or (req.matrix is None and req.channels is None):
-            key = _apply_matrix(store, state, None, [], "none",
-                                req.notes or "無補正", None, None)
-            return deps.jsonable({"comp_key": key, "qc": None,
+            _apply_matrix(store, state, None, [], "none",
+                          req.notes or "無補正", None, None, req.group)
+            return deps.jsonable({"qc": None, "warnings": [], "not_applied": [],
+                                  "label": _label(state, "none", 0, req.group),
                                   "invalidated_masks": store.last_invalidated_masks,
-                                  "warnings": []})
+                                  **groups.payload(store, state)})
         raise deps.bad_request("MISSING_MATRIX",
                                "channels と matrix の両方が要る（無補正にするなら source='none'）。")
     else:
@@ -218,13 +254,18 @@ def put_comp(req: CompPutRequest) -> Any:
     if S.shape[0] != len(names):
         raise deps.bad_request("BAD_MATRIX",
                                f"channels {len(names)} 個と行列 {S.shape[0]}x{S.shape[1]} が不一致")
-    for sid in [m.sample_id for m in store.list()]:
-        have = set(store.channel_names(sid))
+    # ★列のそろわないサンプルがあっても、そろったサンプルには掛ける（掛からなかった
+    #   ものは not_applied で返す）。1本も無いときだけ断る。
+    samples = groups.scope_samples(store, state, req.group)
+    not_applied = [m.sample_id for m in samples if not store.fits(m.sample_id, names)]
+    if samples and len(not_applied) == len(samples):
+        have = set(samples[0].channel_names)
         missing = [n for n in names if n not in have]
-        if missing:
-            raise deps.bad_request(
-                "UNKNOWN_CHANNEL",
-                f"{sid} に無いチャネルが行列に含まれる: {missing}", available=sorted(have))
+        raise deps.bad_request(
+            "UNKNOWN_CHANNEL",
+            f"この行列の列がそろったサンプルが無い。{samples[0].sample_id} に無い列: "
+            f"{', '.join(missing)}" if missing else
+            "散乱や時間の列には補正を掛けられない。", available=sorted(have))
 
     qc = core_comp.validate_matrix(S, names)
     if not qc["ok"]:
@@ -232,26 +273,36 @@ def put_comp(req: CompPutRequest) -> Any:
                                "行列が受入条件を満たさない（errors を参照）。",
                                qc=qc)
     key = _apply_matrix(store, state, S, names, source, notes, req.provenance,
-                        req.qc or qc)
+                        req.qc or qc, req.group)
+    if req.roles is not None:
+        for sid in req.roles:
+            deps.require_sample(store, sid)
+        with state.lock:
+            _target(state, req.group).roles = dict(req.roles)
     return deps.jsonable({
-        "comp_key": key,
         "qc": qc_for_api(qc),
         "invalidated_masks": int(store.last_invalidated_masks),
         "warnings": deps.comp_key_warnings(store, state, key),
+        "not_applied": not_applied,
+        "label": _label(state, source, len(names), req.group),
+        **groups.payload(store, state),
     })
 
 
 # ---------------------------------------------------------------------------
-# POST /api/comp/validate — 受入判定のみ
+# POST /api/comp/preview — 適用せずに試す
 # ---------------------------------------------------------------------------
-@router.post("/validate", response_model=CompValidateResponse)
-def validate(req: CompValidateRequest) -> Any:
+@router.post("/preview", response_model=CompPreviewResponse)
+def preview(req: CompValidateRequest) -> Any:
+    """編集中の行列の判定と、図・統計・残差を試すための鍵。書類には何も残さない。"""
     S = np.asarray(req.matrix, dtype=np.float64)
     if S.ndim != 2 or S.shape[0] != S.shape[1] or S.shape[0] != len(req.channels):
         raise deps.bad_request(
             "BAD_MATRIX",
             f"channels {len(req.channels)} 個に対し行列 shape={list(S.shape)}")
-    return deps.jsonable(core_comp.validate_matrix(S, list(req.channels)))
+    qc = core_comp.validate_matrix(S, list(req.channels))
+    key = deps.get_store().preview_matrix(S, req.channels) if qc["ok"] else None
+    return deps.jsonable({"comp_key": key, "qc": qc_for_api(qc)})
 
 
 # ---------------------------------------------------------------------------
@@ -264,9 +315,11 @@ def estimate(req: CompEstimateRequest) -> Any:
     if not req.controls:
         raise deps.bad_request("NO_CONTROLS", "controls が空。単染色対照を1本以上指定すること。")
 
-    base_sid = _pick_base_sample(store, req.base_sample_id)
+    samples = groups.scope_samples(store, state, req.group)
+    base_sid = _pick_base_sample(store, samples, req.base_sample_id)
     names = _names_for(store, req, base_sid)
-    scatter = tuple(req.scatter_channels)
+    scatter = (tuple(req.scatter_channels) if req.scatter_channels
+               else _scatter_for(store, req.controls[0].sample_id))
 
     controls = [_control_payload(store, c.sample_id, c.primary_channel, names, scatter)
                 for c in req.controls]
@@ -281,19 +334,14 @@ def estimate(req: CompEstimateRequest) -> Any:
         }
 
     base = None
-    base_note = "単位行列（★非推奨: 未測定8行の補正が効かなくなる。§8.2-C18）"
-    if req.merge_with == "file_spillover":
-        if base_sid is None:
-            raise deps.bad_request(
-                "NO_BASE_SPILLOVER",
-                "$SPILLOVER を持つサンプルが無い。merge_with='none' にするか "
-                "base_sample_id を指定すること。")
+    base_note = "土台なし（単染色で測れなかった組み合わせは 0）"
+    if req.merge_with == "file_spillover" and base_sid is not None:
         bnames, bmat = deps.sample_spillover(store, base_sid)
         base = deps.reorder_matrix(bnames, bmat, names)
         base_note = f"{base_sid} の $SPILLOVER を土台にエントリ単位で上書き"
 
     try:
-        res = core_comp.compute_from_controls(
+        res = compfit.compute_from_controls(
             controls, names, base=base, unstained=unstained,
             method=req.method, scatter_bins=tuple(req.scatter_bins),
             snr_min=req.snr_min, brightness_min=req.brightness_min,
@@ -316,7 +364,7 @@ def estimate(req: CompEstimateRequest) -> Any:
         "provenance": res["provenance"],
         "qc": res["qc"],
         "per_control": per_control,
-        "base_sample_id": base_sid if req.merge_with == "file_spillover" else None,
+        "base_sample_id": base_sid if base is not None else None,
         "base_note": base_note,
         "n_measured_entries": n_meas,
         "params": {"method": req.method, "row_estimator": req.row_estimator,
@@ -329,17 +377,20 @@ def estimate(req: CompEstimateRequest) -> Any:
     if req.apply:
         notes = req.notes or (
             f"{base_note}。実測で上書きしたエントリ {n_meas} 個 "
-            f"(method={req.method}/{req.row_estimator}, snr_min={req.snr_min})。"
+            f"(method={req.method}/{req.row_estimator}, snr_min={req.snr_min or '自動'})。"
             f"残差 RMS {res['qc'].get('residual_rms')} / max {res['qc'].get('residual_max')}")
-        key = _apply_matrix(store, state, S, list(res["channels"]), "merged"
-                            if req.merge_with == "file_spillover" else "measured",
-                            notes, res["provenance"], res["qc"])
+        key = _apply_matrix(store, state, S, list(res["channels"]),
+                            "merged" if base is not None else "measured",
+                            notes, res["provenance"], res["qc"], req.group)
         out["comp_key"] = key
         out["invalidated_masks"] = int(store.last_invalidated_masks)
         with state.lock:
-            state.comp.controls = {c.primary_channel: c.sample_id for c in req.controls}
-            state.comp.unstained = req.unstained_sample_id
-            state.comp.estimate_params = out["params"]
+            comp = _target(state, req.group)
+            comp.roles = {c.sample_id: c.primary_channel for c in req.controls}
+            if req.unstained_sample_id:
+                comp.roles[req.unstained_sample_id] = deps.UNSTAINED
+            comp.estimate_params = out["params"]
+        out.update(groups.payload(store, state))
     return deps.jsonable(out)
 
 
@@ -352,7 +403,9 @@ def residuals(req: CompResidualsRequest) -> Any:
     if not req.controls:
         raise deps.bad_request("NO_CONTROLS", "controls が空。")
     comp_key = deps.resolve_comp_key(store, req.comp_key)
-    S, key_names = deps.matrix_for_key(store, comp_key)
+    deps.require_sample(store, req.controls[0].sample_id)
+    S, key_names = deps.matrix_for_key(
+        store, store.key_for(req.controls[0].sample_id, comp_key))
 
     names = list(req.channels) if req.channels else (
         key_names if key_names else None)
@@ -360,7 +413,7 @@ def residuals(req: CompResidualsRequest) -> Any:
         sid = req.controls[0].sample_id
         meta = deps.require_sample(store, sid)
         names = list(meta.spillover["names"]) if meta.spillover \
-            else list(store.fluor_names(sid))
+            else meta.main_fluor_names
     if S is not None and list(key_names) != list(names):
         S = deps.reorder_matrix(key_names, S, names)
 
@@ -375,7 +428,7 @@ def residuals(req: CompResidualsRequest) -> Any:
 
     pairs = [tuple(p) for p in req.chan_pairs] if req.chan_pairs else None
     try:
-        res = core_comp.residual_spillover(controls, names, S, chan_pairs=pairs)
+        res = compfit.residual_spillover(controls, names, S, chan_pairs=pairs)
     except ValueError as exc:
         raise deps.bad_request("RESIDUALS_FAILED", f"残差の測定に失敗した: {exc}")
 
@@ -390,10 +443,9 @@ def residuals(req: CompResidualsRequest) -> Any:
         res["note"] = (
             "chan_pairs 未指定なので各対照の主検出器から全chへ (n-1)本を測っている。"
             "自家蛍光が支配的なペア（例: 暗い APC 対照 → V500-C は生の傾き 25 で、"
-            "これはスピルオーバーではなく自家蛍光。§8.2-C8）が混ざるので、"
+            "これはスピルオーバーではなく自家蛍光）が混ざるので、"
             "行列の採否を判定するときは実測で裏づけたエントリだけを "
-            "chan_pairs に渡すこと。§1.6 の表（生 1.3546 / S_recommended 0.0664）は "
-            "信頼13エントリ × 対照5本 = 19ペアの値。")
+            "chan_pairs に渡すこと。")
     return deps.jsonable(res)
 
 
@@ -406,20 +458,19 @@ DRAG_MIN_EVENTS = 1_000
 
 
 def _f32_b64(a: np.ndarray) -> str:
-    """float32 LE 配列 -> base64(zlib)。グリッドと同じ運び方（§8.5 R5）。"""
+    """float32 LE 配列 -> base64(zlib)。グリッドと同じ運び方。"""
     buf = np.ascontiguousarray(a, dtype="<f4").tobytes()
     return base64.b64encode(zlib.compress(buf, 6)).decode("ascii")
 
 
-def _drag_channels(store: deps.EventStore, sample_id: str) -> list[str]:
+def _drag_channels(store: deps.EventStore, samples: list[Any], sample_id: str) -> list[str]:
     """行列がまだ無いとき（comp_key='raw'）に作る単位行列のチャネル順。
 
-    ★**読み込み済みの全サンプルが持っている**蛍光chだけにする。
-      PUT /api/comp は「どれか1本にでも無いチャネル」を UNKNOWN_CHANNEL で
-      弾くので、ここで絞っておかないとドラッグの確定が必ず 400 になる。
+    ★同じ補正を使うサンプルが**みんな持っている**蛍光chだけにする
+      （列の足りないサンプルには行列が掛からないため）。
     """
-    names = list(store.fluor_names(sample_id))
-    for m in store.list():
+    names = list(store.meta(sample_id).main_fluor_names)
+    for m in samples:
         if m.sample_id == sample_id:
             continue
         have = set(store.channel_names(m.sample_id))
@@ -430,7 +481,7 @@ def _drag_channels(store: deps.EventStore, sample_id: str) -> list[str]:
 def _subsample_index(n_total: int, max_events: int) -> np.ndarray | None:
     """プレビュー用の間引き添字（None = 間引かない）。
 
-    ★§8.5 R2「サブサンプリングはしない」は **ビニング・統計・ゲート**の話。
+    ★R2「サブサンプリングはしない」は **ビニング・統計・ゲート**の話。
       ここはドラッグ中だけ表示する**プレビュー**で、確定後は必ず全イベントで
       描き直す。等間隔（取得順を端から端まで拾う）にして、同じ引数なら
       毎回同じ添字になるようにしてある（掴むたびに絵が変わらない）。
@@ -467,9 +518,17 @@ def drag_source(req: CompDragRequest) -> Any:
         raise deps.bad_request(
             "SAME_CHANNEL", "X と Y が同じチャネル。補正ドラッグはできない。")
 
-    S, names = deps.matrix_for_key(store, comp_key)
+    S, names = deps.matrix_for_key(store, store.key_for(req.sample_id, comp_key))
+    g = state.group_of(req.sample_id)
+    scope = g.id if g is not None and g.comp is not None else None
+    if S is None and state.comp_of(req.sample_id).matrix is not None and comp_key != deps.RAW_KEY:
+        # ★ここで新しい行列を作ると、ほかのサンプルに掛かっている補正を消してしまう
+        raise deps.bad_request(
+            "MATRIX_NOT_APPLICABLE",
+            "いまの補正の列がこのサンプルにそろっていない。グループの補正を分けること。",
+            sample_id=req.sample_id)
     if S is None:
-        names = _drag_channels(store, req.sample_id)
+        names = _drag_channels(store, groups.scope_samples(store, state, scope), req.sample_id)
         if len(names) < 2:
             raise deps.bad_request(
                 "NO_FLUOR_CHANNELS",
@@ -516,6 +575,7 @@ def drag_source(req: CompDragRequest) -> Any:
 
     return deps.jsonable({
         "comp_key": comp_key,
+        "group": scope,
         "channels": list(names),
         "matrix": S.tolist(),
         "x_channel": req.x_channel,
@@ -540,7 +600,7 @@ def drag_source(req: CompDragRequest) -> Any:
 
 
 def _residual_verdict(res: dict[str, Any]) -> dict[str, Any]:
-    """§7 段階2 の受入目安（RMS<0.15 / max<0.35）に対する判定。"""
+    """残差の目安（RMS < 0.15、最大 < 0.35）に収まっているか。"""
     rms = res.get("rms_comp")
     mx = res.get("max_comp")
     ok = (rms is not None and np.isfinite(rms) and rms < 0.15)
@@ -549,5 +609,5 @@ def _residual_verdict(res: dict[str, Any]) -> dict[str, Any]:
         "pass_rms": bool(ok),
         "pass_max": bool(mx is not None and np.isfinite(mx) and mx < 0.35),
         "threshold_rms": 0.15, "threshold_max": 0.35,
-        "detail": "採否は cond ではなく残差で判定する（§8.2-C16）",
+        "detail": "採否は cond ではなく残差で判定する",
     }

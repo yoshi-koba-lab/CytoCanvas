@@ -1,13 +1,13 @@
-"""§7 段階3 — `core/gating.py`。
+"""`core/gating.py`。
 
-★完了判定（設計書が「受入テストに最適」と書いている既知の正解）
+★完了判定（`.Experiment` から分かっている正解）
   * `.Experiment` の P1 を All.fcs に適用して **4583/10000 = 45.83%**
   * その中で P2 が **4136 = 90.25% of P1**
 
 P1/P2 の頂点と適用結果は独立に検証済みなので、ゲート実装の正しさを
 これで機械的に判定できる。
 
-その他の契約（§4.5 / §8.5 R7 / §3.1）
+その他の契約
   * ゲート頂点は analysis space。表示変換を一切適用しない
   * 子ゲートは親マスクの True インデックス上でのみ評価する
   * 返り値は必ず全イベント長で、親で False の位置は False
@@ -19,11 +19,11 @@ import numpy as np
 import pytest
 
 from conftest import N_EVENTS
-from core import gating
+from core import gatemask, gating
 
 pytestmark = [pytest.mark.stage3]
 
-#: ★既知の正解（§1.9 / §7 段階3）
+#: ★既知の正解（段階3）
 P1_COUNT = 4583
 P1_PCT = 45.83
 P2_COUNT = 4136
@@ -61,10 +61,9 @@ def test_p2_gates_4136_events_within_p1(store, sample_id, p1_p2_gates):
 
 @pytest.mark.realdata
 def test_p2_uses_ssc_w_and_ssc_h_resolved_by_name(store, sample_id, p1_p2_gates):
-    """★§8.1 P6: P2 の軸は SSC-W × SSC-H。列インデックス直書きだと壊れる。
+    """★P2 の軸は SSC-W × SSC-H。列インデックス直書きだと壊れる。
 
-    実データの $PnN 順では SSC-W が列4、SSC-H が列5 で、設計書 §1.2 の
-    記載（SSC-H が4、SSC-W が5）と入れ替わっている。
+    実データの $PnN 順では SSC-W が列4、SSC-H が列5（よくある順と逆）。
     """
     p2 = p1_p2_gates[1]
     assert p2["channels"] == ["SSC-W", "SSC-H"]
@@ -82,7 +81,7 @@ def test_p2_uses_ssc_w_and_ssc_h_resolved_by_name(store, sample_id, p1_p2_gates)
 
 @pytest.mark.realdata
 def test_gate_vertices_stay_in_analysis_space(store, sample_id, p1_p2_gates):
-    """★§3.1 / 罠 T12: 頂点はリニアチャネル値（0〜262143）のまま。
+    """★頂点はリニアチャネル値（0〜262143）のまま。
 
     表示変換（W）を変えてもゲートのイベント数は動かない。
     """
@@ -101,7 +100,7 @@ def test_gate_vertices_stay_in_analysis_space(store, sample_id, p1_p2_gates):
 
 @pytest.mark.realdata
 def test_child_is_evaluated_within_parent_only(store, sample_id, p1_p2_gates):
-    """§8.5 R7: 親を無視して全イベントで評価すると数が増える。"""
+    """親を無視して全イベントで評価すると数が増える。"""
     p2 = p1_p2_gates[1]
     within = gating.apply_gate(store, sample_id, p2, None, None)   # 親なし
     masks = gating.recompute(store, sample_id, p1_p2_gates, None)
@@ -125,9 +124,9 @@ def test_recompute_only_recomputes_subtree(store, sample_id, p1_p2_gates):
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_boolean_gates_end_to_end(store, sample_id, p1_p2_gates):
-    """§6 / §7 段階7: AND / NOT のブール演算ゲートを木の中で評価する。
+    """AND / NOT のブール演算ゲートを木の中で評価する。
 
-    operand の否定は `"!g5"` の接頭辞形式（§6 の例）で書ける。
+    operand の否定は `"!g5"` の接頭辞形式（の例）で書ける。
     """
     p1_id = p1_p2_gates[0]["id"]
     p2_id = p1_p2_gates[1]["id"]
@@ -155,35 +154,100 @@ def test_boolean_gates_end_to_end(store, sample_id, p1_p2_gates):
 
 
 def test_polygon_mask_matches_matplotlib_oracle():
-    """★自前 ray casting が matplotlib.path と完全一致する（§4.5）。"""
-    mpath = pytest.importorskip("matplotlib.path",
-                                reason="matplotlib は任意（オラクル用）")
-    rng = np.random.default_rng(7)
-    verts = np.array([[0.0, 0.0], [10.0, 1.0], [12.0, 8.0],
-                      [4.0, 12.0], [-2.0, 6.0]])
-    x = rng.uniform(-5, 15, 200_000)
-    y = rng.uniform(-5, 15, 200_000)
+    """★自前 ray casting が matplotlib.path と完全一致する（凹・自己交差・頂点の数もまちまち）。"""
+    Path = pytest.importorskip("matplotlib.path", reason="matplotlib は任意（オラクル用）").Path
+    rng = np.random.default_rng(2026)
+    # 全点を調べる道と、囲む四角で先に絞る道の、両方を通す
+    for n in (20_000, gatemask._BBOX_MIN_EVENTS + 4096):
+        for _ in range(20):
+            verts = rng.uniform(-1e5, 3e5, (int(rng.integers(3, 25)), 2))
+            xy = rng.uniform(-1e5, 3e5, (n, 2))
+            mine = gatemask.polygon_mask(xy[:, 0], xy[:, 1], verts)
+            assert np.array_equal(mine, Path(verts).contains_points(xy))
 
-    mine = gating.polygon_mask(x, y, verts)
-    ref = mpath.Path(verts).contains_points(np.column_stack([x, y]))
-    assert int((mine != ref).sum()) == 0
+
+def test_polygon_shapes():
+    x, y = np.array([1.0, 6.0, 6.0, 6.0, 11.0]), np.array([5.0, 1.0, 5.0, 9.0, 5.0])
+    square = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
+    assert gatemask.polygon_mask(x, y, square).tolist() == [True, True, True, True, False]
+    # 始点をもう一度書いて閉じた並びでも同じ
+    assert gatemask.polygon_mask(x, y, np.vstack([square, square[:1]])).tolist() == \
+        [True, True, True, True, False]
+    # C の字の窪みは外側
+    c = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 3.0], [3.0, 3.0], [3.0, 7.0], [10.0, 7.0],
+                  [10.0, 10.0], [0.0, 10.0]])
+    assert gatemask.polygon_mask(x, y, c).tolist() == [True, True, False, True, False]
+    # つぶれた形には何も入らない
+    flat = np.array([[0.0, 5.0], [10.0, 5.0], [20.0, 5.0]])
+    assert not gatemask.polygon_mask(x, y, flat).any()
 
 
 def test_rect_and_range_boundaries_are_closed():
     """境界の扱いを明文化する: rect / range は閉区間。"""
     x = np.array([0.0, 1.0, 2.0, 3.0])
     y = np.array([0.0, 1.0, 2.0, 3.0])
-    m = gating.rect_mask(x, y, 1.0, 2.0, 1.0, 2.0)
+    m = gatemask.rect_mask(x, y, 1.0, 2.0, 1.0, 2.0)
     assert m.tolist() == [False, True, True, False]
-    r = gating.range_mask(x, 1.0, 2.0)
+    assert gatemask.rect_mask(x, y, 2.0, 1.0, 2.0, 1.0).tolist() == m.tolist()      # 逆に引いても同じ
+    r = gatemask.range_mask(x, 1.0, 2.0)
     assert r.tolist() == [False, True, True, False]
+    assert gatemask.range_mask(x, None, 2.0).tolist() == [True, True, True, False]
+
+
+class _Columns:
+    """列だけを持つ store。"""
+
+    def __init__(self, **cols):
+        self._cols = {k: np.asarray(v, dtype=np.float32) for k, v in cols.items()}
+
+    def n_events(self, sample_id):
+        return next(iter(self._cols.values())).size
+
+    def column(self, sample_id, name, comp_key=None):
+        return self._cols[name]
+
+
+def test_open_sides_take_in_the_events_beyond_the_edge():
+    """枠の端まで引いたゲートは、軸の外に並んだ細胞も含む（それ以外の側は今までどおり）。"""
+    store = _Columns(x=[-500, 0, 5, 50, 5000, 5], y=[5, 5, 5, 5, 5, 500])
+
+    def hits(**gate):
+        gate = {"id": "g", "channels": ["x", "y"], **gate}
+        return gating.apply_gate(store, "s", gate, None, None).tolist()
+
+    span = dict(type="range", channels=["x"], lo=1, hi=100)
+    assert hits(**span) == [False, False, True, True, False, True]
+    assert hits(**span, open=["x-"]) == [True, True, True, True, False, True]
+    assert hits(**span, open=["x-", "x+"]) == [True] * 6
+
+    box = dict(type="rect", xmin=1, xmax=100, ymin=1, ymax=100)
+    corners = [[1, 1], [100, 1], [100, 100], [1, 100]]
+    # 頂点の並びの向き・始まりは、結果に関係しない
+    for shape in (box, dict(type="polygon", vertices=corners),
+                  dict(type="polygon", vertices=corners[2::-1] + corners[3:])):
+        assert hits(**shape) == [False, False, True, True, False, False]
+        assert hits(**shape, open=["x-"]) == [True, True, True, True, False, False]
+        assert hits(**shape, open=["x+"]) == [False, False, True, True, True, False]
+        assert hits(**shape, open=["y+"]) == [False, False, True, True, False, True]
+        assert hits(**shape, open=["x-", "x+", "y-", "y+"]) == [True] * 6
+
+
+def test_open_polygon_is_open_only_where_it_touches_the_edge():
+    """端に触れているのが y = 0〜10 だけなら、その高さの細胞だけが入る。"""
+    store = _Columns(x=[-5, -5, 50, 50], y=[5, 50, 5, 50])
+    tall = {"id": "g", "type": "polygon", "channels": ["x", "y"], "open": ["x-"],
+            "vertices": [[1, 0], [100, 0], [100, 100], [30, 100], [30, 10], [1, 10]]}
+    assert gating.apply_gate(store, "s", tall, None, None).tolist() == [True, False, True, True]
 
 
 def test_ellipse_mask():
     x = np.array([0.0, 1.0, 0.0, 3.0])
     y = np.array([0.0, 0.0, 2.0, 0.0])
-    m = gating.ellipse_mask(x, y, 0.0, 0.0, 2.0, 2.0, 0.0)
+    m = gatemask.ellipse_mask(x, y, 0.0, 0.0, 2.0, 2.0, 0.0)
     assert m.tolist() == [True, True, True, False]
+    # 横長を 90° 回すと縦長
+    assert gatemask.ellipse_mask(x, y, 0.0, 0.0, 3.0, 1.0, 0.0).tolist() == [True, True, False, True]
+    assert gatemask.ellipse_mask(x, y, 0.0, 0.0, 3.0, 1.0, np.pi / 2).tolist() == [True, True, True, False]
 
 
 def test_quadrant_masks_are_exclusive_and_exhaustive():
@@ -191,27 +255,31 @@ def test_quadrant_masks_are_exclusive_and_exhaustive():
     rng = np.random.default_rng(11)
     x = rng.uniform(-1, 1, 5000)
     y = rng.uniform(-1, 1, 5000)
-    qs = gating.quadrant_masks(x, y, 0.0, 0.0)
+    qs = gatemask.quadrant_masks(x, y, 0.0, 0.0)
     stack = np.stack([np.asarray(qs[k]) for k in sorted(qs)])
     assert stack.sum(axis=0).tolist() == [1] * 5000
+    at = gatemask.quadrant_masks(np.array([-1.0, 1.0, -1.0, 1.0, 0.0]),
+                               np.array([1.0, 1.0, -1.0, -1.0, 0.0]), 0.0, 0.0)
+    assert {k: np.flatnonzero(v).tolist() for k, v in at.items()} == \
+        {"Q1": [0], "Q2": [1, 4], "Q3": [2], "Q4": [3]}
 
 
 def test_boolean_masks():
     a = np.array([True, True, False, False])
     b = np.array([True, False, True, False])
-    assert gating.boolean_mask("and", [a, b]).tolist() == [True, False, False, False]
-    assert gating.boolean_mask("or", [a, b]).tolist() == [True, True, True, False]
-    assert gating.boolean_mask("not", [a]).tolist() == [False, False, True, True]
+    assert gatemask.boolean_mask("and", [a, b]).tolist() == [True, False, False, False]
+    assert gatemask.boolean_mask("or", [a, b]).tolist() == [True, True, True, False]
+    assert gatemask.boolean_mask("not", [a]).tolist() == [False, False, True, True]
 
 
 def test_non_finite_events_fall_outside_every_gate():
     """NaN / Inf は全ゲートで False（ゲート外）。落ちずに除外される。"""
     x = np.array([1.0, np.nan, np.inf, -np.inf, 1.0])
     y = np.array([1.0, 1.0, 1.0, 1.0, np.nan])
-    assert gating.rect_mask(x, y, 0.0, 2.0, 0.0, 2.0).tolist() == \
+    assert gatemask.rect_mask(x, y, 0.0, 2.0, 0.0, 2.0).tolist() == \
         [True, False, False, False, False]
     verts = np.array([[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]])
-    assert gating.polygon_mask(x, y, verts).tolist() == \
+    assert gatemask.polygon_mask(x, y, verts).tolist() == \
         [True, False, False, False, False]
 
 
@@ -232,26 +300,55 @@ def test_resolve_tree_orders_parents_before_children():
     order = gating.resolve_tree(gates)
     assert order.index("a") < order.index("b") < order.index("c")
 
+    # 組み合わせのゲートは、材料のあと
+    both = {"id": "x", "parent": None, "type": "boolean", "op": "and", "operands": ["a", "!c"]}
+    order = gating.resolve_tree([both, *gates])
+    assert max(order.index("a"), order.index("c")) < order.index("x")
+
+
+def test_broken_trees_are_refused():
+    gate = {"type": "range", "channels": ["x"], "lo": 0, "hi": 1}
+    with pytest.raises(ValueError):
+        gating.resolve_tree([{**gate, "id": "a", "parent": "b"}, {**gate, "id": "b", "parent": "a"}])
+    with pytest.raises(ValueError):
+        gating.resolve_tree([{**gate, "id": "a", "parent": "gone"}])
+
+
+def test_only_what_is_asked_for_is_computed():
+    """`need` は祖先まで、`only` は子孫まで。使わないサンプルのゲートは、子孫ごと飛ばす。"""
+    rng = np.random.default_rng(42)
+    store = _Columns(x=rng.uniform(0, 10, 20_000), y=rng.uniform(0, 10, 20_000))
+    box = {"type": "rect", "channels": ["x", "y"], "xmin": 0, "xmax": 10, "ymin": 0, "ymax": 10}
+    gates = [{**box, "id": "p", "parent": None, "xmax": 5}, {**box, "id": "c", "parent": "p", "ymax": 5},
+             {"id": "n", "parent": None, "type": "boolean", "op": "not", "operands": ["p"]},
+             {"id": "x", "parent": None, "type": "boolean", "op": "and", "operands": ["c", "!n"]}]
+    full = gating.recompute(store, "s", gates, "raw")
+    x, y = store.column("s", "x"), store.column("s", "y")
+    assert np.array_equal(full["c"], (x <= 5) & (y <= 5))
+    assert np.array_equal(full["n"], ~full["p"]) and np.array_equal(full["x"], full["c"])
+
+    need = gating.recompute(store, "s", gates, "raw", need=["c"])
+    assert set(need) == {"p", "c"} and np.array_equal(need["c"], full["c"])
+    only = gating.recompute(store, "s", gates, "raw", only=["c"])
+    assert {"c", "x"} <= set(only) and np.array_equal(only["c"], full["c"])
+    elsewhere = gating.recompute(store, "s", [{**gates[0], "applies_to": ["other"]}, gates[1]], "raw")
+    assert not {"p", "c"} & set(elsewhere)
+
 
 def test_mask_pack_roundtrip():
-    """§4.4 で store が np.packbits で持つ形式。"""
+    """store がマスクを持つ形（np.packbits）から、元に戻る。"""
     rng = np.random.default_rng(5)
     m = rng.random(10_007) > 0.5
-    assert np.array_equal(gating.unpack(gating.pack(m), m.size), m)
-
-
-def test_gating_selftest_passes():
-    """モジュール末尾の自己テスト45項目（実データが無ければ内部でスキップ）。"""
-    assert gating._selftest() == 0
+    assert np.array_equal(gatemask.unpack(gatemask.pack(m), m.size), m)
 
 
 # ---------------------------------------------------------------------------
-# §3.1 comp_key の突き合わせ
+# comp_key の突き合わせ
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_comp_key_mismatch_warns_for_fluorescence_gates_only(store, sample_id,
                                                              p1_p2_gates):
-    """★§3.1: 補正行列が変わったら蛍光軸のゲートだけ警告する。
+    """★補正行列が変わったら蛍光軸のゲートだけ警告する。
 
     P1/P2 は scatter だけなので、補正を変えても警告は出ない。
     """

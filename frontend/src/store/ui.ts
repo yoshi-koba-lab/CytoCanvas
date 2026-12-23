@@ -9,11 +9,18 @@ import { APIError, toAPIError } from "../api/client.ts";
 
 export type MessageKind = "error" | "warning" | "info";
 
+export interface MessageAction {
+  label: string;
+  run: () => void;
+}
+
 export interface AppMessage {
   id: number;
   kind: MessageKind;
   text: string;
   detail?: string | null;
+  /** その場でできること（「前の作業に戻る」など）。押すと通知は消える。 */
+  action?: MessageAction | null;
   at: number;
   /**
    * 自動で消える時刻（epoch ms）。**0 は消さない**。
@@ -31,17 +38,22 @@ export interface AppMessage {
   expiresAt: number;
 }
 
-// ★"qc" は入れない。QC タブは畳んであり、選んでも中身が無い空タブになる
-//   （サーバの /api/qc 自体は §1.8 の受入テスト付きで生きている）。
-export type PanelTab = "channels" | "gates" | "comp" | "stats";
+export type PanelTab = "channels" | "gates" | "images";
 
 interface UIState {
   messages: AppMessage[];
   panelTab: PanelTab;
   backendOnline: boolean | null; // null = 未確認
-  push: (kind: MessageKind, text: string, detail?: string | null) => void;
+  push: (
+    kind: MessageKind,
+    text: string,
+    detail?: string | null,
+    action?: MessageAction | null,
+  ) => void;
   pushError: (e: unknown, context?: string) => APIError;
   dismiss: (id: number) => void;
+  /** 読んでいる間は消さない（詳しい中身を開いたとき）。 */
+  hold: (id: number) => void;
   clearMessages: () => void;
   setPanelTab: (t: PanelTab) => void;
   setBackendOnline: (v: boolean) => void;
@@ -59,6 +71,8 @@ let seq = 1;
 const MAX_MESSAGES = 3;
 /** 自動で消えるまで（ms）。エラーは読む時間が要るので長め。0 は消さない。 */
 const TTL: Record<MessageKind, number> = { info: 4000, warning: 7000, error: 14000 };
+/** 操作の付いた通知は、読んで押すまでの時間を残す。 */
+const ACTION_TTL = 20_000;
 
 /** その種類の満了時刻。0 = 消さない。 */
 function deadline(kind: MessageKind, now: number): number {
@@ -75,7 +89,9 @@ function merge(list: AppMessage[], m: AppMessage): AppMessage[] {
   const dup = list.find((x) => x.kind === m.kind && x.text === m.text);
   if (dup) {
     return list.map((x) =>
-      x.id === dup.id ? { ...x, at: m.at, expiresAt: m.expiresAt } : x,
+      x.id === dup.id
+        ? { ...x, detail: m.detail, action: m.action, at: m.at, expiresAt: m.expiresAt }
+        : x,
     );
   }
   return [m, ...list].slice(0, MAX_MESSAGES);
@@ -121,9 +137,10 @@ export const useUIStore = create<UIState>()((set) => ({
   panelTab: "channels",
   backendOnline: null,
 
-  push: (kind, text, detail = null) => {
+  push: (kind, text, detail = null, action = null) => {
     const at = Date.now();
-    const m: AppMessage = { id: seq++, kind, text, detail, at, expiresAt: deadline(kind, at) };
+    const expiresAt = action ? at + ACTION_TTL : deadline(kind, at);
+    const m: AppMessage = { id: seq++, kind, text, detail, action, at, expiresAt };
     set((s) => ({ messages: merge(s.messages, m) }));
     scheduleSweep();
   },
@@ -151,6 +168,12 @@ export const useUIStore = create<UIState>()((set) => ({
 
   dismiss: (id) => {
     set((s) => ({ messages: s.messages.filter((m) => m.id !== id) }));
+    scheduleSweep();
+  },
+  hold: (id) => {
+    set((s) => ({
+      messages: s.messages.map((m) => (m.id === id ? { ...m, expiresAt: 0 } : m)),
+    }));
     scheduleSweep();
   },
   clearMessages: () => {

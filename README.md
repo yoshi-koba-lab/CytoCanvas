@@ -1,61 +1,56 @@
 # CytoCanvas
 
-フローサイトメトリーの FCS を、ローカルだけで読んで・補正して・ゲートを引いて・
-統計を出すツール。
+フローサイトメトリーの測定ファイル（FCS）を開いて、補正・ゲーティング・統計・作図まで行う Mac アプリ。
+計算はすべて手元の Mac の中で行い、データを外に送りません。元のファイルは書き換えません。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## できること
 
-- **読み込み** — FCS 3.1（自前パーサ）、BD の `.Experiment`（FACSuite）はゲートごと取り込む
-- **補正** — 単染色から行列を再計算し、ファイル同梱の `$SPILLOVER` とエントリ単位でマージ。
-  残差を測って採否を判定する。プロット上を**ドラッグするだけ**で係数を直接合わせることもできる
-- **表示変換** — リニア / Log / biexponential (logicle) / hyperlog / asinh
-- **ゲート** — 長方形・多角形・楕円・四分割・区間。ブール演算も可。
-  頂点は補正後の座標で持つので、表示変換を変えてもゲートは動かない
-- **ワークシート** — ゲーティング戦略に沿って複数プロットを1ページに並べる
-- **統計** — 母集団ごとの件数・%親・中央値・MFI・CV。CSV に書き出せる
-- **書き出し** — PNG / SVG / PDF、イベントの CSV、ゲート適用後の FCS
-- **保存** — FCS を埋め込めば元ファイルが無くても開ける（`.facsws`）
+- **読み込み** — FCS 2.0 / 3.0 / 3.1、BD FACSuite の `.Experiment`（ゲートと補正も）、
+  BD FACSDiscover S8 / A8 の細胞画像
+- **補正** — 単染色から計算。図の上で引いて直すこともできる
+- **ゲート** — 四角・多角形・楕円・四分割・区間と、その組み合わせ。自動で囲む、
+  陰性コントロールから決める、サンプルごとに位置を合わせる
+- **図** — 密度・ドット・等高線・ヒストグラム・ヒートマップ・プレート。
+  ワークシートに並べ、ほかのサンプルや集団を重ねられる
+- **解析** — UMAP、FlowSOM、細胞周期、分裂回数（CFSE）
+- **統計** — 件数・割合・中央値・rCV など。グループごとの平均 ± SD と、そのグラフ
+- **書き出し** — 図は PDF / PNG / SVG、イベントは CSV / FCS、統計は CSV
+- **保存** — FCS も一緒に入れた1つのファイル（`.facsws`）にできる。作業中は自動で保存
 
-完全ローカルで動き（`127.0.0.1` のみ・外部通信なし）、**元の FCS は書き換えない**。
+## 入れる
 
-## 動かす
+macOS 14 以降。
 
-必要なもの: Python 3.11+ / Node.js 18+
+1. [Releases](https://github.com/yoshi-koba-lab/CytoCanvas/releases/latest) から DMG を取って開き、
+   CytoCanvas を「アプリケーション」に入れる。Apple シリコンの Mac は `arm64`、Intel の Mac は `x64`。
+2. 初めて開くときは、macOS が止めます（Apple への登録をしていないため）。一度開こうとしたあと、
+   **システム設定 → プライバシーとセキュリティ** の下の方に出る **このまま開く** を押してください。
+
+### ソースから動かす
+
+Python 3.12 以降と Node.js 22.12 以降が要ります。ブラウザで開き、Ctrl-C で止まります。
 
 ```bash
 git clone https://github.com/yoshi-koba-lab/CytoCanvas.git
 cd CytoCanvas
-python3 -m pip install -r backend/requirements.txt
 ./start.sh
 ```
-
-API（`127.0.0.1:8777`）と画面（`http://localhost:5273/`）が立ち上がり、ブラウザが開く。
-初回は `npm install` が走る。止めるときは **Ctrl-C**。
-
-```bash
-./start.sh --single    # 1プロセスだけで配信（http://127.0.0.1:8777/）
-./start.sh --backend   # API だけ
-./start.sh --stop      # 別ターミナルから止める
-```
-
-環境変数: `FACS_PORT`（既定 8777）/ `FACS_WEB_PORT`（既定 5273）/ `FACS_NO_OPEN=1`
 
 ## 開発
 
 ```bash
-python3 -m pytest backend/tests      # 370 tests
-cd frontend && npm test              # 473 tests
+./start.sh --dev                     # 画面を直しながら動かす
+desktop/build.sh --test              # アプリを組み立てて、動かして確かめる
+
+python3 -m venv .venv && .venv/bin/pip install -r backend/requirements-dev.txt
+.venv/bin/python -m pytest          # 処理部分のテスト
+cd frontend && npm ci && npm test    # 画面のテスト
 ```
 
-軸目盛りとページ書き出しの版面は `shared/*.json` に置き、フロントとバックエンドの
-両方がそこを読む（画面と書き出しで見た目がずれないようにするため）。
-
-ソース中の `ARCHITECTURE §x.y` は、実機データで裏を取りながら書いた設計書の節番号。
-設計書自体は未発表の実験データが根拠になっているため公開版には含めていないが、
-コメントは「なぜそうしたか」をその場に書いてあるので引用先が無くても読める。
+変更点は [CHANGELOG.md](CHANGELOG.md) にあります。
 
 ## ライセンス
 
-MIT
+[MIT](LICENSE)

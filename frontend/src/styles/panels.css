@@ -1,927 +1,232 @@
 /* =============================================================================
-   CytoCanvas — 右パネルの中身（チャネル表・ゲート木・統計表）
-   =============================================================================
-   ★容器（.right / .tabs / .tabbody）は styles/shell.css が持つ。ここは中身だけ。
-
-   ★色・影・所要時間は必ず styles/tokens.css の変数から取る。生の 16 進数を
-     1つ書いた時点でテーマ切替（暗い既定 / 明るい論文fig用）が壊れる。
-
-   ★領域をまたぐ部品（.panel-actions / .placeholder / .hint / button.linklike /
-     .chtable / .stain）は base.css が持つ。ここでは **3パネルの根
-     （.chpanel / .gtree / .statspanel）の下に絞って** 詰めるだけにする。
-     素の .chtable を直すと CompView の補正行列の表まで変わる。
-
-   ★GateTree は以前 JS のテンプレート文字列を <style> で注入していた。
-     同じ .row / .tag という汎用名がアプリ全体に漏れる上、テーマ変数を
-     使わない生の色が混ざる。スタイルはこのファイルに置く。
-
-   ★最大の制約は **幅 340px**（shell.css の .main の3列目）。
-     列を増やす前に「行に積む」「種別でまとめる」を先に使う。
-     実測で、1行に件数と割合を並べると右端の列が切れる。
+   右パネルの中身（チャネルの一覧・軸の種類の小窓）と、お知らせの箱
    ========================================================================== */
-
-/* =============================================================================
-   3パネル共通
-   ========================================================================== */
-
-/* ★3パネルの根に面を敷く。容器は別ファイルの持ち物なので、そこが何色でも
-   中身が1枚の面として続くようにしておく。 */
 .chpanel,
-.gtree,
-.statspanel {
+.gtree {
   padding-bottom: var(--sp-7);
   background: var(--surface-1);
   font-size: var(--fs-sm);
 }
 
-/* ---- 操作列（.panel-actions）の中の見出しと押し出し ----------------------
-   ★.panel-actions は sticky にしない。表の thead（base.css で sticky）と
-     top:0 を争って、スクロール時に見出しが帯の裏に潜る。 */
-.pnl-title {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  min-width: 0;
-}
-/* 右側を押し出す。空の <span style="flex:1"> より意図が読める。 */
-.pnl-spacer {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-/* ---- 横に並べる一行 ------------------------------------------------------
-   ★伸縮させない。伸ばしたいのは「択一のツール列」だけで、チェックボックスや
-     主ボタンが混ざる行で伸ばすと押しにくい幅の帯になる。 */
-.pnl-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
-}
-.pnl-row.sub {
-  margin-top: var(--sp-4);
-}
-
-/* ---- 段（操作列より弱い区切り）------------------------------------------ */
-.pnl-sec {
-  padding: var(--sp-4) var(--sp-5);
-  border-bottom: 1px solid var(--line);
-}
-.pnl-sec.tight {
-  padding: var(--sp-3) var(--sp-5);
-}
-
-/* ---- 小さな見出し付きのセレクト ------------------------------------------ */
-.pnl-field {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  min-width: 0;
-}
-.pnl-field > select {
-  height: var(--control-h-sm);
-  max-width: 124px;
-  min-width: 0;
-  font-size: var(--fs-xs);
-}
-
-/* ---- 情報カード ----------------------------------------------------------
-   ★以前は橙色の文章がそのままパネルに流れていた。壁になった文章は読まれない。
-     1行目だけを常に見せ、長い説明は <details> の中へ落とす。
-   ★面は **不透明な** --*-surface。半透明の --*-bg だと、下にある面の色が
-     文字の後ろに透けて、テーマや置き場所で読みやすさが変わる。 */
+/* ---- お知らせの箱（ゲートの一覧の上）---------------------------------------- */
 .pnl-card {
   display: flex;
   align-items: flex-start;
   gap: var(--sp-4);
   margin: var(--sp-4) var(--sp-5);
   padding: var(--sp-4);
-  border: 1px solid var(--line);
   border-radius: var(--r-md);
-  background: var(--surface-2);
-  box-shadow: var(--ring);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  line-height: var(--lh-normal);
-}
-.pnl-card.info {
-  border-color: transparent;
-  background: var(--info-surface);
-}
-.pnl-card.warn {
-  border-color: transparent;
   background: var(--warn-surface);
-}
-.pnl-card > .pnl-card-icon {
-  flex: none;
-  /* 文字の1行目と光学的に揃える（アイコンは行の中心より少し上が正解）。 */
-  margin-top: 1px;
-  color: var(--text-3);
-}
-.pnl-card.info > .pnl-card-icon { color: var(--info); }
-.pnl-card.warn > .pnl-card-icon { color: var(--warn); }
-.pnl-card-body {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-/* 閉じるボタン。★flex: none を明示する。base.css の button は inline-flex なので
-   flex 行に置くと本文の伸縮に巻き込まれて潰れる。 */
-.pnl-card > button {
-  flex: none;
-}
-.pnl-card-body > strong {
-  display: block;
-  color: var(--text);
-  font-weight: var(--fw-semi);
-}
-.pnl-card.warn .pnl-card-body > strong {
-  color: var(--warn);
-}
-/* 長い説明。開くまでは1行も場所を取らない。 */
-.pnl-card-body > details {
-  margin-top: var(--sp-3);
-}
-.pnl-card-body > details > summary {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-2);
-  color: var(--accent);
-  cursor: pointer;
-  list-style: none;
-}
-.pnl-card-body > details > summary::-webkit-details-marker {
-  display: none;
-}
-/* ★rotate は個別プロパティで回す（transform だと base.css の押し込み
-   translate と同じ transform を奪い合う）。 */
-.pnl-card-body > details > summary > svg {
-  transition: rotate var(--t-fast) var(--ease);
-}
-.pnl-card-body > details[open] > summary > svg {
-  rotate: 90deg;
-}
-.pnl-card-body > details > div {
-  margin-top: var(--sp-3);
-}
-
-/* ---- 空の状態（base.css の .placeholder を詰める）------------------------
-   ★「空」と「読み込み中」を同じ灰色の1行にしない。空はアイコンを添えて、
-     どのパネルの空なのかが一目で分かるようにする。 */
-.chpanel .placeholder,
-.gtree .placeholder,
-.statspanel .placeholder {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-4);
-  min-height: 140px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
   line-height: var(--lh-normal);
 }
-.chpanel .placeholder > svg,
-.gtree .placeholder > svg,
-.statspanel .placeholder > svg {
-  color: var(--text-3);
-  /* 大きいアイコンを主役にしない。空であることの手掛かりで十分。 */
-  opacity: 0.7;
-}
-
-/* ---- 骨組み（読み込み中）------------------------------------------------- */
-.pnl-skel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-  padding: var(--sp-5);
-}
-.pnl-skel > span {
-  display: block;
-  height: 13px;
-}
-/* 行ごとに少しずつ短くする。全部同じ幅だと表に見えない。 */
-.pnl-skel > span:nth-child(3n) { width: 72%; }
-.pnl-skel > span:nth-child(3n + 2) { width: 88%; }
-
-/* ---- 開閉する段 ---------------------------------------------------------- */
-.pnl-disc {
-  border-bottom: 1px solid var(--line);
-}
-.pnl-disc > summary {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-5);
-  cursor: pointer;
-  list-style: none;
-  transition: background var(--t-fast) var(--ease);
-}
-.pnl-disc > summary::-webkit-details-marker {
-  display: none;
-}
-.pnl-disc > summary:hover {
-  background: var(--surface-2);
-}
-.pnl-disc > summary > svg:first-child {
-  flex: none;
-  color: var(--text-3);
-  transition: rotate var(--t-fast) var(--ease);
-}
-.pnl-disc[open] > summary > svg:first-child {
-  rotate: 90deg;
-}
-.pnl-disc-body {
-  padding: var(--sp-2) var(--sp-5) var(--sp-5);
-}
-
-/* ---- 数値の重み付け ------------------------------------------------------
-   ★飽和・軸外・負値は「気づかせる」ための数字。既定色のままだと 21% が
-     0.1% と同じ濃さで並んで、目が滑る。 */
-.pnl-sev-warn { color: var(--warn); }
-.pnl-sev-err {
-  color: var(--err);
-  font-weight: var(--fw-semi);
-}
-
-/* ---- 表を入れる枠 --------------------------------------------------------
-   ★ここを縦横のスクロール容器にする。overflow-x だけを auto にすると
-     overflow-y も auto に計算され、thead の sticky が「絶対に縦スクロール
-     しない箱」に張り付いて効かなくなる（見出しが流れて消える）。
-   ★高さは max-height（62vh など）で決めない。.tabbody（shell.css）も
-     スクロールするので、画面の高さ次第で「スクロールの中のスクロール」になる。
-     親（.statspanel）を flex の縦並びにして、残りの高さをここに渡す。 */
-.pnl-scroll {
-  flex: 1 1 auto;
-  min-height: 120px;
-  overflow: auto;
-}
+/* 文字の1行目と揃える（行の中心より少し上） */
+.pnl-card-icon { flex: none; margin-top: 1px; color: var(--warn); }
+.pnl-card-body { flex: 1 1 auto; min-width: 0; }
+.pnl-card-body > strong { display: block; color: var(--warn); font-weight: var(--fw-semi); }
+.pnl-card > button { flex: none; }
 
 /* =============================================================================
-   ChannelPanel — チャネル表（.chpanel .chtable）
+   ChannelPanel — 1行に1チャネル
    ========================================================================== */
-
-/* ---- 表示名 / 編集先の列（.panel-actions.labelbar）----------------------
-   ★この列は「下の表の編集欄が何を書き換えるか」を決めるスイッチ。
-     一段沈めた面に置いて、上の操作列（自動提案）と役割を分ける。 */
-.chpanel .panel-actions.labelbar {
-  gap: var(--sp-3) var(--sp-5);
-  background: var(--surface-2);
-}
-
-/* ★table-layout:fixed + colgroup で列幅を決める。340px では内容依存の
-   自動幅だと、名前が長いチャネル（PerCP-Cy5.5-A）が来た行だけ右の列が
-   潰れて桁が揃わなくなる。 */
-.chpanel .chtable {
-  table-layout: fixed;
-}
-/* 1列目（チャネル名）だけを伸縮させ、数値列は固定する。
-   ★合計 196px。残り（340px - スクロールバー - 196px）が名前の幅になる。
-     これ以上数値列を増やすと PerCP-Cy5.5-A が読めなくなる。 */
-.chpanel .chtable col:nth-child(2) { width: 66px; }
-.chpanel .chtable col:nth-child(3) { width: 78px; }
-.chpanel .chtable col:nth-child(4) { width: 52px; }
-.chpanel .chtable th {
-  vertical-align: bottom;
-}
-.chpanel .chtable td {
-  /* 名前の欄は2段（色素名 + ターゲット欄）。数値を1段目に揃える。 */
-  vertical-align: top;
-}
-/* 変換の列は文字（badge）。.chtable の既定（等幅・右揃え）は数値列のためのもの。 */
-.chpanel .chtable td:nth-child(2) {
-  font-family: var(--font-sans);
-  text-align: left;
-}
-
-/* ---- 種別の見出し行（散乱 / 蛍光 / Time）---------------------------------
-   ★行を並べ替えてはいけない（FCS の $Pn 順は実験者の頭の中の順序）。
-     順序は保ったまま、種別が切り替わる位置に見出しを差し込んで塊にする。 */
-.chpanel .chtable tr.ch-grp > td {
-  padding: var(--sp-5) var(--sp-3) var(--sp-2);
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-1);
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-semi);
-  letter-spacing: var(--ls-caps);
-  text-transform: uppercase;
-}
-.chpanel .chtable tr.ch-grp:first-child > td {
-  padding-top: var(--sp-3);
-}
-/* 見出し行は行ではないので、hover の強調（base.css）を打ち消す。 */
-.chpanel .chtable tbody tr.ch-grp:hover {
-  background: transparent;
-}
-
-/* ---- 色素名（$PnN）------------------------------------------------------- */
-.ch-name {
+.ch-bar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  min-width: 0;
-}
-/* 色素名は軸に載せるリンク（button.linklike）。静止時は「ラベル」の色で
-   読ませ、触れたときだけリンクの色になる。19 行が全部青いと数字が沈む。 */
-.chpanel button.linklike.ch-dye {
-  flex: 0 1 auto;
-  min-width: 0;
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  font-weight: var(--fw-semi);
-  overflow: hidden;
-}
-.chpanel button.linklike.ch-dye > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.chpanel button.linklike.ch-dye:hover:not(:disabled) {
-  color: var(--accent);
-}
-/* $PnN は FCS 由来の一次キー。編集できないことを鍵で示す（文字を足さない）。 */
-.ch-lock {
-  display: inline-flex;
-  flex: none;
-  color: var(--text-3);
-  cursor: default;
-}
-
-/* ---- ターゲット名の編集欄 ------------------------------------------------
-   ★19行すべてが枠付きの入力欄だと、画面が「入力フォーム」に見えて
-     肝心の数字が読めない。触るまでは文字だけ、触ると欄になる。 */
-.chpanel input.ch-target {
-  width: 100%;
-  height: var(--control-h-sm);
-  margin-top: var(--sp-1);
-  /* 色素名の文字の左端と揃える（枠が出たときだけ内側に余白が見える）。 */
-  margin-left: calc(-1 * var(--sp-2));
-  padding: 0 var(--sp-2);
-  border-color: transparent;
-  border-radius: var(--r-xs);
-  background: transparent;
-  color: var(--text-2);
-  font-family: var(--font-sans);
-  font-size: var(--fs-xs);
-  text-align: left;
-}
-.chpanel input.ch-target:hover:not(:disabled) {
-  border-color: var(--line);
-  background: var(--surface-2);
-  color: var(--text);
-}
-.chpanel input.ch-target:focus {
-  border-color: var(--accent);
-  background: var(--surface-1);
-  color: var(--text);
-}
-.chpanel input.ch-target::placeholder {
-  color: var(--text-3);
-}
-/* 「共通」を編集しているのに、このサンプルだけ別名が乗っている行の注記。
-   base.css の .stain（淡い2行目）に、切り詰めだけを足す。 */
-.chpanel .chtable .stain {
-  margin-top: var(--sp-1);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* ---- 変換 / W -----------------------------------------------------------
-   ★340px に「変換」と「W」を別の列で置くと、名前の列が 100px を切って
-     PerCP-Cy5.5-A が読めなくなる。同じ話（どの変換で・どの W か）なので
-     1つのセルに積む。 */
-.ch-scale {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--sp-1);
-}
-.ch-w {
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-}
-
-/* ---- 軸外 / 負値 --------------------------------------------------------- */
-.ch-off {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: var(--sp-1);
-  /* 既定は控えめ。深刻度があれば下の2クラス指定が currentColor ごと塗り替える。 */
-  color: var(--text-2);
-}
-/* ★.pnl-sev-* は .ch-off と同じ詳細度（クラス1つ）なので、後に書いた
-   .ch-off の既定色に負ける。2クラスで指定して勝たせる。 */
-.ch-off.pnl-sev-warn { color: var(--warn); }
-.ch-off.pnl-sev-err {
-  color: var(--err);
-  font-weight: var(--fw-semi);
-}
-.ch-off-n {
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-}
-/* 割合は数字なので等幅（.badge の既定は文字用の字詰め）。 */
-.ch-off > .badge {
-  font-family: var(--font-mono);
-  letter-spacing: 0;
-}
-/* 目で拾うための帯。2px なので行の高さを増やさない。 */
-.ch-meter {
-  width: 100%;
-  height: 2px;
-  border-radius: var(--r-full);
-  background: var(--line);
-  overflow: hidden;
-}
-.ch-meter > i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: currentColor;
-}
-/* ★52px の列に "18.10%" を入れる。.chtable の 11px だと右端が切れる（実測）。 */
-.ch-neg {
-  color: var(--text-2);
-  font-size: var(--fs-2xs);
-}
-/* 0（何も外れていない / 負値なし）は退かせる。「—」（未測定）とは区別する。 */
-.ch-zero {
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
-}
-
-/* =============================================================================
-   GateTree — ゲート階層（.gtree .gt-*）
-   ========================================================================== */
-
-/* ---- 作図ツール ---------------------------------------------------------- */
-.gt-tools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-}
-/* 択一のツール列だけは伸ばして、押せる幅を揃える。 */
-.gt-tools > button {
-  flex: 1 1 auto;
-}
-.gtree .pnl-sec .hint {
-  margin-top: var(--sp-4);
-}
-/* 開閉の三角。★rotate は個別プロパティで回す（transform だと base.css の
-   押し込み translate と合成が衝突する）。 */
-.gt-caret {
-  transition: rotate var(--t-fast) var(--ease);
-}
-.gt-caret.open {
-  rotate: 90deg;
-}
-
-.gt-rows {
+  padding: var(--sp-3) var(--sp-4);
   background: var(--surface-1);
 }
-
-/* ---- 行 -----------------------------------------------------------------
-   ★position:relative は、ホバーで出す操作ボタンを行の右端に重ねるため。
-     ボタンの場所を常に確保すると、340px では件数か %parent が押し出される。
-   ★行の面は必ず **不透明**。.gt-actions が背景を inherit で受け継ぐので、
-     半透明の面だとボタンの下だけ二度塗りされて濃い矩形が浮く。 */
-.gt-row {
+.ch-find {
   position: relative;
+  flex: 1;
   display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
-  border-bottom: 1px solid var(--line-faint);
-  background: var(--surface-1);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background var(--t-fast) var(--ease);
 }
-.gt-row:hover {
-  background: var(--surface-hover);
-}
-/* 選択中。左の帯 + 面の持ち上げ。1px の枠で囲むと行が窮屈になる。 */
-.gt-row.sel {
-  background: var(--surface-active);
-}
-/* 表示中（プロットに出ている母集団）。★「太字 = 表示中 / 帯 = 選択中」は
-   このパネルが前から持っている取り決めなので変えない。見落とし対策に
-   色見本へ輪を足して、太字1つに頼らないようにする。 */
-.gt-row.shown {
-  font-weight: var(--fw-semi);
-}
-.gt-row.shown .gt-swatch {
-  box-shadow: var(--ring-accent);
-}
-/* applies_to にこのサンプルが入っていない = 0% ではなく「未適用」。 */
-.gt-row.na {
-  color: var(--text-3);
-}
-/* 親の付け替え先。緑は「ここに落ちる」の意味で使う。 */
-.gt-row.drop {
-  background: var(--ok-surface);
-}
-/* 選択中の左の帯と、付け替え先の下線。
-   ★影（inset box-shadow）で描かない。影の値は tokens.css だけが持つ約束で、
-     ここで組み立てるとテーマ側から管理できない。疑似要素の「面」で描けば、
-     色だけをトークンから取れる（.gt-row は position:relative）。 */
-.gt-row.sel::before,
-.gt-row.drop::after {
-  content: "";
+.ch-find > svg {
   position: absolute;
+  left: var(--sp-4);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-3);
   pointer-events: none;
 }
-.gt-row.sel::before {
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 2px;
-  background: var(--accent);
-}
-.gt-row.drop::after {
-  right: 0;
-  bottom: -1px;
-  left: 0;
-  height: 2px;
-  background: var(--ok);
-}
-
-/* ---- 階層のガイド -------------------------------------------------------
-   ★padding-left を depth 倍するだけでは、深い木で「どれが誰の子か」が
-     分からない。深さ1つにつき縦線を1本引く。
-   ★刻み（--gt-step）はツイスティの幅と同じにする。線は「行の gap +
-     刻みの半分」の位置に引くと、ちょうど親のツイスティの中心を通る。
-     刻みとツイスティの幅がずれると、線が矢印の脇を素通りして見える。 */
-.gtree {
-  --gt-step: 12px;
-}
-.gt-indent {
-  display: flex;
-  flex: none;
-  align-self: stretch;
-}
-.gt-rail {
-  position: relative;
-  flex: none;
-  width: var(--gt-step);
-}
-.gt-rail::before {
-  content: "";
-  position: absolute;
-  /* 行の上下の余白と下罫線の分だけはみ出させて、行をまたいで線を繋ぐ。 */
-  top: calc(-1 * var(--sp-2));
-  bottom: calc(-1 * var(--sp-2) - 1px);
-  left: calc(var(--sp-2) + var(--gt-step) / 2);
-  border-left: 1px solid var(--line);
-}
-/* 一番外側はルート直下の字下げ。線は親を持つ段からで足りる。 */
-.gt-rail:first-child::before {
-  display: none;
-}
-.gt-twist {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: var(--gt-step);
-  height: 14px;
-  color: var(--text-3);
-}
-.gt-twist > svg {
-  transition: rotate var(--t-fast) var(--ease);
-}
-.gt-twist.open > svg {
-  rotate: 90deg;
-}
-.gt-twist:hover {
-  color: var(--text);
-}
-
-/* ---- 色見本 -------------------------------------------------------------
-   ★色はゲートの同一性そのもの（プロットの輪郭と対応する）。文字より先に
-     目に入る位置に置く。枠は暗い面でも境界が見えるように --line-strong。 */
-.gt-swatch {
-  flex: none;
-  width: 10px;
-  height: 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-xs);
-}
-.gt-name {
-  flex: 1 1 auto;
-  min-width: 32px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.gt-name > input {
+.ch-find > input {
   width: 100%;
   height: var(--control-h-sm);
-  padding: 0 var(--sp-2);
+  padding-left: var(--sp-8);
   font-size: var(--fs-sm);
 }
 
-/* ---- 件数と割合 ---------------------------------------------------------
-   ★等幅 + 右揃え + 固定幅。ここが桁で揺れると木の比較ができない。 */
-.gt-n,
-.gt-pct {
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  text-align: right;
+.ch-row {
+  display: grid;
+  grid-template-columns: min(var(--ch-det), 48%) minmax(0, 1fr) 3rem 2.625rem;
+  align-items: center;
+  column-gap: var(--sp-3);
+  height: 1.625rem;
+  padding: 0 var(--sp-4) 0 var(--sp-5);
 }
-.gt-n {
-  min-width: 52px;
-  color: var(--text);
-}
-/* ★幅は "100.00%" が収まる最小値。11px の等幅で 46.2px あるので、
-   46px にすると隣の列と字が接する（実測）。 */
-.gt-pct {
-  width: 48px;
-  color: var(--text-2);
-}
-/* %total は %parent より一段弱く、一段小さく。並べたときに主従が分かり、
-   浮いた幅を名前に回せる。 */
-.gt-pct.total {
-  width: 44px;
+.ch-row:not(.ch-head):hover,
+.ch-row:not(.ch-head):focus-within { background: var(--surface-hover); }
+.ch-head {
+  height: 1.25rem;
   color: var(--text-3);
   font-size: var(--fs-2xs);
 }
-.gt-row.na .gt-n,
-.gt-row.na .gt-pct {
-  color: var(--text-3);
-}
+.ch-head > span { overflow: hidden; white-space: nowrap; }
+.ch-head > :nth-child(2) { padding-left: var(--sp-3); }
+.ch-head > .r { text-align: right; }
 
-/* ---- 行の操作（ホバーで出す）-------------------------------------------
-   ★%total の上に重ねる。件数と %parent（走り読みで見る2つ）は隠さない。
-   ★背景は inherit。行の状態（通常 / ホバー / 選択）で色が変わっても
-     ボタンの下だけ色が違う、という事故が起きない。 */
-.gt-actions {
-  position: absolute;
-  top: 0;
-  right: var(--sp-2);
-  bottom: 0;
+/* まとまりの見出し。押すと畳む。 */
+.ch-sec {
   display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  padding-left: var(--sp-3);
-  background-color: inherit;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--t-fast) var(--ease);
-}
-.gt-row:hover .gt-actions,
-.gt-row:focus-within .gt-actions {
-  opacity: 1;
-  pointer-events: auto;
-}
-/* ★base.css の .danger は border-color を戻すので、ホバー群の中で1つだけ
-   枠が浮く。危険色はホバーしたときだけ出す。 */
-.gt-del:hover:not(:disabled) {
-  background: var(--err-bg);
-  color: var(--err);
-}
-
-/* ---- ブール演算ゲートの組み立て ----------------------------------------- */
-.gt-boolbody {
-  margin-top: var(--sp-4);
-}
-.gt-boolpick {
-  max-height: 148px;
-  overflow: auto;
-  margin-top: var(--sp-3);
-  padding: var(--sp-2);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-}
-/* ★.chk（base.css）と display を争わせないよう、2クラスで指定する。 */
-.gt-boolpick .gt-boolrow {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-1) var(--sp-2);
-  border-radius: var(--r-xs);
-}
-.gt-boolpick .gt-boolrow:hover {
-  background: var(--surface-hover);
-}
-.gt-boolpick .gt-boolrow > span {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* ---- 選択中のゲートの詳細 ----------------------------------------------- */
-.gt-detail {
-  padding: var(--sp-5);
-  border-top: 1px solid var(--line);
-  /* 木より手前の面。線で仕切るより「別の台に載っている」と伝わる。 */
-  background: var(--surface-2);
-  box-shadow: var(--ring);
-}
-.gt-detail-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  margin-bottom: var(--sp-4);
-}
-.gt-detail-row:last-child {
-  margin-bottom: 0;
-}
-/* ラベルの幅を揃える。揃っていないだけで手作り感が出る。 */
-.gt-detail-row > .eyebrow {
-  flex: none;
-  width: 40px;
-}
-.gt-detail-row > input[type="text"],
-.gt-detail-row > select {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: var(--control-h-sm);
-  font-size: var(--fs-xs);
-}
-.gt-detail-row > .truncate {
-  flex: 1 1 auto;
-  font-size: var(--fs-xs);
-}
-/* comp_key の食い違い（引いたとき / 現在）。 */
-.gt-warnline {
-  color: var(--warn);
-}
-.gt-swatches {
-  display: flex;
-  flex-wrap: wrap;
+  justify-content: flex-start;
   gap: var(--sp-2);
-}
-/* ★寸法を明示する。base.css の button は高さ固定・中央寄せなので、
-   中身を持たないボタンを色見本に使うと既定の 26px 幅に引き伸ばされる。 */
-.gt-swatches > button {
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border-color: var(--line-strong);
-  border-radius: var(--r-xs);
+  width: 100%;
+  height: 1.5rem;
+  padding: 0 var(--sp-4) 0 var(--sp-3);
+  border: 0;
+  border-top: 1px solid var(--line-faint);
+  border-radius: 0;
+  background: none;
   box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
 }
-/* 選んだ色。枠を太らせると色そのものが縮んで見えるので、外側に輪を出す。 */
-.gt-swatches > button[aria-pressed="true"] {
-  box-shadow: var(--focus);
+.ch-sec:disabled { opacity: 1; cursor: default; }
+.ch-sec > svg { color: var(--text-3); }
+.ch-sec > .n { margin-left: auto; color: var(--text-3); }
+
+.ch-det {
+  display: flex;
+  min-width: 0;
+  white-space: pre;
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+.ch-row > input {
+  width: 100%;
+  height: 1.25rem;
+  padding: 0 var(--sp-3);
+  border-color: transparent;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+}
+.ch-row > input::placeholder { color: var(--text-3); }
+.ch-row > input:hover { border-color: var(--line-strong); }
+.ch-row > input:focus { border-color: var(--accent); background: var(--surface-1); }
+/* このサンプルだけの名前が勝っている（いま編集している共通の名前は出ていない） */
+.ch-row > input.hid { color: var(--text-3); text-decoration: line-through; }
+.ch-scale {
+  height: 1.25rem;
+  padding: 0 var(--sp-2);
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+.ch-scale[aria-expanded="true"] { background: var(--accent-bg); color: var(--accent); }
+/* 既定から変えてある軸 */
+.ch-scale.changed { color: var(--accent); font-weight: var(--fw-semi); }
+
+/* 行の右端: ふだんは軸の外の割合、行に乗ると X・Y 軸に出すボタン */
+.ch-end {
+  position: relative;
+  height: 1.25rem;
+  text-align: right;
+  line-height: 1.25rem;
+}
+.ch-off {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.ch-off.over { color: var(--warn); }
+.ch-tos {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  opacity: 0;
+}
+.ch-to {
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  font-size: var(--fs-2xs);
+}
+.ch-row:hover .ch-tos { opacity: 1; }
+.ch-row:hover .ch-off { visibility: hidden; }
+/* 済んだ計算（UMAP・FlowSOM） */
+.ch-run {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 1.375rem;
+  padding: 0 var(--sp-4) 0 var(--sp-5);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+.ch-run > svg { flex: none; }
+.ch-run > span { flex: 1; }
+.ch-none {
+  padding: var(--sp-7);
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  text-align: center;
 }
 
-/* =============================================================================
-   StatsTable — 母集団統計（.statspanel .chtable）
-   ========================================================================== */
-
-/* ★.tabbody は flex:1 / min-height:0 / overflow:auto なので、height:100% の
-   連鎖が確定する。表の枠（.pnl-scroll）だけが伸び縮みし、上の操作部は
-   自分の高さのまま。表の上が長いとき（サンプルとチャネルを両方開いた等）は
-   .pnl-scroll が min-height で止まり、残りは .tabbody ごとスクロールする。 */
-.statspanel {
+/* ---- 軸の変換の小窓（components/ScaleEditor.tsx）-------------------------- */
+.scale-ed {
+  position: fixed;
   display: flex;
   flex-direction: column;
-  height: 100%;
-}
-.statspanel > :not(.pnl-scroll) {
-  flex: none;
-}
-
-/* ---- 選択チップ（チャネル）---------------------------------------------
-   ★19本を縦1列のチェックボックスで並べると、それだけで画面1枚分になる。
-     押せる札を折り返して敷き、溢れたら箱の中でスクロールさせる。 */
-.st-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-  max-height: 136px;
-  overflow: auto;
-  padding: var(--sp-1);
-}
-.st-chips > button {
-  height: var(--control-h-sm);
-  padding: 0 var(--sp-4);
-  border-radius: var(--r-full);
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-medium);
-  /* ★途中で切らない。"CD4 (APC-A)" が "CD4 (AP" になると別の抗体に読める。
-     溢れたら .st-chips 側がスクロールする。 */
-}
-
-/* ---- 選択チェック（サンプル）-------------------------------------------
-   ★チューブ名は長い（Tube_001_001 など）のでチップにすると1行1枚になる。
-     ここは2列のチェック格子にする。 */
-.st-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
-  gap: var(--sp-1) var(--sp-4);
-}
-.st-grid > label {
-  min-width: 0;
-}
-.st-grid > label > span:not(.badge) {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.st-dup {
-  color: var(--text-3);
-  text-decoration: line-through;
-}
-.st-quick {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  margin-bottom: var(--sp-3);
-}
-
-/* 表示の切替は選択肢の文言が長い（「母集団×チャネル比較（1指標）」）。
-   124px で切ると「母集団×チャネル（」になって意味が消えるので、幅は内容に任せる。 */
-.statspanel .pnl-field > select {
-  max-width: none;
-}
-
-/* ---- 表の上の読み取り（行数・サンプル数・comp_key）--------------------- */
-.st-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-5);
-}
-
-/* ---- 表の状態 -----------------------------------------------------------
-   ★取り直しのたびに表を空にしない（選択を続けて押すと画面が点滅する）。
-     内容は残したまま、わずかに沈めて「まだ古い値」と伝える。 */
-.st-table-wrap {
-  transition: opacity var(--t-base) var(--ease);
-}
-.st-table-wrap[aria-busy="true"] {
-  opacity: 0.55;
-}
-.statspanel .chtable {
-  /* ★14列を 340px に押し込めない。min-width で内容分の幅を確保し、
-     横スクロールで読む（base の width:100% だけだと列が潰れて読めない）。 */
-  min-width: max-content;
-}
-.statspanel .chtable th,
-.statspanel .chtable td {
-  /* 罫線を引かない代わりに、列の間を少し広げて数字の塊を分ける。 */
-  padding-left: var(--sp-4);
-  padding-right: var(--sp-4);
-}
-/* サンプル・母集団・チャネルは文字の列。.chtable の既定（等幅・右揃え）は
-   数値列のためのもの。 */
-.statspanel .chtable td.st-txt {
-  font-family: var(--font-sans);
-  text-align: left;
-}
-.statspanel .chtable td.st-name {
-  /* サンプル名・母集団名は表の中で唯一の「見出し」。数字より前に出す。 */
-  color: var(--text);
-  font-weight: var(--fw-medium);
-}
-/* 母集団の値（count / %parent / %total）の繰り返し。 */
-.statspanel .chtable td.st-rep {
-  color: var(--text-3);
-}
-/* 同じサンプル・同じ母集団の続き行。空欄が続くと表が壊れて見えるので、
-   繰り返しを消す代わりに罫線を消して「続き」だと分かるようにする。 */
-.statspanel .chtable tr.st-cont > td:first-child,
-.statspanel .chtable tr.st-cont > td:nth-child(2) {
-  border-bottom-color: transparent;
-}
-
-/* ---- 脚注 ---------------------------------------------------------------
-   ★gMFI* の定義は消してはいけない情報だが、常時4行の壁にする必要はない。 */
-.st-notes > summary {
-  display: flex;
-  align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-4) var(--sp-5);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  cursor: pointer;
-  list-style: none;
+  width: 19rem;
+  padding: var(--sp-4);
 }
-.st-notes > summary::-webkit-details-marker {
-  display: none;
-}
-.st-notes > summary > svg {
-  color: var(--text-3);
-  transition: rotate var(--t-fast) var(--ease);
-}
-.st-notes[open] > summary > svg {
-  rotate: 90deg;
-}
-.st-notes-body {
-  padding: 0 var(--sp-5) var(--sp-6);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  line-height: var(--lh-normal);
-}
-.st-notes-body b {
-  color: var(--text);
-  font-family: var(--font-mono);
+.scale-ed-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-4);
+  font-size: var(--fs-sm);
   font-weight: var(--fw-semi);
 }
+.scale-ed-head > .note {
+  flex: none;
+  max-width: 50%;
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-normal);
+}
+.scale-ed-plot { display: block; }
+.scale-ed-plot > path { fill: var(--accent); opacity: 0.55; }
+.scale-ed-plot line { stroke: var(--line-strong); }
+.scale-ed-plot text { fill: var(--text-3); font-size: 0.625rem; }
+.scale-ed > .btn-group { display: flex; }
+.scale-ed > .btn-group > button { flex: 1; }
+.scale-ed-row {
+  display: grid;
+  grid-template-columns: 4.25rem 1fr 4.625rem;
+  align-items: center;
+  gap: var(--sp-4);
+  height: 1.375rem;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+.scale-ed-row > input[type="text"] {
+  width: 100%;
+  height: var(--control-h-sm);
+  text-align: right;
+  font-size: var(--fs-xs);
+}
+.scale-ed-row > input[type="range"] { width: 100%; accent-color: var(--accent); }
+.scale-ed-foot { display: flex; justify-content: flex-end; }

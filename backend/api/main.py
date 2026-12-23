@@ -1,58 +1,58 @@
-"""FastAPI アプリ本体（§5）。
+"""FastAPI アプリ本体。
 
-- 127.0.0.1:8777 で待ち受ける **localhost 専用**。認証なし・CORS はローカルのみ。
+- 127.0.0.1:8777 で待ち受ける **localhost 専用**。認証なし。よそのページからの
+  要求は api/guard.py が断る（同じ場所から配った画面だけが使える）。
 - エラーは握りつぶさず、`{"code","message",...}` の形で原因が分かるように返す。
-- 静的配信（frontend/dist）は存在するときだけマウントする。
+- 組み立てた画面（``FACS_WEB_DIST``、無ければ frontend/dist）があれば一緒に配る。
 
-起動: `backend/run.sh`（= uvicorn api.main:app --host 127.0.0.1 --port 8777）
+起動: `start.sh`（= uvicorn api.main:app --host 127.0.0.1 --port 8777）
 """
 
 from __future__ import annotations
 
 import os
 import traceback
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import bdimport, comp, deps, export, gates, plot, qc, session, stats
-from . import export_page, fs, history, transform, workspace
+from core.version import NAME, VERSION
+
+from . import analysis, autogate, bdimport, comp, deps, export, gates, plot, session, stats
+from . import fs, groups, history, images, transform, workspace
+from .autosaver import get_autosaver
+from .guard import LocalGuard
 
 HOST = "127.0.0.1"
 PORT = 8777
 
-ALLOWED_ORIGINS = [
-    "http://127.0.0.1:5173", "http://localhost:5173",   # vite dev
-    "http://127.0.0.1:8777", "http://localhost:8777",
-    "http://127.0.0.1:3000", "http://localhost:3000",
-]
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    saver = get_autosaver()
+    saver.start()
+    try:
+        yield
+    finally:
+        saver.stop()                     # 書いていない分を書き切ってから終わる
+
 
 app = FastAPI(
-    title="cytocanvas",
-    version="0.1.0",
-    description=("BD FACSLyric の FCS を読み、補正・ゲート・統計・描画を行う"
-                 "ローカル専用 API（ARCHITECTURE.md §5 の実装）"),
+    title=NAME,
+    version=VERSION,
+    description="フローサイトメトリーの FCS を読み、補正・ゲート・統計・描画を行う"
+                "ローカル専用 API（の実装）",
+    lifespan=lifespan,
 )
 
-# localhost 専用。ワイルドカードは使わない。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    # ★vite dev（別オリジン）からも JS で読めるようにする。書き出しがどの配色で
-    #   焼かれたかを画面側で照合できないと、色の食い違いに気づけない。
-    expose_headers=["Content-Disposition", "X-Rows", "X-Events", "X-Comp-Key",
-                    "X-Comp-Applied", "X-Bins", "X-Outliers-Suppressed",
-                    "X-Colormap", "X-Colormap-Reverse", "X-Plot-Background"],
-)
+# ★CORS は開けない。画面はこのサーバ自身か、vite の中継（/api を同じ場所として
+#   見せる）から使うので、別の場所のページに応答を読ませる必要が無い。
+app.add_middleware(LocalGuard)
 
 
 # ---------------------------------------------------------------------------
@@ -95,19 +95,19 @@ async def unhandled(request: Request, exc: Exception) -> JSONResponse:
 app.include_router(session.router)
 app.include_router(session.channels_router)  # /api/channels/labels（ターゲット名）
 app.include_router(plot.router)
-app.include_router(plot.colormaps_router)   # /api/colormaps（配色一覧）
-app.include_router(plot.layout_router)      # /api/layout/*（gating strategy 図）
 app.include_router(gates.router)
+app.include_router(autogate.router)         # /api/auto/*（細胞の集まり方から形を決める）
+app.include_router(analysis.router)         # /api/analysis/*（UMAP・FlowSOM）
 app.include_router(stats.router)
 app.include_router(comp.router)
+app.include_router(groups.router)            # /api/groups（グループと、その補正）
 app.include_router(transform.router)
 app.include_router(workspace.router)
 app.include_router(bdimport.router)
 app.include_router(export.router)
-app.include_router(export_page.router)
-app.include_router(qc.router)
 app.include_router(history.router)          # /api/history/*（undo/redo）
 app.include_router(fs.router)               # /api/fs/*（場所のプルダウン）
+app.include_router(images.router)           # /api/images/*（S8 / A8 の細胞画像）
 
 
 @app.get("/api/health")
@@ -116,38 +116,40 @@ def health() -> dict[str, Any]:
     state = deps.get_state()
     return deps.jsonable({
         "ok": True,
-        "name": "cytocanvas",
-        "version": app.version,
-        "host": f"{HOST}:{PORT}",
+        "name": NAME,
+        "version": VERSION,
+        "boot_id": get_autosaver().boot_id,
+        # start.sh が「動いているのは今の版か」を見分けるための印
+        "build": os.environ.get("FACS_BUILD") or None,
         "n_samples": len(store.list()),
         "n_gates": len(state.gates),
         "comp_key": store.comp_key,
     })
 
 
-@app.get("/api/endpoints")
-def endpoints() -> dict[str, Any]:
-    """実装済みエンドポイントの一覧（動作確認用）。"""
-    rows = []
-    for r in app.routes:
-        path = getattr(r, "path", None)
-        methods = getattr(r, "methods", None)
-        if path and methods and path.startswith("/api"):
-            for m in sorted(methods - {"HEAD", "OPTIONS"}):
-                rows.append({"method": m, "path": path,
-                             "name": getattr(r, "name", None)})
-    rows.sort(key=lambda x: (x["path"], x["method"]))
-    return {"count": len(rows), "endpoints": rows}
+# ---------------------------------------------------------------------------
+# 組み立てた画面の配信（あるときだけ）
+# ---------------------------------------------------------------------------
+class Web(StaticFiles):
+    """画面のファイル。``index.html`` は毎回確かめさせる。
+
+    ★更新した後も古い画面が出続けるのを防ぐ。ほかのファイルは名前に中身の印が
+      入っている（vite の assets/index-<hash>.js）ので、溜めておいてよい。
+    """
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        res = await super().get_response(path, scope)
+        hashed = path.startswith("assets/")
+        res.headers["Cache-Control"] = \
+            "public, max-age=31536000, immutable" if hashed else "no-cache"
+        return res
 
 
-# ---------------------------------------------------------------------------
-# 静的配信（frontend/dist があるときだけ）
-# ---------------------------------------------------------------------------
-_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                     "..", "frontend", "dist")
-_DIST = os.path.abspath(_DIST)
-if os.path.isdir(_DIST) and os.path.isfile(os.path.join(_DIST, "index.html")):
-    app.mount("/", StaticFiles(directory=_DIST, html=True), name="static")
+_DIST = os.environ.get("FACS_WEB_DIST") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "frontend", "dist")
+if os.path.isfile(os.path.join(_DIST, "index.html")):
+    app.mount("/", Web(directory=_DIST, html=True), name="static")
 
 
 def main() -> None:                          # pragma: no cover

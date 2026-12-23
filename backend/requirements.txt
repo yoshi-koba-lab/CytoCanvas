@@ -1,14 +1,11 @@
-# CytoCanvas backend（ARCHITECTURE §10）
-# ★依存は最小限に保つ。cytoflow(GPLv2感染) / CytoPy(NOASSERTION・アーカイブ済) は入れない（罠 R11）。
-fastapi>=0.110
-uvicorn>=0.27
-numpy>=1.26,<2
-scipy>=1.11
-pydantic>=2.6
-pillow>=10.0
-
-# --- dev（差分テストのオラクル・テスト実行）---------------------------------
-# flowio は FCS パーサの差分テスト用にだけ使う（本体パーサは core/fcs.py。§2-G）
-# pytest>=8.0
-# flowio>=1.4
-# httpx>=0.27
+# CytoCanvas の処理部分が使う部品（Python 3.12 以降）。
+# この組み合わせで全テストを通してある。上げるときは一緒に上げて、通し直す。
+# ★GPL の解析ライブラリ（cytoflow など）は入れない。公開版は MIT で配っている。
+fastapi==0.168.4
+starlette==1.11.2
+uvicorn==0.58.0
+numpy==2.5.5
+scipy==1.18.1
+pydantic==2.14.4
+pillow==13.0.0
+fonttools==4.69.1

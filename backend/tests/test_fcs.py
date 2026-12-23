@@ -1,6 +1,6 @@
-"""§7 段階0 — `core/fcs.py` / `core/store.py`。
+"""`core/fcs.py` / `core/store.py`。
 
-固定する事実（ARCHITECTURE.md §1.1 / §1.2 / §1.3 / §8.1）
+固定する事実
   * 全17ファイルが FCS3.1 / $PAR=19 / $TOT=10000 / $DATATYPE=F
   * DATA 長 = 19x10000x4 = 760000 バイト、$PnR = 262144（262143 ではない）
   * NaN / Inf は0個
@@ -18,17 +18,18 @@ import pytest
 
 from conftest import (DATA_BYTES, FLUOR_LABELS, N_EVENTS, N_FCS_TOTAL, N_PAR,
                       PNR, REFERENCE_DIR, SATURATION, TUBE_001_DATA_MD5)
+from _fcsbuild import build_fcs
 from core import fcs
 
 pytestmark = [pytest.mark.stage0]
 
 
 # ---------------------------------------------------------------------------
-# §1.1 フォーマットの事実
+# フォーマットの事実
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_all_17_files_share_one_format(all_fcs_sources):
-    """全17ファイルが FCS3.1 / 19ch / 10000イベント / float32 LE（§1.1）。"""
+    """全17ファイルが FCS3.1 / 19ch / 10000イベント / float32 LE。"""
     assert len(all_fcs_sources) == N_FCS_TOTAL, "ディスク9 + ZIP内8 = 17本のはず"
     for label, buf in all_fcs_sources:
         ds = fcs.parse_fcs(buf)
@@ -37,14 +38,14 @@ def test_all_17_files_share_one_format(all_fcs_sources):
         assert ds.tot == N_EVENTS, label
         assert ds.datatype == "F", label
         assert ds.data.shape == (N_EVENTS, N_PAR), label
-        # §8.1 P3: オフセットは終端バイトを含む。end - begin + 1 がバイト長
+        # オフセットは終端バイトを含む。end - begin + 1 がバイト長
         assert ds.raw_data_bytes == DATA_BYTES, label
         assert ds.nextdata == 0, f"{label}: 単一データセットのはず"
 
 
 @pytest.mark.realdata
 def test_pnr_is_262144_and_saturation_is_262143(all_ds):
-    """★§2-F の裁定。T=262143 にすると飽和イベントがちょうど 1.0 に乗る。"""
+    """★T=262143 にすると飽和イベントがちょうど 1.0 に乗る。"""
     for i in range(1, N_PAR + 1):
         assert float(fcs.keyword(all_ds.text, f"$P{i}R")) == PNR
     assert SATURATION == PNR - 1
@@ -53,7 +54,7 @@ def test_pnr_is_262144_and_saturation_is_262143(all_ds):
 
 @pytest.mark.realdata
 def test_pne_is_linear_on_all_channels(all_ds, data_dir):
-    """§1.1: 19ch 全て $PnE=(0,0) = リニア保存。
+    """19ch 全て $PnE=(0,0) = リニア保存。
 
     ★apply_log の有無で結果が完全一致することまで確認する（実測済みの事実）。
     """
@@ -66,7 +67,7 @@ def test_pne_is_linear_on_all_channels(all_ds, data_dir):
 
 @pytest.mark.realdata
 def test_no_nan_or_inf_in_any_file(all_fcs_sources):
-    """§1.1。ここが崩れるとゲートも統計も静かに壊れる。"""
+    """ここが崩れるとゲートも統計も静かに壊れる。"""
     for label, buf in all_fcs_sources:
         ds = fcs.parse_fcs(buf)
         assert np.isfinite(ds.data).all(), f"{label} に非有限値がある"
@@ -74,7 +75,7 @@ def test_no_nan_or_inf_in_any_file(all_fcs_sources):
 
 @pytest.mark.realdata
 def test_header_offsets_are_valid_on_real_data(all_ds):
-    """§1.1: data_begin は 5948〜6060。$BEGINDATA フォールバックは発動しない。"""
+    """data_begin は 5948〜6060。$BEGINDATA フォールバックは発動しない。"""
     assert all_ds.offsets["data_offset_source"] == "HEADER"
     begin, end = all_ds.offsets["data"]
     assert 5000 < begin < 7000
@@ -82,11 +83,11 @@ def test_header_offsets_are_valid_on_real_data(all_ds):
 
 
 # ---------------------------------------------------------------------------
-# §1.2 チャネル構成
+# チャネル構成
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_channels_are_classified_by_name(all_channels):
-    """scatter 6 / 蛍光12 / Time 1。蛍光は $SPILLOVER のラベル順（§1.2）。"""
+    """scatter 6 / 蛍光12 / Time 1。蛍光は $SPILLOVER のラベル順。"""
     scatter = [c.name for c in all_channels if c.is_scatter]
     fluor = [c.name for c in all_channels if c.is_fluor]
     time = [c.name for c in all_channels if c.is_time]
@@ -99,11 +100,9 @@ def test_channels_are_classified_by_name(all_channels):
 
 @pytest.mark.realdata
 def test_scatter_column_order_differs_from_doc(all_ds):
-    """★§8.1 P6 の実証。
+    """★散乱光の並びは FSC-A/FSC-W/FSC-H/SSC-A/SSC-W/SSC-H（W と H が、よくある順と逆）。
 
-    設計書 §1.2 は FSC-A/FSC-H/FSC-W/SSC-A/SSC-H/SSC-W と書いているが、
-    実データの $PnN 順は FSC-A/FSC-W/FSC-H/SSC-A/SSC-W/SSC-H で W と H が
-    入れ替わっている。列インデックスをハードコードすると静かに壊れる。
+    列インデックスをハードコードすると静かに壊れる。
     """
     order = list(all_ds.channel_names[:6])
     assert order == ["FSC-A", "FSC-W", "FSC-H", "SSC-A", "SSC-W", "SSC-H"]
@@ -112,7 +111,7 @@ def test_scatter_column_order_differs_from_doc(all_ds):
 
 @pytest.mark.realdata
 def test_spillover_is_split_on_commas_only(all_ds):
-    """§8.1 P1: ラベル `Alexa 488-A` が空白を含む。空白で割ると壊れる。"""
+    """ラベル `Alexa 488-A` が空白を含む。空白で割ると壊れる。"""
     labels, S = all_ds.spillover()
     assert labels == FLUOR_LABELS
     assert S.shape == (12, 12)
@@ -122,7 +121,7 @@ def test_spillover_is_split_on_commas_only(all_ds):
 
 @pytest.mark.realdata
 def test_time_channel_is_monotonic(all_ds, all_channels):
-    """§1.2: $TIMESTEP=0.01、All.fcs は 0〜1599 が単調非減少（取得16.0秒）。"""
+    """$TIMESTEP=0.01、All.fcs は 0〜1599 が単調非減少（取得16.0秒）。"""
     t = all_ds.data[:, [c.index for c in all_channels if c.is_time][0]]
     assert np.all(np.diff(t) >= 0)
     assert t.min() == pytest.approx(0.0)
@@ -131,11 +130,11 @@ def test_time_channel_is_monotonic(all_ds, all_channels):
 
 
 # ---------------------------------------------------------------------------
-# §8.1 P5: BD の非標準キーワード
+# BD の非標準キーワード
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_keyword_resolves_with_and_without_dollar(all_ds):
-    """§8.1 P5: BD の `TUBE NAME` / `GUID` は `$` が付かない。"""
+    """BD の `TUBE NAME` / `GUID` は `$` が付かない。"""
     assert fcs.keyword(all_ds.text, "TUBE NAME") == "All"
     assert fcs.keyword(all_ds.text, "$TUBE NAME") == "All"
     assert fcs.keyword(all_ds.text, "$TOT") == fcs.keyword(all_ds.text, "TOT")
@@ -144,17 +143,17 @@ def test_keyword_resolves_with_and_without_dollar(all_ds):
 
 @pytest.mark.realdata
 def test_acquisition_metadata_matches_record(all_ds):
-    """§1.8 の取得条件。★PERFORMANCE QC STATUS = Fail は QC パネルの最上段。"""
+    """取得条件。★PERFORMANCE QC STATUS = Fail は QC パネルの最上段。"""
     assert fcs.keyword(all_ds.text, "$CYT") == "BD FACSLyric"
     assert fcs.keyword(all_ds.text, "PERFORMANCE QC STATUS") == "Fail"
 
 
 # ---------------------------------------------------------------------------
-# ★§8.1 P8/P9: 二重エクスポート（Tube_001 問題）
+# ★二重エクスポート（Tube_001 問題）
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_tube_001_data_segments_are_byte_identical(data_dir):
-    """★§7 の完了判定。オフセットは違うが DATA セグメントは完全一致。"""
+    """★完了判定。オフセットは違うが DATA セグメントは完全一致。"""
     raw = {}
     for name in ("Tube_001.fcs", "Tube_001_001.fcs"):
         with open(data_dir / name, "rb") as f:
@@ -168,7 +167,7 @@ def test_tube_001_data_segments_are_byte_identical(data_dir):
     ds1, seg1 = raw["Tube_001.fcs"]
     ds2, seg2 = raw["Tube_001_001.fcs"]
 
-    # オフセットは4バイトずれている（§8.1 P9: これはデータ差ではない）
+    # オフセットは4バイトずれている（これはデータ差ではない）
     assert ds1.offsets["data"] != ds2.offsets["data"]
 
     # ★生バイトが一致
@@ -177,14 +176,14 @@ def test_tube_001_data_segments_are_byte_identical(data_dir):
     assert ds1.data_md5 == ds2.data_md5 == TUBE_001_DATA_MD5
     # デコード後も完全一致
     assert np.array_equal(ds1.data, ds2.data)
-    # 同一 GUID / 同一 $BTIM（§1.3）
+    # 同一 GUID / 同一 $BTIM
     assert fcs.keyword(ds1.text, "GUID") == fcs.keyword(ds2.text, "GUID")
     assert fcs.keyword(ds1.text, "$BTIM") == fcs.keyword(ds2.text, "$BTIM")
 
 
 @pytest.mark.realdata
 def test_eventstore_flags_duplicate_export(data_dir):
-    """§8.1 P8: 統計の母数から外す印（duplicate_of）が立つ。"""
+    """統計の母数から外す印（duplicate_of）が立つ。"""
     from core.store import EventStore
 
     st = EventStore()
@@ -200,7 +199,7 @@ def test_eventstore_flags_duplicate_export(data_dir):
 
 @pytest.mark.realdata
 def test_zip_fcs_match_disk_fcs_by_data_md5(all_fcs_sources):
-    """§1.3 / §8.1 P7: ZIP内はファイル名が GUID なので md5 で突き合わせる。"""
+    """ZIP内はファイル名が GUID なので md5 で突き合わせる。"""
     disk: dict[str, str] = {}
     zipped: dict[str, str] = {}
     for label, buf in all_fcs_sources:
@@ -211,16 +210,16 @@ def test_zip_fcs_match_disk_fcs_by_data_md5(all_fcs_sources):
     assert len(set(disk.values())) == 8
     assert len(zipped) == 8
     assert set(zipped.values()) == set(disk.values()), \
-        "ZIP内8本の DATA はディスク側と完全一致するはず（§1.3）"
+        "ZIP内8本の DATA はディスク側と完全一致するはず"
 
 
 # ---------------------------------------------------------------------------
-# ★オラクル差分テスト: flowio 1.4.0（§2-G）
+# ★オラクル差分テスト: flowio 1.4.0
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 @pytest.mark.oracle
 def test_flowio_bit_identical_on_all_17_files(all_fcs_sources):
-    """★§2-G の裁定。`ref_fcs.py` を本体、flowio を CI のオラクルにする。
+    """★`ref_fcs.py` を本体、flowio を CI のオラクルにする。
 
     flowio が無い環境では自動スキップ（dev 依存）。
     """
@@ -242,7 +241,7 @@ def test_flowio_bit_identical_on_all_17_files(all_fcs_sources):
 @pytest.mark.realdata
 @pytest.mark.oracle
 def test_flowio_text_keywords_match(all_ds, data_dir):
-    """§1.1: TEXT 203キー差分0。"""
+    """TEXT 203キー差分0。"""
     flowio = pytest.importorskip("flowio")
     fd = flowio.FlowData(str(data_dir / "All.fcs"))
     ours = {k.lstrip("$").upper(): v for k, v in all_ds.text_primary.items()}
@@ -254,10 +253,10 @@ def test_flowio_text_keywords_match(all_ds, data_dir):
 
 
 # ---------------------------------------------------------------------------
-# 罠の回帰（合成データ。実データ不要）
+# 過去の不具合の再発防止（合成データ。実データ不要）
 # ---------------------------------------------------------------------------
 def test_double_delimiter_is_a_literal_character():
-    """§8.1 P2: 区切り文字の2連続はリテラル1文字。素朴な split で値が壊れる。"""
+    """区切り文字の2連続はリテラル1文字。素朴な split で値が壊れる。"""
     seg = b"/$P1N/FSC//A/$TOT/10/"       # `FSC/A` の `/` はリテラル
     text = fcs._split_text(seg)
     assert text["$P1N"] == "FSC/A"
@@ -265,7 +264,7 @@ def test_double_delimiter_is_a_literal_character():
 
 
 def test_zero_padded_numeric_keywords_need_int():
-    """§8.1 P4: `$TOT` は '000000010000' の形で来る。文字列比較すると壊れる。"""
+    """`$TOT` は '000000010000' の形で来る。文字列比較すると壊れる。"""
     text = fcs._split_text(b"/$TOT/000000010000/$PAR/00019/")
     assert text["$TOT"] != "10000"          # 文字列としては一致しない
     assert int(text["$TOT"]) == 10000       # int() を通せば一致する
@@ -273,7 +272,7 @@ def test_zero_padded_numeric_keywords_need_int():
 
 
 def test_spillover_labels_may_contain_spaces():
-    """§8.1 P1 の回帰（合成データ版）。"""
+    """回帰（合成データ版）。"""
     raw = "3,Alexa 488-A,PE-A,V500-C-A,1,0.5,0,0,1,0,0,0,1"
     labels, S = fcs._parse_spillover(raw)
     assert labels == ["Alexa 488-A", "PE-A", "V500-C-A"]
@@ -285,7 +284,7 @@ def test_synthetic_fcs_roundtrip():
     """パーサ本体の自己健全性（実データ非依存）。"""
     rng = np.random.default_rng(0)
     arr = rng.uniform(-100, 262143, size=(500, 4)).astype(np.float32)
-    buf = fcs._build_fcs("FCS3.1", "F", "1,2,3,4", arr)
+    buf = build_fcs("FCS3.1", "F", "1,2,3,4", arr)
     ds = fcs.parse_fcs(buf)
     assert ds.data.shape == (500, 4)
     assert np.array_equal(ds.data.astype(np.float32), arr)
@@ -294,13 +293,13 @@ def test_synthetic_fcs_roundtrip():
 def _chain(*arrays: np.ndarray) -> bytes:
     """``$NEXTDATA`` で数珠つなぎにした合成 FCS を作る。
 
-    ``_build_fcs`` は ``$NEXTDATA`` を「そのデータセット自身の長さ」= 標準どおりの
+    ``build_fcs`` は ``$NEXTDATA`` を「そのデータセット自身の長さ」= 標準どおりの
     **相対**オフセットで書く。後ろから包んでいくのはそのため。
     """
     buf = b""
     for arr in reversed(arrays):
-        buf = fcs._build_fcs("FCS3.1", "F", "1,2,3,4", arr,
-                             nextdata_payload=buf or None)
+        buf = build_fcs("FCS3.1", "F", "1,2,3,4", arr,
+                        nextdata_payload=buf or None)
     return buf
 
 
@@ -333,9 +332,9 @@ def test_nextdata_written_as_absolute_is_tolerated():
     arrays = [(rng.random((n, 6)) * 1000).astype(np.float32).astype(np.float64)
               for n in (50, 30, 17)]
     buf = _chain(*arrays)
-    len3 = len(fcs._build_fcs("FCS3.1", "F", "1,2,3,4", arrays[2]))
-    len2 = len(fcs._build_fcs("FCS3.1", "F", "1,2,3,4", arrays[1],
-                              nextdata_payload=b"x" * len3)) - len3
+    len3 = len(build_fcs("FCS3.1", "F", "1,2,3,4", arrays[2]))
+    len2 = len(build_fcs("FCS3.1", "F", "1,2,3,4", arrays[1],
+                         nextdata_payload=b"x" * len3)) - len3
     len1 = len(buf) - len2 - len3
 
     # 2本目の $NEXTDATA を同じ幅のゼロ詰めで絶対オフセットに書き換える
@@ -370,26 +369,12 @@ def test_broken_nextdata_ends_the_chain_without_raising():
     assert np.allclose(dss[0].data, a, atol=1e-3)
 
 
-def test_ported_parser_selftest_passes(capsys):
-    """移植先 `core/fcs.py` の自己テスト19項目（§4.1「パース本体は無変更」）。
-
-    ★例外は `$NEXTDATA` の解釈だけ（移植元は絶対オフセットとして読んでいた）。
-      項目10 がその回帰。
-
-    `_selftest()` は失敗時に AssertionError を投げるだけで戻り値を持たないので、
-    「19項目通過」の出力まで確認する。
-    """
-    fcs._selftest()
-    out = capsys.readouterr().out
-    assert "19 checks passed" in out, out
-
-
 @pytest.mark.realdata
 @pytest.mark.oracle
 def test_port_matches_reference_implementation(all_fcs_sources):
     """★移植の同一性: `core/fcs.py` と `reference/ref_fcs.py` が17ファイルで一致。
 
-    パース本体を無変更で移植したという §4.1 の契約を機械的に固定する。
+    パース本体を無変更で移植したことを機械的に固定する。
     ★`$NEXTDATA` の連鎖だけは意図的に移植元と違う（あちらは絶対オフセットとして
       読むので3本目から壊れる）。17ファイルは全て `$NEXTDATA=0` なのでここでは
       差が出ない。ref_fcs.py に合わせて戻さないこと。

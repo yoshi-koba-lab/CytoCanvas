@@ -1,4 +1,4 @@
-"""§7 段階4 — `core/workspace.py`（保存形式 §6）。
+"""`core/workspace.py`（保存形式）。
 
 ★完了判定: **保存 → 再読込で完全復元**。
 
@@ -16,7 +16,7 @@ import json
 import numpy as np
 import pytest
 
-from core import workspace
+from core import workspace, wscheck
 
 pytestmark = [pytest.mark.stage4]
 
@@ -26,7 +26,7 @@ pytestmark = [pytest.mark.stage4]
 # ---------------------------------------------------------------------------
 @pytest.fixture
 def sample_doc(S_recommended, fluor_names, p1_p2_gates) -> dict:
-    """§6 の全セクションを埋めた現実的な文書。"""
+    """全セクションを埋めた現実的な文書。"""
     doc = workspace.new_document("sample experiment")
     doc["samples"] = [
         {"id": "s1", "path": "/Volumes/DATA/experiment_001/All.fcs",
@@ -120,7 +120,7 @@ def test_save_does_not_mutate_the_document(sample_doc, tmp_path):
 
 @pytest.mark.realdata
 def test_resaving_produces_identical_bytes(sample_doc, tmp_path):
-    """キー順が安定していて git 差分が読める（§6 の意図）。"""
+    """キー順が安定していて git 差分が読める（の意図）。"""
     a, b = tmp_path / "a.json", tmp_path / "b.json"
     workspace.save(sample_doc, str(a))
     workspace.save(workspace.load(str(a)), str(b))
@@ -177,7 +177,7 @@ def test_gates_reapply_to_45_83_after_roundtrip(sample_doc, tmp_path, store,
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_valid_document_passes_validation(sample_doc):
-    assert workspace.validate(sample_doc) == []
+    assert wscheck.validate(sample_doc) == []
 
 
 def test_validation_catches_broken_references():
@@ -185,7 +185,7 @@ def test_validation_catches_broken_references():
     doc["gates"] = [{"id": "g1", "parent": "missing", "name": "x",
                      "type": "rect", "channels": ["FSC-A", "SSC-A"],
                      "vertices": [[0, 0], [1, 1]], "space": "analysis"}]
-    errs = workspace.validate(doc)
+    errs = wscheck.validate(doc)
     assert errs, "存在しない親を参照しているのに通ってしまった"
     assert any("missing" in e for e in errs)
 
@@ -212,20 +212,20 @@ def test_legacy_plot_dangling_refs_are_lint_not_errors():
     """
     doc = _legacy_plots_doc()
     doc["gates"] = []                       # 参照先のゲートを消した状態
-    assert workspace.validate(doc) == [], workspace.validate(doc)
-    assert any("g1" in n for n in workspace.lint(doc)), workspace.lint(doc)
+    assert wscheck.validate(doc) == [], wscheck.validate(doc)
+    assert any("g1" in n for n in wscheck.lint(doc)), wscheck.lint(doc)
 
     # サンプル参照の切れも同じ扱い。★1本も開いていないときは既存 tiles と同じく
     #   注意も出さない（全部が参照切れになって意味を成さないため）ので、
     #   別のサンプルが開いている状態で見る。
     doc2 = _legacy_plots_doc()
     doc2["samples"] = [{"id": "s2", "path": "/nonexistent/b.fcs", "role": "sample"}]
-    assert workspace.validate(doc2) == [], workspace.validate(doc2)
-    assert any("s1" in n for n in workspace.lint(doc2)), workspace.lint(doc2)
+    assert wscheck.validate(doc2) == [], wscheck.validate(doc2)
+    assert any("s1" in n for n in wscheck.lint(doc2)), wscheck.lint(doc2)
 
     doc3 = _legacy_plots_doc()
     doc3["samples"] = []                    # 1本も開いていなくても保存はできる
-    assert workspace.validate(doc3) == [], workspace.validate(doc3)
+    assert wscheck.validate(doc3) == [], wscheck.validate(doc3)
 
 
 def test_legacy_plot_structural_errors_are_still_errors():
@@ -237,7 +237,7 @@ def test_legacy_plot_structural_errors_are_still_errors():
                            ({"rect": [0, 0, 1]}, "rect")):
         doc = _legacy_plots_doc()
         doc["layouts"][0]["plots"][0].update(broken)
-        errs = workspace.validate(doc)
+        errs = wscheck.validate(doc)
         assert any(needle in e for e in errs), (broken, errs)
 
 
@@ -270,7 +270,7 @@ def test_validation_catches_gate_cycles():
          "channels": ["x", "y"], "vertices": [[0, 0], [1, 1]],
          "space": "analysis"},
     ]
-    assert workspace.validate(doc), "循環参照を検出できていない"
+    assert wscheck.validate(doc), "循環参照を検出できていない"
 
 
 def test_future_version_is_rejected_on_load(tmp_path):
@@ -314,7 +314,7 @@ def test_nan_and_inf_are_rejected(tmp_path):
 
 
 def test_event_data_is_never_stored(tmp_path):
-    """§6: イベントデータは絶対に入れない（参照 + sha256 のみ）。"""
+    """イベントデータは絶対に入れない（参照 + sha256 のみ）。"""
     doc = workspace.new_document()
     doc["samples"] = [{"id": "s1", "path": "/x/All.fcs", "sha256": "e" * 64,
                        "n_events": 10000}]
@@ -327,7 +327,7 @@ def test_event_data_is_never_stored(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# §7 段階4: 単染色6本に同じゲート木が乗る
+# 単染色6本に同じゲート木が乗る
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_same_gate_tree_applies_to_all_single_stains(data_dir, p1_p2_gates):
@@ -373,6 +373,6 @@ def test_lint_flags_missing_notes_and_comp_key(sample_doc):
     doc["compensation"]["notes"] = ""
     for g in doc["gates"]:
         g["comp_key"] = None
-    msgs = workspace.lint(doc)
+    msgs = wscheck.lint(doc)
     assert msgs
-    assert workspace.validate(doc) == [], "lint の指摘は validate のエラーではない"
+    assert wscheck.validate(doc) == [], "lint の指摘は validate のエラーではない"

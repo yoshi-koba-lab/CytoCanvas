@@ -1,5 +1,5 @@
 {
- "_comment": "生成物。手で編集しない。frontend/src/render/colormap.ts と backend/core/binning.py の両方がこれを読み、同一の色を出す。",
+ "_comment": "生成物。手で編集しない。frontend/src/render/colormap.ts が読む。",
  "_generated_from": "matplotlib 3.9.2",
  "_format": "lut = base64(256*3 uint8 RGB)",
  "_n": 256,

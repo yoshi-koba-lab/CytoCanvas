@@ -1,25 +1,26 @@
-"""共有フィクスチャ（ARCHITECTURE.md §7 の受入テスト基盤）。
+"""共有フィクスチャ（の受入テスト基盤）。
 
 方針
 ----
-* 実データ（``/Volumes/DATA/experiment_001``）は **読むだけ**。書き込み・削除・
-  移動を一切しない。テストが作るファイルは pytest の ``tmp_path`` 配下のみ。
+* 実データ（``FACS_DATA_DIR``、既定は ``~/facs-test-data``）は
+  **読むだけ**。書き込み・削除・移動を一切しない。テストが作るファイルは
+  pytest の ``tmp_path`` 配下のみ。
 * 実データが無い環境では ``@pytest.mark.realdata`` が付いたテストを丸ごと
   スキップする（``pytest_collection_modifyitems`` で自動付与）。
-* **アプリの保存状態（``~/.cytocanvas``）にも触らない**。「最近使った場所」
-  はディスクに残るので、``FACS_STATE_DIR`` を tmp へ逃がしておかないと、
+  ★スキップしたことは、始めと終わりに本数つきで表示する（黙って飛ばすと、
+    160本以上が一度も走っていないことに気づけない。実際に一度気づけなかった）。
+* **アプリの保存状態（core/appdirs.py の置き場所）にも触らない**。「最近使った
+  場所」と自動保存はディスクに残るので、``FACS_STATE_DIR`` を tmp へ逃がさないと、
   API を叩くテスト（session / workspace）が実ユーザの履歴を tmp パスで
   上書きしてしまう（実際に一度やった）。
 * FCS のパースと ``.Experiment`` の読み取りは session スコープでキャッシュする
   （17ファイル × 各テストで再パースすると遅い）。
-* 期待値は全て「実測済みの既知の正解」。マジックナンバーには必ず出典
-  （ARCHITECTURE.md の節番号）をコメントで添える。
+* 期待値は全て「実測済みの既知の正解」。何の値かを必ずコメントで添える。
 """
 
 from __future__ import annotations
 
 import glob
-import io
 import json
 import os
 import zipfile
@@ -38,7 +39,7 @@ import pytest
 # ---------------------------------------------------------------------------
 @pytest.fixture(autouse=True, scope="session")
 def _isolate_app_state(tmp_path_factory) -> Any:
-    """``~/.cytocanvas`` を tmp へ逃がす。
+    """アプリの保存状態を tmp へ逃がす。
 
     ★autouse かつ session スコープ。fs.remember() は /api/session/open や
       /api/workspace/save の中から呼ばれるので、fs のテストだけを直したのでは
@@ -56,14 +57,15 @@ def _isolate_app_state(tmp_path_factory) -> Any:
 
 
 #: 実データ置き場。★読み取り専用。環境変数で差し替え可能にしておく。
-DATA_DIR = Path(os.environ.get("FACS_DATA_DIR", "/Volumes/DATA/experiment_001"))
+DATA_DIR = Path(os.environ.get("FACS_DATA_DIR")
+                or os.path.expanduser("~/facs-test-data"))
 
 #: リポジトリ内の検証済み資産（reference/）
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REFERENCE_DIR = PROJECT_ROOT / "reference"
 MATRIX_DIR = REFERENCE_DIR / "matrices"
 
-#: 実データが揃っているか（§1.1: ディスク9ファイル + .Experiment）
+#: 実データが揃っているか（ディスク9ファイル + .Experiment）
 DISK_FCS_NAMES = [
     "All.fcs",
     "CD4APC.fcs",
@@ -83,23 +85,23 @@ HAS_EXPERIMENT = HAS_DATA and (DATA_DIR / EXPERIMENT_NAME).is_file()
 SKIP_REASON = f"実データが無い（{DATA_DIR}）。FACS_DATA_DIR で場所を指定できる"
 
 # ---------------------------------------------------------------------------
-# 既知の正解（§1・§7。テスト側で使い回す定数）
+# 既知の正解（テスト側で使い回す定数）
 # ---------------------------------------------------------------------------
-N_EVENTS = 10_000                 # §1.1 $TOT
-N_PAR = 19                        # §1.1 $PAR
-PNR = 262144.0                    # §1.1 / §2-F  ★262143 ではない
+N_EVENTS = 10_000                 # $TOT
+N_PAR = 19                        # $PAR
+PNR = 262144.0                    # ★262143 ではない
 SATURATION = 262143.0             # = $PnR - 1
-DATA_BYTES = 19 * 10_000 * 4      # §1.1 760000 バイト
+DATA_BYTES = 19 * 10_000 * 4      # 760000 バイト
 N_FCS_TOTAL = 17                  # ディスク9 + ZIP内8
 
-#: §1.2 蛍光12ch。$SPILLOVER のラベル順と完全一致
+#: 蛍光12ch。$SPILLOVER のラベル順と完全一致
 FLUOR_LABELS = [
     "Alexa 488-A", "PE-A", "PerCP-Cy5.5-A", "PE-Cy7-A",
     "APC-A", "APC-R700-A", "APC-Cy7-A", "V450-A",
     "V500-C-A", "BV605-A", "BV711-A", "BV786-A",
 ]
 
-#: §1.3 単染色対照 → その色素の主検出器
+#: 単染色対照 → その色素の主検出器
 CONTROL_PRIMARY = {
     "CD19A488": "Alexa 488-A",
     "CD45PerCP-Cy5_5": "PerCP-Cy5.5-A",
@@ -108,12 +110,12 @@ CONTROL_PRIMARY = {
     "CD3APCFire750": "APC-Cy7-A",   # ★APC-R700 ではない（分離スコア1873）
 }
 UNSTAINED_NAME = "Tube_001"
-DIM_CONTROL_NAME = "CD8PE-Cy7"    # §1.3 未染色比 4.5 で使用不可
+DIM_CONTROL_NAME = "CD8PE-Cy7"    # 未染色比 4.5 で使用不可
 
-#: §1.1 Tube_001 / Tube_001_001 の DATA セグメント MD5（二重エクスポート）
+#: Tube_001 / Tube_001_001 の DATA セグメント MD5（二重エクスポート）
 TUBE_001_DATA_MD5 = "a337edbb157401787f3a2d13fe4b840c"
 
-#: §1.9 .Experiment の生きたモデル領域の終端
+#: .Experiment の生きたモデル領域の終端
 MODEL_REGION_END = 0x24897
 
 
@@ -140,6 +142,20 @@ def pytest_collection_modifyitems(config: pytest.Config,
         item.add_marker(requires_data)
         if item.get_closest_marker("stage5") is not None:
             item.add_marker(requires_experiment)
+
+
+def pytest_report_header(config: pytest.Config) -> str:
+    return (f"実データ: {DATA_DIR}" if HAS_DATA
+            else f"★実データが無い（{DATA_DIR}）。realdata のテストは走らない")
+
+
+def pytest_terminal_summary(terminalreporter: Any) -> None:
+    """実データのテストを飛ばしたら、最後に本数を大きく出す。"""
+    n = sum(1 for r in terminalreporter.stats.get("skipped", [])
+            if SKIP_REASON in str(getattr(r, "longrepr", "")))
+    if n:
+        terminalreporter.section("実データのテストは走っていない", yellow=True)
+        terminalreporter.line(f"{n} 本を飛ばした。{SKIP_REASON}")
 
 
 # ---------------------------------------------------------------------------
@@ -190,13 +206,13 @@ def all_ds(parse_fcs_cached):
 
 @pytest.fixture(scope="session")
 def all_channels(all_ds):
-    from core import fcs
-    return fcs.classify_channels(all_ds)
+    from core.channels import classify_channels
+    return classify_channels(all_ds)
 
 
 @pytest.fixture(scope="session")
 def fluor_idx(all_channels) -> list[int]:
-    """蛍光12chの列インデックス。★名前から解決する（§8.1 P6）。"""
+    """蛍光12chの列インデックス。★名前から解決する。"""
     return [c.index for c in all_channels if c.is_fluor]
 
 
@@ -215,13 +231,13 @@ def _load_matrix(name: str) -> np.ndarray:
 
 @pytest.fixture(scope="session")
 def S_file() -> np.ndarray:
-    """FCS 同梱の $SPILLOVER（§1.5。Alexa 488 行が恒等という欠陥あり）。"""
+    """FCS 同梱の $SPILLOVER（Alexa 488 行が恒等という欠陥あり）。"""
     return _load_matrix("S_file.npy")
 
 
 @pytest.fixture(scope="session")
 def S_recommended() -> np.ndarray:
-    """★採用行列（§1.6。S_file にエントリ単位で実測13個を上書きしたもの）。"""
+    """★採用行列（S_file にエントリ単位で実測13個を上書きしたもの）。"""
     return _load_matrix("S_recommended.npy")
 
 
@@ -230,7 +246,7 @@ def trusted_pairs(S_file: np.ndarray, S_recommended: np.ndarray
                   ) -> list[tuple[str, str]]:
     """★信頼13エントリ = S_file と S_recommended が違う非対角エントリ。
 
-    §1.6 表② の残差（生 1.3546 → file 0.2756 → recommended 0.0664）は
+    残差（生 1.3546 → file 0.2756 → recommended 0.0664）は
     この13エントリ × 対照5本 = 19ペアで測ったもの。
     """
     pairs: list[tuple[str, str]] = []
@@ -243,10 +259,9 @@ def trusted_pairs(S_file: np.ndarray, S_recommended: np.ndarray
 
 # --- 対照サンプル -----------------------------------------------------------
 def _cols_by_name(ds, names: list[str]) -> list[int]:
-    """★列インデックスをハードコードしない（§8.1 P6）。$PnN で引く。
+    """★列インデックスをハードコードしない。$PnN で引く。
 
-    §1.2 の記載（FSC-A/FSC-H/FSC-W/…）と実データの $PnN 順
-    （FSC-A/FSC-W/FSC-H/…）は W と H が入れ替わっているので、
+    面積・高さ・幅の並びは装置で違う（この実データは FSC-A/FSC-W/FSC-H/…）ので、
     位置で取ると静かに間違う。
     """
     order = list(ds.channel_names)
@@ -306,7 +321,7 @@ def reference_gates_json() -> dict[str, Any]:
 
 @pytest.fixture(scope="session")
 def p1_p2_gates(reference_gates_json) -> list[dict[str, Any]]:
-    """P1/P2 をワークスペースJSON §6 の gates[] 形式にしたもの。"""
+    """P1/P2 をワークスペースJSON gates[] 形式にしたもの。"""
     src = reference_gates_json["gates"]
     by_name = {g["name"]: g for g in src}
     out = []
@@ -365,7 +380,9 @@ def api_client():
 
     deps.get_store().clear()
     deps.get_state().reset()
-    with fastapi_testclient.TestClient(app) as client:
+    # ★base_url は画面と同じ名前にする。api/guard.py は、このコンピュータを指す
+    #   名前以外の Host を断る（既定の "testserver" も断られる）。
+    with fastapi_testclient.TestClient(app, base_url="http://127.0.0.1:8777") as client:
         yield client
     deps.get_store().clear()
     deps.get_state().reset()

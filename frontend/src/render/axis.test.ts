@@ -1,22 +1,10 @@
 /**
- * 軸の目盛り（render/axis.ts）の単体テスト（`npx vitest run`）。
- *
- * ★このファイルの一番大事な役目は
- *   **画面の軸とサーバ書き出しの軸が一致し続けること**の固定。
- *   対になるサーバ実装は backend/api/axis.py で、刻みの梯子・目標本数・
- *   major/minor のラベル方針は shared/axis-ticks.json / shared/page-layout.json 1本から読む。
- *
- *   実際に一度ズレていた: フロントの梯子だけ 2.5 を欠いていて、
- *   display span 131072 の軸が画面では [0, 50K, 100K]、
- *   /api/export/png と /api/export/page では [0, 25K, 50K, 75K, 100K, 125K]。
- *   さらにフロントは目標本数を画素長（round(px/90)）から作っていたので、
- *   **プロットの大きさを変えると目盛りの数が変わる**（サーバは常に target=6）。
- *   下の「大きさを変えても同じ」がその再発を止める。
+ * 軸の目盛り（render/axis.ts）。画面と書き出した図は大きさが違うので、
+ * **図の大きさを変えても目盛りが変わらない**ことを確かめる。
  */
 import { describe, expect, it } from "vitest";
 import { formatDecadeLabel, ticks } from "./axis.ts";
 import type { AxisSpec } from "./axis.ts";
-import RENDER_SPEC from "./spec.ts";
 
 const LINEAR: AxisSpec = { type: "linear", T: 262144 };
 const LOGICLE: AxisSpec = { type: "logicle", T: 262144, W: 0.5, M: 4.5, A: 0 };
@@ -27,26 +15,7 @@ const valuesOf = (span: number, px: number) =>
   ticks(LINEAR, 0, span, px).map((t) => t.value);
 
 // ---------------------------------------------------------------------------
-describe("刻みの出所は shared/axis-ticks.json / shared/page-layout.json（ハードコードに戻さない）", () => {
-  it("梯子に 2.5 が居る＝サーバの _nice_step と同じ", () => {
-    expect(RENDER_SPEC.axis_ticks.linear.steps).toEqual([1, 2, 2.5, 5, 10]);
-  });
-
-  it("目標本数は固定値（画素長から作らない）", () => {
-    expect(RENDER_SPEC.axis_ticks.linear.target).toBe(6);
-  });
-
-  it("2·10^k / 5·10^k は minor（ラベルを出さない）", () => {
-    expect(RENDER_SPEC.axis_ticks.decade.multipliers).toEqual([
-      { mult: 1, minor: false },
-      { mult: 2, minor: true },
-      { mult: 5, minor: true },
-    ]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-describe("線形軸の目盛り（サーバ backend/api/axis.py と同じ列）", () => {
+describe("線形軸の目盛り", () => {
   // ★2.5 を欠くとここが [0, 50K, 100K] に戻る（実際に戻っていた）
   it("span 131072 → 25000 刻み", () => {
     expect(labelsOf(131072, 225)).toEqual([
@@ -73,7 +42,7 @@ describe("線形軸の目盛り（サーバ backend/api/axis.py と同じ列）"
     ]);
   });
 
-  it("プロットの大きさを変えても同じ列（サーバは画素を知らない）", () => {
+  it("プロットの大きさを変えても同じ列", () => {
     // 225 = 320x300 タイルのプロット、254 = 320x316 タイル、508 = それを 2x で書き出し
     for (const span of [131072, 262144, 1000, 3000]) {
       const base = labelsOf(span, 225);
@@ -82,10 +51,10 @@ describe("線形軸の目盛り（サーバ backend/api/axis.py と同じ列）"
     }
   });
 
-  it("線形の目盛りは全部 major で、label_plain も同じ文字", () => {
+  it("線形の目盛りには、全部に数字が付く", () => {
     for (const t of ticks(LINEAR, 0, 131072, 254)) {
       expect(t.minor).toBe(false);
-      expect(t.label_plain).toBe(t.label);
+      expect(t.label).not.toBe("");
     }
   });
 
@@ -145,24 +114,19 @@ describe("logicle 軸の major / minor", () => {
       expect([2, 5]).toContain(Math.round(mantissa(t.value)));
       expect(t.minor).toBe(true);
       expect(t.label).toBe("");
-      expect(t.label_plain).toBe("");
     }
   });
 
-  it("10^k は major で、上付きラベルと ASCII ラベルの両方を持つ", () => {
+  it("10^k は major で、上付きのラベルを持つ", () => {
     const decades = outer.filter(isDecade);
     expect(decades.length).toBeGreaterThan(0);
     for (const t of decades) {
       expect(t.minor).toBe(false);
       expect(t.label).not.toBe("");
-      // ★PIL の既定フォントは上付きを描けない。サーバ PNG はこちらを使う
-      expect(t.label_plain).not.toBe("");
-      expect(t.label_plain).not.toMatch(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/);
     }
     const k5 = decades.find((t) => t.value === 100000);
     if (k5) {
       expect(k5.label).toBe("10⁵");
-      expect(k5.label_plain).toBe("100K");
     }
   });
 

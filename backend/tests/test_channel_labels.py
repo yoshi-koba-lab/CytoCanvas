@@ -22,7 +22,7 @@ import json
 import pytest
 
 from conftest import DISK_FCS_NAMES
-from core import workspace as core_ws
+from core import workspace as core_ws, wscheck
 from core.store import EventStore, format_channel_display, normalize_target
 
 CD45_ID = "CD45PerCP-Cy5_5"
@@ -148,7 +148,7 @@ def _doc_with_markers() -> dict:
 
 
 def test_workspace_accepts_channel_markers():
-    assert core_ws.validate(_doc_with_markers()) == []
+    assert wscheck.validate(_doc_with_markers()) == []
 
 
 def test_workspace_channel_markers_extracts_both_scopes():
@@ -163,7 +163,7 @@ def test_workspace_old_document_has_no_markers():
     doc["samples"] = [{"id": "s1", "path": "/x/a.fcs"}]
     doc["channels"] = [{"name": "APC-A", "marker": None, "display": None,
                         "range": None}]
-    assert core_ws.validate(doc) == []
+    assert wscheck.validate(doc) == []
     assert core_ws.channel_markers(doc) == ({}, {})
 
 
@@ -175,7 +175,7 @@ def test_workspace_old_document_has_no_markers():
 def test_workspace_rejects_broken_channel_markers(bad):
     doc = core_ws.new_document("bad")
     doc["samples"] = [{"id": "s1", "path": "/x/a.fcs", "channel_markers": bad}]
-    errors = core_ws.validate(doc)
+    errors = wscheck.validate(doc)
     assert any("channel_markers" in e for e in errors), errors
 
 
@@ -337,36 +337,6 @@ def test_stats_carries_display_names(labeled_session):
 
 
 @pytest.mark.realdata
-def test_stats_csv_header_uses_display_name(labeled_session):
-    """1サンプルなら曖昧さが無いので見出しがそのまま表示名になる。"""
-    r = _ok(labeled_session.post("/api/export/stats", json={
-        "sample_ids": [CD45_ID], "channels": [PERCP, "APC-A", "PE-A"],
-        "include_root": True, "comp_key": "raw"}))
-    head = next(csv.reader(io.StringIO(r.text)))
-    assert f"CD45 ({PERCP}):median" in head
-    assert "CD4 (APC-A):median" in head
-    assert "PE-A:median" in head        # ターゲット名なし = 今までどおり
-
-
-@pytest.mark.realdata
-def test_stats_csv_marks_ambiguous_channel(labeled_session):
-    """★サンプルで意味が違う検出器は見出しを $PnN のままにし target 列を足す。
-
-    1つの見出しに CD45 と CD11b の2つの意味を持たせない。
-    """
-    r = _ok(labeled_session.post("/api/export/stats", json={
-        "sample_ids": [CD45_ID, CD11B_ID], "channels": [PERCP, "APC-A"],
-        "include_root": True, "comp_key": "raw"}))
-    rows = list(csv.DictReader(io.StringIO(r.text)))
-    assert f"{PERCP}:median" in rows[0]
-    assert f"CD45 ({PERCP}):median" not in rows[0]
-    by_sample = {x["sample_id"]: x for x in rows}
-    assert by_sample[CD45_ID][f"{PERCP}:target"] == "CD45"
-    assert by_sample[CD11B_ID][f"{PERCP}:target"] == "CD11b"
-    assert "CD4 (APC-A):median" in rows[0]     # 一致している方は表示名になる
-
-
-@pytest.mark.realdata
 def test_event_csv_header_is_opt_in(labeled_session):
     """イベント CSV の見出しは既定で生の $PnN（下流のスクリプトを壊さない）。"""
     body = {"sample_id": CD45_ID, "channels": ["FSC-A", PERCP], "max_events": 3}
@@ -374,30 +344,6 @@ def test_event_csv_header_is_opt_in(labeled_session):
     assert next(csv.reader(io.StringIO(r.text))) == ["FSC-A", PERCP]
     r = _ok(labeled_session.post("/api/export/csv", json=dict(body, header="display")))
     assert next(csv.reader(io.StringIO(r.text))) == ["FSC-A", f"CD45 ({PERCP})"]
-
-
-@pytest.mark.realdata
-def test_export_png_bakes_display_names_into_axes(labeled_session):
-    """★書き出した PNG の軸ラベルは画面と同じ表示名（ターゲット名を焼く）。
-
-    PNG はピクセルなので文字列を直接読めない。同じプロットを
-    「ターゲット名あり」「ターゲット名なし」で焼き、**バイト列が変わること**で
-    軸ラベルが差し替わったことを見る（ターゲット名が無ければ $PnN のままなので、
-    以前の出力と一致する = 後方互換であることも同時に確認できる）。
-    """
-    body = {"sample_id": CD45_ID,
-            "x": {"channel": "APC-A"}, "y": {"channel": PERCP},
-            "width": 400, "height": 400, "bins": 128}
-
-    with_target = _ok(labeled_session.post("/api/export/png", json=body)).content
-    assert with_target[:8] == b"\x89PNG\r\n\x1a\n"
-
-    _ok(labeled_session.put("/api/channels/labels",
-                            json={"replace": True, "global": {}, "per_sample": {}}))
-    without = _ok(labeled_session.post("/api/export/png", json=body)).content
-    assert without[:8] == b"\x89PNG\r\n\x1a\n"
-    # 密度も配色も同じで軸ラベルだけが違うので、必ず別バイト列になる
-    assert with_target != without, "軸ラベルに表示名が焼かれていない"
 
 
 @pytest.mark.realdata

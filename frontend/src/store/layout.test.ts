@@ -4,36 +4,37 @@
  * ★ここが壊れると「保存して読み直すとレイアウトが復元される」が黙って壊れる。
  *   バックエンドの LayoutTile（backend/api/models.py）と形が一致していること。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  adoptLayouts,
+  buildFirstLayout,
+  currentLayout,
+  resetLayout,
+  useLayoutStore,
+} from "./layout.ts";
 import {
   DEFAULT_TILE_W,
   MAX_TILE_H,
   MAX_TILE_W,
   MIN_TILE_H,
   MIN_TILE_W,
-  ROOT_LABEL,
   clampTileW,
   emptyTile,
   flowOrder,
   layoutAutoArrange,
-  layoutServerRef,
   layoutTileWidth,
   layoutToTiles,
   placeFreeFrames,
-  pullLayoutFromServer,
-  pushLayoutToServer,
-  resetLayoutServerState,
   specToTile,
   tileToSpec,
-  tileTitle,
   tilesFromGateTree,
   tilesToLayout,
-  useLayoutStore,
-} from "./layout.ts";
-import type { Tile, TileFrame } from "./layout.ts";
-import { axisRangeAfterDrag } from "./display.ts";
+} from "../layout/tiles.ts";
+import type { Tile, TileFrame } from "../layout/tiles.ts";
+import { MODE_IDS } from "./display.ts";
+import { axisRangeAfterDrag } from "../lib/ranges.ts";
+import wscheckPy from "../../../backend/core/wscheck.py?raw";
 import { useHistoryStore } from "./history.ts";
-import { useUIStore } from "./ui.ts";
 import type { Gate, Layout, SampleMeta } from "../api/types.ts";
 
 const P1: Gate = {
@@ -94,8 +95,6 @@ describe("tilesFromGateTree", () => {
     const tiles = tilesFromGateTree([P1, P2, P3], SAMPLE);
     expect(tiles).toHaveLength(2);
     expect(tiles[1].overlayGateIds).toEqual(["g2", "g3"]);
-    expect(tiles[1].title).toContain("P2");
-    expect(tiles[1].title).toContain("P3");
   });
 
   it("区間ゲートはヒストグラムのタイルになる", () => {
@@ -123,11 +122,6 @@ describe("tilesFromGateTree", () => {
   it("サンプル未選択でも落ちない", () => {
     expect(tilesFromGateTree([P1, P2], null)).toHaveLength(1);
   });
-
-  it("ルート母集団の名前は日本語（全イベント）", () => {
-    const tiles = tilesFromGateTree([P1], SAMPLE);
-    expect(tiles[0].title).toContain(ROOT_LABEL);
-  });
 });
 
 describe("ワークスペース JSON との相互変換", () => {
@@ -138,7 +132,6 @@ describe("ワークスペース JSON との相互変換", () => {
       xChannel: "FSC-A",
       yChannel: "SSC-A",
       overlayGateIds: ["g1"],
-      title: "全イベント → P1",
     }),
     emptyTile({
       id: "b",
@@ -175,17 +168,13 @@ describe("ワークスペース JSON との相互変換", () => {
     });
   });
 
-  it("kind は core/workspace.py の LAYOUT_TILE_KINDS に載る値だけを使う", () => {
-    const known = new Set([
-      "density",
-      "density2d",
-      "dot2d",
-      "contour2d",
-      "hist",
-      "hist1d",
-      "histogram",
-    ]);
-    for (const t of tiles) expect(known.has(String(tileToSpec(t).kind))).toBe(true);
+  it("どの種類の図も、サーバの知っている名前で書き、読むと同じ種類に戻る", () => {
+    const known = wscheckPy.match(/LAYOUT_TILE_KINDS = \(([^)]*)\)/)![1]!.match(/\w+/g);
+    for (const mode of MODE_IDS) {
+      const spec = tileToSpec(emptyTile({ mode }));
+      expect(known).toContain(spec.kind);
+      expect(specToTile(spec).mode).toBe(mode);
+    }
   });
 
   it("旧形式（plots[] のみ）も読める", () => {
@@ -368,15 +357,6 @@ describe("自動整列 / 自由配置", () => {
   it("壊れた座標は「未設定」として読む（Number(null)=0 に化けない）", () => {
     const t = specToTile({ free_x: null, free_y: "", free_w: "x", free_h: true } as never);
     expect([t.freeX, t.freeY, t.freeW, t.freeH]).toEqual([null, null, null, null]);
-  });
-});
-
-describe("tileTitle", () => {
-  it("明示タイトルが最優先、無ければ母集団名", () => {
-    expect(tileTitle(emptyTile({ title: "見出し" }), [])).toBe("見出し");
-    expect(tileTitle(emptyTile({ gateId: null }), [])).toBe(ROOT_LABEL);
-    expect(tileTitle(emptyTile({ gateId: "g1" }), [P1])).toBe("P1");
-    expect(tileTitle(emptyTile({ gateId: "zz" }), [P1])).toBe("zz");
   });
 });
 
@@ -672,79 +652,12 @@ describe("setAutoArrange の記録", () => {
 });
 
 // ---------------------------------------------------------------------------
-// ★サーバへの記憶（POST /api/layout/save）と復元（GET /api/layout/list）
-//
-//   ここが無いとワークシートは**どこにも保存されない**。ワークスペース JSON の
-//   layouts[] は backend/api/workspace.py が **サーバ側の state.layouts** から
-//   組むだけなので、押し上げていなければ「ワークスペース保存」は空か古い
-//   ワークシートを書き、ブラウザを再読込した時点で並べたものが消える。
-//   ★実バックエンド（8777）には触らない。fetch を差し替えて往復を見る。
+// 文書の layouts[] との出し入れ（送り届けるのは store/persist.ts）
 // ---------------------------------------------------------------------------
-describe("サーバへの記憶と復元", () => {
-  let store: Layout[] = [];
-  let active: string | null = null;
-  /** 応答を差し替える（404 = 口が無い / 400 = 参照切れ）。 */
-  let fail: { save?: number; list?: number } = {};
-  let calls: string[] = [];
-
-  const jsonResponse = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), {
-      status,
-      headers: { "Content-Type": "application/json" },
-    });
-
-  const realFetch = globalThis.fetch;
-
+describe("文書の layouts[] との出し入れ", () => {
   beforeEach(() => {
-    store = [];
-    active = null;
-    fail = {};
-    calls = [];
-    resetLayoutServerState();
-    useLayoutStore.setState({
-      tiles: [],
-      tileSize: DEFAULT_TILE_W,
-      autoArrange: true,
-      selectedId: null,
-      past: [],
-      future: [],
-    });
+    resetLayout();
     useHistoryStore.setState({ past: [], future: [] });
-    useUIStore.setState({ messages: [] });
-    (globalThis as { fetch: unknown }).fetch = vi.fn(
-      async (input: unknown, init?: { method?: string; body?: string }) => {
-        const url = String(input);
-        calls.push(`${(init?.method ?? "GET").toUpperCase()} ${url}`);
-        if (url.includes("/api/layout/save")) {
-          if (fail.save) {
-            return jsonResponse(
-              { error: { code: "LAYOUT_INVALID", message: "未定義のゲート" } },
-              fail.save,
-            );
-          }
-          const body = JSON.parse(String(init?.body ?? "{}")) as {
-            layout: Layout;
-            activate?: boolean;
-          };
-          const L = { ...body.layout, id: String(body.layout.id || `L${store.length + 1}`) };
-          const i = store.findIndex((x) => x.id === L.id);
-          if (i >= 0) store[i] = L;
-          else store.push(L);
-          if (body.activate !== false) active = L.id;
-          return jsonResponse({ layouts: store, saved: L.id, active_layout: active });
-        }
-        if (url.includes("/api/layout/list")) {
-          if (fail.list) return jsonResponse({ detail: "no" }, fail.list);
-          return jsonResponse({ layouts: store, active_layout: active });
-        }
-        return jsonResponse({ detail: `unrouted ${url}` }, 404);
-      },
-    );
-  });
-
-  afterEach(() => {
-    (globalThis as { fetch: unknown }).fetch = realFetch;
-    useUIStore.getState().clearMessages();   // 掃除タイマーを残さない
   });
 
   /** 画面を1枚組む（往復で全部戻ってくることを見たいので値を散らす）。 */
@@ -756,8 +669,7 @@ describe("サーバへの記憶と復元", () => {
         xChannel: "FSC-A",
         yChannel: "SSC-A",
         overlayGateIds: ["g1"],
-        title: "全イベント → P1",
-        freeX: 12,
+          freeX: 12,
         freeY: 34,
         freeW: 300,
         freeH: 380,
@@ -782,104 +694,99 @@ describe("サーバへの記憶と復元", () => {
     useLayoutStore.setState({ tiles, tileSize: 420, autoArrange: false });
     return tiles;
   };
+  /** JSON を1往復させる（文書は必ずファイルか通信を通る）。 */
+  const wire = (L: Layout): Layout => JSON.parse(JSON.stringify(L)) as Layout;
 
-  it("★往復: 画面のタイル・大きさ・自動整列がそのまま戻る", async () => {
+  it("★往復: タイル・大きさ・自動整列・名前と id がそのまま戻る", () => {
     const tiles = build();
-    await pushLayoutToServer("実験002");
-    expect(store).toHaveLength(1);
-    expect(store[0].name).toBe("実験002");
-
-    // 画面を壊してから復元する（読み直しで元へ戻ることを見る）
-    useLayoutStore.setState({ tiles: [], tileSize: DEFAULT_TILE_W, autoArrange: true });
-    expect(await pullLayoutFromServer()).toBe(true);
+    useLayoutStore.setState({ layoutId: "L7", layoutName: "実験002" });
+    const doc = wire(currentLayout());
+    resetLayout();
+    expect(adoptLayouts([doc], "L7")).toBe(true);
 
     const back = useLayoutStore.getState();
     expect(back.tiles).toEqual(tiles);       // サンプル・ゲート・軸・レンジ・座標
     expect(back.tileSize).toBe(420);
     expect(back.autoArrange).toBe(false);
+    expect(back.layoutId).toBe("L7");        // 次の保存も同じ1件を上書きする
+    expect(back.layoutName).toBe("実験002");
   });
 
-  it("push は**呼ばれた時点の**ストアを読む（掴んだスナップショットではない）", async () => {
+  it("★窓の大きさを変えただけでは、書く内容は変わらない（列数は枚数から決める）", () => {
     build();
-    const later = useLayoutStore.getState();
-    later.updateTile("a", { title: "あとから変えた" });
-    later.setTileSize(500);
-    await pushLayoutToServer("L");
-    expect(store[0].tiles?.[0].title).toBe("あとから変えた");
-    expect(store[0].tile_w).toBe(500);
+    const a = JSON.stringify(currentLayout());
+    useLayoutStore.getState().resolveColsHint({ width: 2000, gap: 10 });
+    expect(JSON.stringify(currentLayout())).toBe(a);
   });
 
-  it("2回目の保存は同じ id を上書きする（レイアウトが増えない）", async () => {
-    build();
-    await pushLayoutToServer("L");
-    const id = layoutServerRef().id;
-    expect(id).toBeTruthy();
-    useLayoutStore.getState().addTile({ title: "追加" });
-    await pushLayoutToServer("L");
-    expect(store).toHaveLength(1);
-    expect(store[0].id).toBe(id);
-    expect(store[0].tiles).toHaveLength(4);
+  it("使っている1件を選ぶ。指定が無い・消えているときは最後の1件", () => {
+    const L = (id: string): Layout =>
+      ({ id, name: id, cols: 1, tile_w: 300, tiles: [{ id: `t-${id}`, x: "FSC-A" }] }) as Layout;
+    const list = [L("L1"), L("L2"), L("L3")];
+    const shown = () => useLayoutStore.getState().tiles[0]?.id;
+    adoptLayouts(list, "L2");
+    expect(shown()).toBe("t-L2");
+    adoptLayouts(list, null);
+    expect(shown()).toBe("t-L3");
+    adoptLayouts(list, "居ない");
+    expect(shown()).toBe("t-L3");
   });
 
-  it("タイルが無いときは押し上げない（保存済みを空で潰さない）", async () => {
+  it("1件も無ければ false。画面はそのまま", () => {
     build();
-    await pushLayoutToServer("L");
-    useLayoutStore.getState().clear();
-    await pushLayoutToServer("L");
-    expect(store[0].tiles).toHaveLength(3);  // 空で上書きされていない
-  });
-
-  it("口が無いバックエンド（404）でも落ちず、2回目からは叩かない", async () => {
-    build();
-    fail.save = 404;
-    await expect(pushLayoutToServer("L")).resolves.toBeUndefined();
-    const n = calls.length;
-    await pushLayoutToServer("L");
-    expect(calls).toHaveLength(n);           // 諦めたので通信しない
-    expect(useUIStore.getState().messages).toHaveLength(0);  // 黙って諦める
-  });
-
-  it("400（参照切れ）でも投げない。警告を1件出すだけ", async () => {
-    build();
-    fail.save = 400;
-    await expect(pushLayoutToServer("L")).resolves.toBeUndefined();
-    const msgs = useUIStore.getState().messages;
-    expect(msgs).toHaveLength(1);
-    expect(msgs[0].kind).toBe("warning");    // ★赤帯にしない（保存自体は成功する）
-    expect(msgs[0].detail).toContain("LAYOUT_INVALID");
-  });
-
-  it("復元は履歴に積まない（⌘Z で復元前に戻らない）", async () => {
-    build();
-    await pushLayoutToServer("L");
-    useLayoutStore.setState({ tiles: [], past: [], future: [], autoArrange: true });
-    useHistoryStore.setState({ past: [], future: [] });
-    expect(await pullLayoutFromServer()).toBe(true);
-    expect(useLayoutStore.getState().past).toHaveLength(0);
-    expect(useHistoryStore.getState().past).toHaveLength(0);
-  });
-
-  it("記憶が無ければ false（画面はそのまま）", async () => {
-    build();
-    expect(await pullLayoutFromServer()).toBe(false);
+    expect(adoptLayouts([], null)).toBe(false);
+    expect(adoptLayouts(null, null)).toBe(false);
     expect(useLayoutStore.getState().tiles).toHaveLength(3);
-    fail.list = 500;
-    expect(await pullLayoutFromServer()).toBe(false);
   });
 
-  it("古い保存（tile_w が無い）は cols から幅を逆算して開く", async () => {
-    store = [
-      {
-        id: "L9",
-        name: "旧",
-        cols: 3,
-        tiles: [{ id: "t1", kind: "density", x: "FSC-A", y: "SSC-A" }],
-      } as Layout,
-    ];
-    active = "L9";
-    useLayoutStore.setState({ tileSize: 500 });
-    expect(await pullLayoutFromServer({ avail: { width: 1040, gap: 10 } })).toBe(true);
-    expect(useLayoutStore.getState().tileSize).toBe(340);
-    expect(useLayoutStore.getState().autoArrange).toBe(true);
+  it("★タイルを全部消した配置も「ある」に数える（開き直すと勝手に生えてこない）", () => {
+    build();
+    expect(adoptLayouts([{ id: "L1", name: "空", cols: 1, tiles: [] } as Layout], "L1")).toBe(true);
+    expect(useLayoutStore.getState().tiles).toHaveLength(0);
+  });
+
+  it("復元は履歴に積まない（⌘Z で復元前に戻らない）", () => {
+    build();
+    const doc = wire(currentLayout());
+    useLayoutStore.getState().setTileSize(300);
+    adoptLayouts([doc], null);
+    expect(useLayoutStore.getState().past).toHaveLength(0);
+    expect(useLayoutStore.getState().future).toHaveLength(0);
+  });
+
+  it("古い保存（tile_w が無い）は、版面の幅が分かってから cols を幅に直す", () => {
+    const old = {
+      id: "L9",
+      name: "旧",
+      cols: 3,
+      tiles: [{ id: "t1", kind: "density", x: "FSC-A", y: "SSC-A" }],
+    } as Layout;
+    adoptLayouts([old], "L9");
+    const st = () => useLayoutStore.getState();
+    st().resolveColsHint({ width: 0, gap: 10 });       // まだ測れていない
+    expect(st().colsHint).toBe(3);
+    st().resolveColsHint({ width: 1040, gap: 10 });
+    expect(st().tileSize).toBe(340);
+    expect(st().colsHint).toBeNull();
+    st().resolveColsHint({ width: 500, gap: 10 });     // 以後の窓の変化では動かない
+    expect(st().tileSize).toBe(340);
+    expect(st().past).toHaveLength(0);
+  });
+
+  it("ゲート木から組んだ最初の配置には印が付き、手を入れると消える", () => {
+    const sample = {
+      sample_id: "s1",
+      channels: [{ name: "FSC-A" }, { name: "SSC-A" }],
+    } as unknown as SampleMeta;
+    buildFirstLayout([P1, P2], sample);
+    expect(useLayoutStore.getState().tiles.length).toBeGreaterThan(0);
+    expect(currentLayout().auto_built).toBe(true);
+    expect(useLayoutStore.getState().past).toHaveLength(0);
+    // 印は文書ごと往復する（開き直しても「まだ誰も触っていない」と分かる）
+    adoptLayouts([wire(currentLayout())], null);
+    expect(useLayoutStore.getState().autoBuilt).toBe(true);
+    useLayoutStore.getState().addTile();
+    expect(useLayoutStore.getState().autoBuilt).toBe(false);
+    expect(currentLayout().auto_built).toBeUndefined();
   });
 });

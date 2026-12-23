@@ -1,10 +1,10 @@
-"""pydantic v2 のリクエスト/レスポンス型（ARCHITECTURE §5）。
+"""pydantic v2 のリクエスト/レスポンス型。
 
 方針:
 - **リクエストは厳密**（未知キーは弾く）。タイプミスを黙って無視しない。
 - **レスポンスは寛容**（`extra="allow"`）。core 側が診断キーを足しても落ちない。
 - 大きな配列は JSON に載せない。密度グリッドは base64(zlib(uint16))、
-  PNG / CSV / FCS は生のバイト列で返す（§5.2 / §8.5 R5）。
+  PDF / CSV / FCS は生のバイト列で返す。
 """
 
 from __future__ import annotations
@@ -12,12 +12,6 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-
-Number = float
-
-#: 密度プロットの背景。``"auto"`` は配色ごとの推奨（shared/colormaps.json の ``bg``）。
-#: magma / inferno などは黒背景で映えるので既定を黒にする。ユーザが明示したら従う。
-PlotBackground = Literal["auto", "light", "dark"]
 
 
 class Req(BaseModel):
@@ -36,7 +30,7 @@ class Res(BaseModel):
 # 共通
 # ---------------------------------------------------------------------------
 class DisplaySpec(BaseModel):
-    """ワークスペース JSON の display spec（§4.2 build_transform の入力）。"""
+    """ワークスペース JSON の display spec（build_transform の入力）。"""
 
     model_config = ConfigDict(extra="allow")
 
@@ -58,7 +52,7 @@ class AxisRequest(Req):
 
 
 class GateSpec(BaseModel):
-    """§6 の gates[] 要素。種別ごとの追加キー（xmin/op/operands 等）は extra で通す。"""
+    """gates[] 要素。種別ごとの追加キー（xmin/op/operands 等）は extra で通す。"""
 
     model_config = ConfigDict(extra="allow")
 
@@ -71,12 +65,16 @@ class GateSpec(BaseModel):
     space: Literal["analysis"] = "analysis"
     comp_key: str | None = None
     applies_to: str | list[str] = "all"
+    #: このグループにだけ当てるとき、その id
+    only_group: str | None = None
+    #: {"group:<id>" | "<sample_id>": 形のキー}。そのグループ・サンプルでだけ使う形
+    variants: dict[str, dict[str, Any]] | None = None
     color: str | None = None
     imported_from: str | None = None
 
 
 class ControlSpec(Req):
-    """単染色対照の指定（§5.5）。"""
+    """単染色対照の指定。"""
 
     sample_id: str
     primary_channel: str
@@ -91,6 +89,34 @@ class SessionOpenRequest(Req):
     sample_ids: dict[str, str] | None = None   # {path: sample_id} の明示指定
     skip_duplicates: bool = False              # data_md5 が既存と一致したら読み込まない
     reload: bool = False                       # 既に開いているパスを開き直す
+    #: 「最近使った場所」に積むか。1本ずつ開く画面は、下調べ（scan）で積む。
+    remember: bool = True
+
+
+class SessionScanRequest(Req):
+    paths: list[str]
+    recursive: bool = True
+
+
+class ScanFile(Res):
+    path: str
+    name: str
+    size: int = 0
+    #: クラウドにだけ在る（読むとその場でダウンロードされる）。
+    online_only: bool = False
+
+
+class SessionScanResponse(Res):
+    """POST /api/session/scan — 開く FCS の一覧（まだ開かない）。"""
+
+    files: list[ScanFile] = Field(default_factory=list)
+
+
+class SessionUploadResponse(Res):
+    """POST /api/session/upload — 受け取ったファイルの置き場所。"""
+
+    path: str
+    size: int
 
 
 class SessionOpenResponse(Res):
@@ -106,15 +132,54 @@ class SamplesResponse(Res):
     comp_key: str
 
 
+class ClientStateRequest(Req):
+    """PUT /api/session/client — 画面だけが持っている状態を預かる。
+
+    渡した項目だけを書き換える（``None`` = 触らない）。
+    """
+
+    #: いまのワークシートの配置（tiles が空でもよい = 全部消した状態）。
+    layout: dict[str, Any] | None = None
+    #: 表示変換 {$PnN: spec}。丸ごと差し替える。
+    displays: dict[str, DisplaySpec] | None = None
+    #: 軸の固定範囲 {$PnN: [lo, hi]}（display space）。丸ごと差し替える。
+    ranges: dict[str, tuple[float, float]] | None = None
+    #: 見た目の設定（ワークシートの ui に載る）。キーごとに差し替え、null で消す。
+    ui: dict[str, Any] | None = None
+    #: この時点を「保存済み」とする（ワークシートを開き終えた直後の1回だけ）。
+    baseline: bool = False
+
+
+class SessionStatusResponse(Res):
+    """GET /api/session/status — 画面が数秒ごとに見る軽い状態。"""
+
+    boot_id: str
+    session_id: str | None = None
+    n_samples: int = 0
+    unsaved: bool = False
+    autosaved_at: float | None = None
+    autosave_error: str | None = None
+    pending: bool = False
+    name: str = ""
+    workspace_path: str | None = None
+    workspace_exists: bool = False
+    workspace_embed: bool | None = None
+    #: 聞いた画面（``X-Page``）以外が最後に中身を変えた番号。増えたら読み直す。
+    foreign_rev: int = 0
+
+
+class StartResponse(Res):
+    """GET /api/session/start — 開始画面の材料。"""
+
+    autosaves: list[dict[str, Any]] = Field(default_factory=list)
+    worksheets: list[dict[str, Any]] = Field(default_factory=list)
+    folders: list[dict[str, Any]] = Field(default_factory=list)
+    #: ワークシートを初めて保存するときに、最初に出す場所。
+    save_dir: str | None = None
+
+
 class OkResponse(Res):
     ok: bool = True
-
-
-class MemoryResponse(Res):
-    raw_bytes: int
-    comped_bytes: int
-    mask_bytes: int
-    n_samples: int
 
 
 # ---------------------------------------------------------------------------
@@ -171,11 +236,15 @@ class GridRequest(Req):
     x: AxisRequest
     y: AxisRequest
     gate_id: str | None = None
-    bins: int | Literal["auto"] = 512
+    bins: int = 512
     sigma: float = 1.2
     comp_key: str | None = None
-    show_outliers: bool = True
-    max_outlier_points: int | None = 20000
+    #: 密度の順位（色）も返すか。点と等高線は、件数だけあれば描ける。
+    rank: bool = True
+    #: 色を、密度ではなくこのチャネルの値（マスごとの平均）にする。
+    z: AxisRequest | None = None
+    #: これらのサンプルの細胞を、1枚にまとめて描く（``sample_id`` は軸の決まりごとに使う）
+    pool: list[str] | None = None
 
 
 class GridResponse(Res):
@@ -186,9 +255,17 @@ class GridResponse(Res):
     n_in_range: int
     grid: str
     grid_max: int
-    rank: str
-    outliers: list[list[int]]
-    ticks: dict[str, Any]
+    rank: str | None
+
+
+class FitModel(Req):
+    """ヒストグラムへの当てはめ（core/fits.py）。"""
+
+    kind: Literal["cycle", "cfse"]
+    #: 基準の山（G1、分裂していない細胞）の位置（データの値）。無ければ、データから探す
+    at: float | None = Field(default=None, gt=0)
+    #: 基準の山の位置を、このサンプルの同じ集団で決める
+    like: str | None = None
 
 
 class HistogramRequest(Req):
@@ -200,13 +277,39 @@ class HistogramRequest(Req):
     gate_id: str | None = None
     bins: int = 256
     comp_key: str | None = None
+    pool: list[str] | None = None
+    model: FitModel | None = None
+
+
+class PlateRequest(Req):
+    """ウェルごとの細胞の数と、色にするチャネルの値。"""
+
+    sample_id: str
+    channel: str
+    display: DisplaySpec | None = None
+    range: tuple[float, float] | None = None
+    range_space: Literal["analysis", "display"] = "analysis"
+    gate_id: str | None = None
+    comp_key: str | None = None
+
+
+class HeatRequest(Req):
+    """集団（行）ごとの、チャネル（列）の値の中央値。"""
+
+    sample_id: str
+    #: まとめて数えるサンプル
+    pool: list[str] | None = None
+    #: 図の集団（全体の数を返すだけで、行はこれで絞らない）
+    gate_id: str | None = None
+    rows: list[str] = Field(..., min_length=1, max_length=200)
+    channels: list[AxisRequest] = Field(..., min_length=1, max_length=200)
+    comp_key: str | None = None
 
 
 class HistogramResponse(Res):
     bins: int
     range: list[float]
     counts: list[int]
-    ticks: list[dict[str, Any]]
 
 
 # ---------------------------------------------------------------------------
@@ -230,26 +333,24 @@ class GateResponse(Res):
     warnings: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class GateBatchUpdateRequest(Req):
-    """複数ゲートを **1操作として** 差し替える（§5.3）。
+class GateBatchRequest(Req):
+    """複数のゲートの作成・変更・削除を **1つの操作として** 行う。履歴も1段。"""
 
-    ★四分割ゲートのため。十字を1回ドラッグすると4枚の xsplit/ysplit が
-      同時に変わるが、1枚ずつ PUT すると
-        - 履歴が4段積まれ、5段しかない undo をほぼ食い潰す
-        - undo を1回押すと**1枚だけ**戻り、四分割が排他でも網羅でもなくなる
-          （描いてある十字と数えている領域が食い違う）
-      という壊れ方をする。まとめて受けて、履歴も1段にする。
-    """
-
-    gates: list[GateSpec]
+    #: 変更するゲート（id が要る。無ければ 404）。
+    gates: list[GateSpec] = Field(default_factory=list)
+    create: list[GateSpec] = Field(default_factory=list)
+    #: 消すゲートの id。子孫も消える。
+    remove: list[str] = Field(default_factory=list)
     comp_key: str | None = None
     sample_ids: list[str] | None = None
-    #: 履歴に出す名前。省略時は件数から作る。
+    #: 履歴に出す名前。省略時は中身から作る。
     label: str | None = None
 
 
 class GateBatchResponse(Res):
     updated: list[str]
+    created: list[str] = Field(default_factory=list)
+    deleted: list[str] = Field(default_factory=list)
     gates: list[dict[str, Any]] = Field(default_factory=list)
     counts: dict[str, Any] = Field(default_factory=dict)
     warnings: list[dict[str, Any]] = Field(default_factory=list)
@@ -285,8 +386,18 @@ class StatsRequest(Req):
     gate_ids: list[str] | None = None
     channels: list[str] | None = None
     comp_key: str | None = None
-    use_display_for_gmfi: bool = True
+    gmfi: bool = True
     include_root: bool = True
+
+
+class FitStatsRequest(Req):
+    """サンプルごとの、細胞周期か分裂回数の値。"""
+
+    sample_ids: list[str] = Field(..., min_length=1, max_length=200)
+    gate_id: str | None = None
+    channel: str
+    model: FitModel
+    comp_key: str | None = None
 
 
 class StatsResponse(Res):
@@ -311,6 +422,29 @@ class CompResponse(Res):
     qc: dict[str, Any] | None = None
 
 
+class GroupSpec(Req):
+    #: 省略すると新しいグループ
+    id: str | None = None
+    name: str
+    samples: list[str] = Field(default_factory=list)
+    #: 共通の補正ではなく、自分の補正を使う
+    own_comp: bool = False
+
+
+class GroupsRequest(Req):
+    groups: list[GroupSpec]
+    #: 元に戻す一覧に出す名前
+    label: str = ""
+
+
+class GroupsResponse(Res):
+    groups: list[dict[str, Any]]
+    comp_key: str
+    common_key: str
+    #: {sample_id: 実際に掛かっている行列の鍵}（列が足りなければ 'raw'）
+    applied: dict[str, str]
+
+
 class CompPutRequest(Req):
     channels: list[str] | None = None
     matrix: list[list[float]] | None = None
@@ -325,25 +459,30 @@ class CompPutRequest(Req):
     #:   続けて2回すると1回目が消えていた）。食い違ったら 409 で弾いて、
     #:   クライアントに読み直させる。省略時は従来どおり無条件で上書き。
     expected_comp_key: str | None = None
+    #: 差し替える補正。グループの id、省略なら共通の補正
+    group: str | None = None
+    #: 対照としての役割 {sample_id: 検出器の名前 | "unstained" | ""}。渡したときだけ書き換える
+    roles: dict[str, str] | None = None
 
 
 class CompPutResponse(Res):
     comp_key: str
+    #: 履歴に積んだ名前（画面の「戻す」に同じものを出す）
+    label: str = ""
     qc: dict[str, Any] | None = None
     invalidated_masks: int = 0
     warnings: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class CompPreviewResponse(Res):
+    #: 試すための鍵。描画・統計・残差の要求にそのまま使える（受け入れられない行列なら None）
+    comp_key: str | None = None
+    qc: dict[str, Any]
+
+
 class CompValidateRequest(Req):
     channels: list[str]
     matrix: list[list[float]]
-
-
-class CompValidateResponse(Res):
-    ok: bool
-    errors: list[dict[str, Any]]
-    warnings: list[dict[str, Any]]
-    metrics: dict[str, Any] | None = None
 
 
 class CompEstimateRequest(Req):
@@ -352,13 +491,17 @@ class CompEstimateRequest(Req):
     method: Literal["af_matched", "classical"] = "af_matched"
     row_estimator: Literal["regress", "median_shift"] = "regress"
     scatter_bins: tuple[int, int] = (4, 4)
-    scatter_channels: tuple[str, str] = ("FSC-A", "SSC-A")
-    snr_min: float = 5.0
+    #: 自家蛍光をそろえるのに使う散乱の2列。省くと列の役割から選ぶ（"FSC-Area" など）
+    scatter_channels: tuple[str, str] | None = None
+    #: 省くと自動（core/compfit.py の compute_from_controls）
+    snr_min: float | None = None
     brightness_min: float = 10.0
     gate_cv_max: float = 0.25
     merge_with: Literal["file_spillover", "none"] = "file_spillover"
     base_sample_id: str | None = None
     channels: list[str] | None = None
+    #: 計算して適用する先（グループの id、省略なら共通の補正）
+    group: str | None = None
     apply: bool = False
     notes: str = ""
 
@@ -435,12 +578,25 @@ class CompDragResponse(Res):
 # ---------------------------------------------------------------------------
 # 5.6 変換 / 取込 / 保存 / 書き出し
 # ---------------------------------------------------------------------------
-class TransformSuggestRequest(Req):
-    sample_id: str
-    channels: list[str] | None = None
+class TransformFitRequest(Req):
+    channels: list[str]
+    sample_ids: list[str] | None = None
+    #: この集団が収まる軸にする（省くと全イベント）
+    gate_id: str | None = None
     comp_key: str | None = None
-    apply: bool = False
-    include_diagnostics: bool = True
+    #: この種類の変換にする（省くと列の既定の種類）。0 付近の幅は負の値の広がりから決める
+    type: Literal["logicle", "asinh"] | None = None
+    #: type を指定したときの上限と桁数（省くと、値が収まるように決める）
+    T: float | None = None
+    M: float | None = None
+
+
+class OffAxisRequest(Req):
+    sample_id: str
+    #: {列: いま使っている表示変換}
+    displays: dict[str, dict[str, Any]]
+    gate_id: str | None = None
+    comp_key: str | None = None
 
 
 class BdImportRequest(Req):
@@ -555,12 +711,6 @@ class WorkspaceLoadResponse(Res):
     warnings: list[str] = Field(default_factory=list)
 
 
-class WorkspaceDocResponse(Res):
-    doc: dict[str, Any]
-    errors: list[str] = Field(default_factory=list)
-    lint: list[str] = Field(default_factory=list)
-
-
 # ---- 書き出し -------------------------------------------------------------
 class ExportCsvRequest(Req):
     sample_id: str
@@ -574,31 +724,18 @@ class ExportCsvRequest(Req):
     header: Literal["channel", "display"] = "channel"
 
 
-class ExportStatsRequest(Req):
-    sample_ids: list[str] | None = None
-    gate_ids: list[str] | None = None
-    channels: list[str] | None = None
-    comp_key: str | None = None
-    include_root: bool = True
+class PdfPage(Req):
+    """図の1ページ。``ops`` の並びは core/pdf.py の冒頭（座標は CSS px）。"""
+
+    width: float
+    height: float
+    ops: list[list[Any]]
 
 
-class ExportPngRequest(Req):
-    sample_id: str
-    x: AxisRequest
-    y: AxisRequest
-    gate_id: str | None = None
-    bins: int | Literal["auto"] = 512
-    sigma: float = 1.2
-    comp_key: str | None = None
-    show_outliers: bool = True
-    width: int = 900
-    height: int = 800
-    dpi: int = 150
-    title: str | None = None
-    # ---- 配色（★これを渡さないと画面が viridis でも PNG が flowjo で焼ける）----
-    cmap: str = "flowjo"              # shared/colormaps.json の id（GET /api/colormaps）
-    reverse: bool = False             # LUT を逆順に（14種 × 2 = 実質28通り）
-    background: PlotBackground = "auto"
+class ExportPdfRequest(Req):
+    title: str = ""
+    pages: list[PdfPage]
+    images: list[str] = Field(default_factory=list)      # PNG の data URL
 
 
 class ExportFcsRequest(Req):
@@ -635,63 +772,131 @@ class GridsResponse(Res):
     elapsed_ms: float
 
 
-class LayoutTile(BaseModel):
-    """レイアウト1枚。**未知キーは通す**（フロント側の表示状態を落とさないため）。"""
-
-    model_config = ConfigDict(extra="allow")
-
-    id: str | None = None
-    kind: str = "density"                 # density | hist
-    sample_id: str | None = None
-    gate_id: str | None = None            # 描画する母集団（None = 全イベント）
-    x: str | None = None
-    y: str | None = None
-    title: str | None = None
-    overlay_gate_ids: list[str] = Field(default_factory=list)
-    bins: int | None = None
-    sigma: float | None = None
-    show_outliers: bool | None = None
-    rect: list[float] | None = None
-
-
-class LayoutSpec(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    id: str | None = None
-    #: ★画面に出る名前。ユーザの語彙は「ワークシート」で統一する（旧「レイアウト」）。
-    #:  呼び出し側が name を省くとこの既定がそのまま名前欄・メッセージに出るので、
-    #:  ここを直さないと画面から「レイアウト」が消えない。
-    name: str = "ワークシート"
-    cols: int = 3
-    tiles: list[LayoutTile] = Field(default_factory=list)
-
-
-class LayoutSaveRequest(Req):
-    layout: LayoutSpec
-    activate: bool = True
-
-
-class LayoutListResponse(Res):
-    layouts: list[dict[str, Any]]
-    active_layout: str | None = None
-
-
 # ---------------------------------------------------------------------------
-# QC（§9.3: このツールの価値はここにあると結論されている）
+# 細胞画像（BD FACSDiscover S8 / A8 の CellView。/api/images）
 # ---------------------------------------------------------------------------
-class QcRequest(Req):
-    sample_ids: list[str] | None = None
-    controls: list[ControlSpec] | None = None
-    unstained_sample_id: str | None = None
+class ImageNamingSpec(Req):
+    """抽出 TIFF の名前の規則（自動で読めないときに手で直す）。"""
+
+    prefix: str = ""
+    digits: int = Field(8, ge=1, le=18)
+    suffix: str = ".tiff"
+    layout: Literal["subfolders", "flat"] = "subfolders"
+    #: ファイル名の番号 − FCS のイベント番号（0 始まり）
+    offset: int = 0
+
+
+class ImagesAttachRequest(Req):
+    """画像の出所を手で付ける（抽出 TIFF のフォルダ・その zip・.cvw）。"""
+
+    path: str
+    naming: ImageNamingSpec | None = None
+    #: TIFF の [時間][キャリア] を転置して横 = 流れの向きにする
+    transpose: bool = True
+
+
+class ImagesEventsRequest(Req):
+    """画像のあるイベントを、母集団で絞って並べ替え、1ページぶん返す。"""
+
+    sample_id: str
+    gate_id: str | None = None
     comp_key: str | None = None
-    saturation_threshold_pct: float = 5.0
-    brightness_min: float = 10.0
+    #: "event"（イベント番号）/ "random" / チャネル名（$PnN）
+    sort_by: str = "event"
+    descending: bool = False
+    seed: int = 0
+    offset: int = Field(0, ge=0)
+    limit: int = Field(60, ge=1, le=500)
+    #: いっしょに値を返すチャネル（並べ替えの値の表示や、細胞の詳細用）
+    value_channels: list[str] = Field(default_factory=list)
 
 
-class QcResponse(Res):
-    ok: bool
-    n_warnings: int
-    warnings: list[dict[str, Any]]
-    samples: list[dict[str, Any]]
-    compensation: dict[str, Any] | None = None
-    controls: list[dict[str, Any]] = Field(default_factory=list)
+class ImagesPixelsRequest(Req):
+    """指定イベントの画素（チャネルごと）。"""
+
+    sample_id: str
+    events: list[int] = Field(..., min_length=1, max_length=120)
+    #: null なら全チャネル
+    slots: list[int] | None = None
+    comp_key: str | None = None
+    value_channels: list[str] = Field(default_factory=list)
+
+
+class ImagesNearestRequest(Req):
+    """プロット上の点にいちばん近い「画像のあるイベント」（カーソル下の細胞）。"""
+
+    sample_id: str
+    gate_id: str | None = None
+    comp_key: str | None = None
+    x: AxisRequest
+    y: AxisRequest
+    #: display space の座標
+    point: tuple[float, float]
+    #: display space の 1 単位が何画素か（距離を画素で測るため）
+    px_per_unit: tuple[float, float]
+    radius_px: float = Field(14.0, gt=0, le=200)
+
+
+class ImagesLocateRequest(Req):
+    """イベントの display space の座標（選んだ細胞をプロット上に示すため）。"""
+
+    sample_id: str
+    comp_key: str | None = None
+    x: AxisRequest
+    y: AxisRequest | None = None
+    events: list[int] = Field(..., min_length=1, max_length=5000)
+
+
+# ---------------------------------------------------------------------------
+# ゲートの形を決める
+# ---------------------------------------------------------------------------
+class AutoGateRequest(Req):
+    """プロットの上で指したところ。``x`` と ``y`` の ``range`` は、画面に出している範囲（display）。"""
+
+    sample_id: str
+    gate_id: str | None = None
+    x: AxisRequest
+    y: AxisRequest | None = None
+    #: 指した位置（display）。ヒストグラムでは横だけ
+    at: list[float] = Field(..., min_length=1, max_length=2)
+    #: 図にまとめて描いているサンプル。その細胞を合わせて見る
+    pool: list[str] | None = None
+    comp_key: str | None = None
+
+
+class AutoThresholdRequest(Req):
+    """陰性コントロールで、上に ``percent`` % だけが残る値。"""
+
+    sample_id: str
+    gate_id: str | None = None
+    channels: list[str] = Field(..., min_length=1, max_length=2)
+    percent: float = Field(1.0, gt=0, lt=100)
+    comp_key: str | None = None
+
+
+class AutoAlignRequest(Req):
+    """``sample_id`` での形を見本に、ほかのサンプルの集団のずれに合わせる。"""
+
+    gate_id: str
+    sample_id: str
+    #: まとめて描いた図の上の形なら、そのサンプルたち（全体を見本にする）
+    pool: list[str] | None = None
+    comp_key: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# UMAP・FlowSOM
+# ---------------------------------------------------------------------------
+class AnalysisRequest(Req):
+    """``gate_id`` の細胞を、``channels`` の値の近さで並べる・分ける。"""
+
+    sample_ids: list[str] = Field(min_length=1)
+    gate_id: str | None = None
+    channels: list[str]
+    #: 1サンプルから、いくつまで使うか（多いサンプルに偏らないように、同じ数だけ選ぶ）
+    per_sample: int = Field(default=5000, ge=10)
+    umap: bool = True
+    #: FlowSOM のクラスタの数。None なら自動で決め、0 なら分けない
+    clusters: int | None = Field(default=None, ge=0)
+    seed: int = 0
+    comp_key: str | None = None

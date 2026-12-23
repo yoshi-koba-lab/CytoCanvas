@@ -1,4 +1,4 @@
-"""PUT /api/gates/batch — 複数ゲートを1操作として差し替える（§5.3）。
+"""PUT /api/gates/batch — 複数ゲートの作成・変更・削除を1操作として行う。
 
 固定すること:
   - **全部通るか、1枚も変わらないか**。途中で失敗した状態を残さない
@@ -13,6 +13,8 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+
+from _synth import synth_bytes
 
 
 def _ok(r, what: str = ""):
@@ -30,6 +32,11 @@ def _rect(gid: str, x1: float, x2: float) -> dict[str, Any]:
 
 @pytest.fixture()
 def three_gates(api_client):
+    from api import deps
+
+    store = deps.get_store()
+    if not any(m.sample_id == "syn" for m in store.list()):
+        store.open_bytes(synth_bytes(1), "syn.fcs", sample_id="syn")
     ids = ["bA", "bB", "bC"]
     for i, gid in enumerate(ids):
         _ok(api_client.post("/api/gates", json={"gate": _rect(gid, 50000 + i, 200000)}),
@@ -114,3 +121,64 @@ def test_one_undo_restores_every_gate(api_client, three_gates):
              for g in _ok(api_client.get("/api/gates")).json()["gates"]}
     for gid in ("bA", "bB", "bC"):
         assert after[gid] == before[gid], f"{gid} が戻っていない"
+
+
+def _state(client) -> dict[str, Any]:
+    return {g["id"]: g for g in _ok(client.get("/api/gates")).json()["gates"]}
+
+
+def _past(client) -> list[str]:
+    return list(_ok(client.get("/api/history")).json()["past"])
+
+
+def test_create_and_remove_are_one_step_each(api_client, three_gates):
+    """十字の4枚は、描くのも消すのも「戻す」1回ぶん。"""
+    quads = [{"name": f"Q{i}", "type": "quadrant", "channels": ["FSC-A", "SSC-A"],
+              "xsplit": 90000, "ysplit": 60000, "quadrant": f"Q{i}", "parent": "bA",
+              "quadrant_group": "qg1"} for i in (1, 2, 3, 4)]
+    d = _ok(api_client.put("/api/gates/batch", json={"create": quads, "label": "四分割"}),
+            "create").json()
+    ids = d["created"]
+    assert len(set(ids)) == 4 and d["updated"] == d["deleted"] == []
+    assert _past(api_client)[-1] == "四分割"
+    n = d["counts"]["syn"]
+    assert n["bA"]["n"] > 0
+    assert sum(n[g]["n"] for g in ids) == n["bA"]["n"], "四分割が親を分け切っていない"
+
+    _ok(api_client.post("/api/history/undo"), "undo")
+    assert not set(ids) & set(_state(api_client)), "1回の undo で4枚とも消えない"
+    _ok(api_client.post("/api/history/redo"), "redo")
+    assert set(ids) <= set(_state(api_client))
+
+    gone = _ok(api_client.put("/api/gates/batch", json={"remove": ids}), "remove").json()
+    assert sorted(gone["deleted"]) == sorted(ids)
+    assert _past(api_client)[-1].endswith("ほか3件")
+    _ok(api_client.post("/api/history/undo"), "undo")
+    assert set(ids) <= set(_state(api_client))
+    _ok(api_client.put("/api/gates/batch", json={"remove": ids}), "remove")
+
+
+def test_removing_a_parent_takes_its_children(api_client, three_gates):
+    kid = {**_rect("bKid", 60000, 150000), "parent": "bB"}
+    _ok(api_client.put("/api/gates/batch", json={"create": [kid]}), "kid")
+    d = _ok(api_client.put("/api/gates/batch", json={
+        "remove": ["bB", "bKid"], "gates": [_rect("bA", 7000, 90000)]})).json()
+    assert sorted(d["deleted"]) == ["bB", "bKid"] and d["updated"] == ["bA"]
+    now = _state(api_client)
+    assert "bB" not in now and "bKid" not in now and now["bA"]["vertices"][0][0] == 7000
+    _ok(api_client.post("/api/history/undo"), "undo")
+    now = _state(api_client)
+    assert now["bKid"]["parent"] == "bB" and now["bA"]["vertices"][0][0] == 50000
+
+
+def test_a_child_cannot_point_at_a_gate_removed_in_the_same_step(api_client, three_gates):
+    before = _state(api_client)
+    r = api_client.put("/api/gates/batch", json={
+        "remove": ["bB"], "create": [{**_rect("bNew", 1, 2), "parent": "bB"}]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "UNKNOWN_PARENT"
+    assert _state(api_client) == before
+
+
+def test_creating_an_existing_id_is_rejected(api_client, three_gates):
+    r = api_client.put("/api/gates/batch", json={"create": [_rect("bA", 1, 2)]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "GATE_EXISTS"

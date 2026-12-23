@@ -1,14 +1,14 @@
-"""§7 段階5 — `core/bdexp.py`（`.Experiment` 取込）。
+"""`core/bdexp.py`（`.Experiment` 取込）。
 
 ★完了判定: **取り込んだ P1/P2 が段階3の手引きゲートと一致する**
 （= All.fcs に当てて 45.83% / 90.25% of P1）。
 
-固定する事実（§1.9 / §8.4）
+固定する事実
   * OPC(ZIP)。`ExperimentMethodDocument` は XML ではなく独自バイナリ
   * ファイルの後半は Undo/Redo 履歴。生きているモデルは前半のみ
     （終端 0x24897 はヘッダ 0x0B の uint32 から算出する。ハードコードしない）
-  * ★`.Experiment` の行列は `$SPILLOVER` の**転置**（罠 C5）
-  * 頂点はリニアチャネル値。表示変換は不要（罠 E7）
+  * ★`.Experiment` の行列は `$SPILLOVER` の**転置**
+  * 頂点はリニアチャネル値。表示変換は不要
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def test_gate_metadata_matches_reference(bd_experiment, reference_gates_json):
 
 
 def test_vertices_are_linear_channel_values(bd_experiment):
-    """罠 E7: 頂点は 0〜262143 のリニアチャネル値。表示変換は不要。"""
+    """頂点は 0〜262143 のリニアチャネル値。表示変換は不要。"""
     for g in bd_experiment["gates"]:
         v = np.asarray(g["vertices"], dtype=float)
         assert v.min() >= 0.0
@@ -87,10 +87,10 @@ def test_vertices_are_linear_channel_values(bd_experiment):
 
 
 # ---------------------------------------------------------------------------
-# ★罠 C5: 行列の向き
+# ★行列の向き
 # ---------------------------------------------------------------------------
 def test_experiment_matrix_is_transpose_of_spillover(bd_experiment):
-    """★罠 C5: 格納されているのは `$SPILLOVER` の転置（`EMD[i][j] == FCS[j][i]`）。
+    """★格納されているのは `$SPILLOVER` の転置（`EMD[i][j] == FCS[j][i]`）。
 
     `read_experiment` は返す前に `.T` を掛けて FCS 向き
     （行=送り出す色素 / 列=受ける検出器）に正規化する。
@@ -144,7 +144,7 @@ def test_normalized_matrix_matches_embedded_fcs_spillover(bd_experiment,
 
 
 def test_all_fcs_uses_a_different_matrix(bd_experiment):
-    """★罠 C6 / §1.5: All.fcs だけ PE-Cy7 のゲインが 1% 違う。
+    """★All.fcs だけ PE-Cy7 のゲインが 1% 違う。
 
     → API 側でどちらを採るかユーザに選ばせる設計の根拠。
     """
@@ -156,12 +156,12 @@ def test_all_fcs_uses_a_different_matrix(bd_experiment):
 
 
 def test_warns_that_facsuite_gates_are_uncompensated(bd_experiment):
-    """★§3.1: FACSuite のゲートは未補正データに対して引かれている。"""
+    """★FACSuite のゲートは未補正データに対して引かれている。"""
     assert any("未補正" in w for w in bd_experiment["warnings"])
 
 
 # ---------------------------------------------------------------------------
-# §1.9 / §8.4 形式の事実
+# 形式の事実
 # ---------------------------------------------------------------------------
 def test_model_region_end_is_derived_not_hardcoded(bd_experiment, experiment_path):
     """★ヘッダ 0x0B の uint32（ルートオブジェクトの payload サイズ）から算出する。
@@ -181,7 +181,7 @@ def test_model_region_end_is_derived_not_hardcoded(bd_experiment, experiment_pat
 
 
 def test_experiment_is_an_opc_zip(experiment_path):
-    """§1.9: `zipfile` でそのまま開ける。役割は `_rels/.rels` が明示する。"""
+    """`zipfile` でそのまま開ける。役割は `_rels/.rels` が明示する。"""
     parts = bdexp.list_parts(str(experiment_path))
     assert parts
     with zipfile.ZipFile(experiment_path) as z:
@@ -191,7 +191,7 @@ def test_experiment_is_an_opc_zip(experiment_path):
 
 
 def test_tubes_and_plots(bd_experiment):
-    """§1.9: チューブ8本、プロット10枚は全て DotPlot2D、ワークシート1枚。"""
+    """チューブ8本、プロット10枚は全て DotPlot2D、ワークシート1枚。"""
     assert len(bd_experiment["tubes"]) == 8
     assert len(bd_experiment["plots"]) == 10
     assert all("DotPlot2D" in str(p.get("kind") or p.get("type") or "")
@@ -208,7 +208,7 @@ def test_tube_entries_expose_both_key_spellings(bd_experiment):
 
 
 def test_gate_axes_are_resolved_by_name_not_parameter_number(bd_experiment):
-    """§9.1: `ParamInfo_v4` のパラメータ番号は SSC-A で食い違う既知の未解決点。
+    """`ParamInfo_v4` のパラメータ番号は SSC-A で食い違う既知の未解決点。
 
     軸は必ず名前文字列（$PnN）で解決する。
     """
@@ -219,7 +219,7 @@ def test_gate_axes_are_resolved_by_name_not_parameter_number(bd_experiment):
 
 
 def test_to_workspace_gates_shape(bd_experiment):
-    """§6 の gates[] 形式になっている（space=analysis / comp_key=None）。"""
+    """gates[] 形式になっている（space=analysis / comp_key=None）。"""
     gates = bdexp.to_workspace_gates(bd_experiment, {})
     assert gates[0]["parent"] is None
     assert gates[1]["parent"] == gates[0]["id"]
@@ -228,7 +228,7 @@ def test_to_workspace_gates_shape(bd_experiment):
         assert g["comp_key"] is None
         assert g["imported_from"].startswith(".Experiment:")
         assert g["type"] in ("polygon", "rect")
-    # rect は xmin/xmax/ymin/ymax も持つ（§4.5 rect_mask の引数と噛み合う）
+    # rect は xmin/xmax/ymin/ymax も持つ（rect_mask の引数と噛み合う）
     r = gates[1]
     xs = [v[0] for v in r["vertices"]]
     ys = [v[1] for v in r["vertices"]]

@@ -1,17 +1,17 @@
-"""§7 段階1 — `core/transforms.py`（表示変換）。
+"""`core/transforms.py`（表示変換）。
 
 ★完了判定
   * PE-A の負値 11.1% が潰れずに見える
   * `scipy.optimize.brentq` クロスチェックが 1e-15 で通る
-  * T = 262144（262143 ではない。§2-F / 罠 T6）
+  * T = 262144（262143 ではない）
   * 10^6 点で厳密単調増加
 
-罠の回帰（§8.3）
-  * T1 反射: `B''''(x1) = 0`（反射を落とすと負イベントが最大65画素ずれる）
-  * T5 LUT のクランプ: 固定レンジ LUT を作らない
-  * T7 制約 2W<=M / -A<=W / A+W<=M-W
-  * T9 PnDISPLAY=LOG を log10 と読まない
-  * T11 精度は **display 空間** で測る（data 空間だと W とともに悪化して見える）
+過去の不具合の再発防止
+  * 反射: `B''''(x1) = 0`（反射を落とすと負イベントが最大65画素ずれる）
+  * LUT のクランプ: 固定レンジ LUT を作らない
+  * 制約 2W<=M / -A<=W / A+W<=M-W
+  * PnDISPLAY=LOG を log10 と読まない
+  * 精度は **display 空間** で測る（data 空間だと W とともに悪化して見える）
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from core import transforms as tr
 
 pytestmark = [pytest.mark.stage1]
 
-#: §1.7 の推奨パラメータ
+#: 推奨パラメータ
 M_DEFAULT = 4.5
 W_GRID = [0.1, 0.3, 0.5, 1.0, 2.0, 2.25]
 
@@ -33,11 +33,11 @@ W_GRID = [0.1, 0.3, 0.5, 1.0, 2.0, 2.25]
 # ★T = 262144
 # ---------------------------------------------------------------------------
 def test_default_T_is_262144():
-    """★§2-F: T=262143 にすると飽和イベントがちょうど 1.0 に乗り y>1 判定が壊れる。"""
+    """★T=262143 にすると飽和イベントがちょうど 1.0 に乗り y>1 判定が壊れる。"""
     assert tr.DEFAULT_T == PNR == 262144.0
     lg = tr.LogicleTransform()
     assert lg.T == 262144.0
-    # 飽和値 262143 は 1.0 の**手前**に写る（§2-F: display 0.999996）
+    # 飽和値 262143 は 1.0 の**手前**に写る（display 0.999996）
     y_sat = float(lg.transform(262143.0))
     y_top = float(lg.transform(262144.0))
     assert y_sat < y_top
@@ -46,7 +46,7 @@ def test_default_T_is_262144():
 
 
 def test_logicle_zero_maps_to_W_plus_A_over_M_plus_A():
-    """§1.7: x=0 -> (W+A)/(M+A) はビット一致。"""
+    """x=0 -> (W+A)/(M+A) はビット一致。"""
     for W in W_GRID:
         lg = tr.LogicleTransform(T=PNR, W=W, M=M_DEFAULT, A=0.0)
         assert float(lg.transform(0.0)) == (W + 0.0) / (M_DEFAULT + 0.0)
@@ -83,7 +83,7 @@ def test_hyperlog_strictly_monotonic_over_1e6_points():
 def _brentq_crosscheck(t, xs) -> float:
     """`t.inverse(y) = x` を brentq で独立に解き、`t.transform(x)` と比べる。
 
-    ★§8.3 T11: 比較は必ず **display 空間** で行う。data 空間の相対誤差は
+    ★比較は必ず **display 空間** で行う。data 空間の相対誤差は
     上端の急峻さで増幅されるだけでソルバの欠陥ではない。
     """
     brentq = pytest.importorskip("scipy.optimize", reason="scipy が要る").brentq
@@ -123,7 +123,7 @@ def test_hyperlog_matches_brentq_to_1e15(W, crosscheck_points):
 @pytest.mark.realdata
 @pytest.mark.oracle
 def test_brentq_crosscheck_on_real_channel_quantiles(store, sample_id, fluor_names):
-    """実データ12chの分位点でも 1e-15（§1.7 実測 2.22e-16）。"""
+    """実データ12chの分位点でも 1e-15（実測 2.22e-16）。"""
     for name in fluor_names:
         col = np.asarray(store.column(sample_id, name), dtype=np.float64)
         spec = tr.suggest_display(store.channel_meta(sample_id, name), col)
@@ -134,10 +134,10 @@ def test_brentq_crosscheck_on_real_channel_quantiles(store, sample_id, fluor_nam
 
 
 # ---------------------------------------------------------------------------
-# 罠 T1: 反射（reflection）
+# 反射（reflection）
 # ---------------------------------------------------------------------------
 def test_reflection_is_present_fourth_derivative_is_zero():
-    """★§8.3 T1 の陽性テスト: `B''''(x1) = 0`。
+    """★陽性テスト: `B''''(x1) = 0`。
 
     反射しない生の S は S''''(x1) = 2.44e5 != 0。反射を落とすと負イベントが
     1024px 軸で最大65画素ずれる。
@@ -156,10 +156,10 @@ def test_reflection_is_present_fourth_derivative_is_zero():
 
 
 # ---------------------------------------------------------------------------
-# 罠 T7: パラメータ制約
+# パラメータ制約
 # ---------------------------------------------------------------------------
 def test_parameter_constraints_are_enforced():
-    """§8.3 T7: 2W<=M, -A<=W, A+W<=M-W。M=4.5 なら W の上限は 2.25。"""
+    """2W<=M, -A<=W, A+W<=M-W。M=4.5 なら W の上限は 2.25。"""
     tr.LogicleTransform(T=PNR, W=2.25, M=4.5, A=0.0)          # 上限ちょうどは通る
     with pytest.raises(ValueError):
         tr.LogicleTransform(T=PNR, W=2.26, M=4.5, A=0.0)      # 2W > M
@@ -170,11 +170,11 @@ def test_parameter_constraints_are_enforced():
 
 
 # ---------------------------------------------------------------------------
-# 罠 T5: LUT のクランプ
+# LUT のクランプ
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_lut_for_data_avoids_clamping(store, sample_id):
-    """★§8.3 T5: 固定レンジ LUT は範囲外を端点にクランプして max|dy|=0.26 になる。
+    """★固定レンジ LUT は範囲外を端点にクランプして max|dy|=0.26 になる。
 
     `LUTTransform.for_data(base, data)` を通せばデータ全域を覆う。
     """
@@ -200,7 +200,7 @@ def test_lut_for_data_avoids_clamping(store, sample_id):
 def test_pe_a_negative_events_are_visible(store, sample_id):
     """★段階1 の完了判定: PE-A の負値 11.1% が潰れずに見える。
 
-    §1.8 の 11.1% は x<=0 の割合（実測 11.06%）。x<0 なら 10.86%。
+    11.1% は x<=0 の割合（実測 11.06%）。x<0 なら 10.86%。
     定義を揃えないと数字が食い違うので両方を固定する。
     """
     col = np.asarray(store.column(sample_id, "PE-A"), dtype=np.float64)
@@ -214,7 +214,7 @@ def test_pe_a_negative_events_are_visible(store, sample_id):
     t = tr.build_transform(tr.display_spec(spec))
     v = t.transform(col)
 
-    # ★軸範囲は suggest_display の display_min/display_max を使う（罠 T10）
+    # ★軸範囲は suggest_display の display_min/display_max を使う
     lo, hi = spec["display_min"], spec["display_max"]
     assert lo < 0.0, "軸下端を 0 に固定すると負イベントが軸外に出る"
     px = (v - lo) / (hi - lo) * 1024.0          # 1024px 軸に写す
@@ -231,11 +231,11 @@ def test_pe_a_negative_events_are_visible(store, sample_id):
 
 @pytest.mark.realdata
 def test_log10_would_lose_16pct_of_alexa488(store, sample_id):
-    """§1.8 / 罠 T9: log10 だと Alexa 488-A の 16.2% が描画不能。logicle なら 0%。"""
+    """log10 だと Alexa 488-A の 16.2% が描画不能。logicle なら 0%。"""
     col = np.asarray(store.column(sample_id, "Alexa 488-A"), dtype=np.float64)
     floor_ = PNR / 10 ** M_DEFAULT              # = 8.29
     lost = 100.0 * float((col < floor_).mean())
-    assert lost > 15.0, f"log10 で失う割合 {lost:.1f}%（§1.8 は 16.2%）"
+    assert lost > 15.0, f"log10 で失う割合 {lost:.1f}%（は 16.2%）"
 
     spec = tr.suggest_display(store.channel_meta(sample_id, "Alexa 488-A"), col)
     assert spec["type"] == "logicle", "★PnDISPLAY=LOG を log10 と読んではいけない"
@@ -250,7 +250,7 @@ def test_log10_would_lose_16pct_of_alexa488(store, sample_id):
 # ---------------------------------------------------------------------------
 @pytest.mark.realdata
 def test_suggest_display_uses_pnr_as_T(store, sample_id, fluor_names):
-    """★全chで T=$PnR=262144。飽和値 262143 を使っていない（罠 T6）。"""
+    """★全chで T=$PnR=262144。飽和値 262143 を使っていない。"""
     meta = store.meta(sample_id)
     for ch in meta.channels:
         col = store.column(sample_id, ch.name)
@@ -260,7 +260,7 @@ def test_suggest_display_uses_pnr_as_T(store, sample_id, fluor_names):
 
 @pytest.mark.realdata
 def test_suggest_display_axis_kinds(store, sample_id):
-    """蛍光=logicle / scatter=linear / Time=linear（§4.2）。"""
+    """蛍光=logicle / scatter=linear / Time=linear。"""
     meta = store.meta(sample_id)
     for ch in meta.channels:
         spec = tr.suggest_display(ch, store.column(sample_id, ch.name))
@@ -273,10 +273,9 @@ def test_suggest_display_axis_kinds(store, sample_id):
 
 @pytest.mark.realdata
 def test_per_channel_W_worst_case_offscale(store, sample_id, fluor_names):
-    """§1.7 の per-channel W。
+    """per-channel W。
 
-    ★申し送りの実測どおり最悪は PerCP-Cy5.5-A の 0.72% で、設計書の
-    「全ch 0.66% 以下」よりわずかに大きい。回帰の閾値は 0.75% で置く。
+    ★実測で最も多いのは PerCP-Cy5.5-A の 0.72%。閾値は 0.75% で置く。
     """
     worst = 0.0
     worst_ch = ""
@@ -294,7 +293,7 @@ def test_per_channel_W_worst_case_offscale(store, sample_id, fluor_names):
 
 @pytest.mark.realdata
 def test_time_axis_would_collapse_if_range_forced_to_0_1(store, sample_id):
-    """★罠 T10 / フロントへの申し送り: Time は display_max が 0.6% しかない。
+    """★Time は display_max が 0.6% しかない。
 
     軸を [0,1] に固定すると Time のデータが画面の 0.6% に潰れる。
     """
@@ -306,7 +305,7 @@ def test_time_axis_would_collapse_if_range_forced_to_0_1(store, sample_id):
 
 
 def test_display_spec_strips_diagnostics_and_roundtrips():
-    """`suggest_display` の診断キーを落とすと workspace §6 の最小形になる。"""
+    """`suggest_display` の診断キーを落とすと workspace 最小形になる。"""
     spec = {"type": "logicle", "T": PNR, "W": 0.43, "M": 4.5, "A": 0.0,
             "estimated_W": 0.43, "pct_offscale": 0.25, "display_min": -0.02,
             "display_max": 1.0}
@@ -319,11 +318,11 @@ def test_display_spec_strips_diagnostics_and_roundtrips():
 
 
 # ---------------------------------------------------------------------------
-# 罠 T11: 精度は display 空間で測る
+# 精度は display 空間で測る
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("W", W_GRID)
 def test_roundtrip_precision_in_display_space(W):
-    """★§8.3 T11: display 空間なら W=2.25 でも 3.3e-16。"""
+    """★display 空間なら W=2.25 でも 3.3e-16。"""
     lg = tr.LogicleTransform(T=PNR, W=W, M=M_DEFAULT, A=0.0)
     y = np.linspace(0.0, 1.0, 20_001)
     back = lg.transform(lg.inverse(y))
@@ -331,10 +330,10 @@ def test_roundtrip_precision_in_display_space(W):
 
 
 def test_asinh_cannot_reproduce_logicle():
-    """§2-C: shape-matched でも max|dy| = 0.035 = 1024px 軸で約36画素ずれる。"""
+    """shape-matched でも max|dy| = 0.035 = 1024px 軸で約36画素ずれる。"""
     lg = tr.LogicleTransform(T=PNR, W=0.5, M=M_DEFAULT, A=0.0)
     cf = tr.logicle_equivalent_cofactor(lg)
-    assert cf == pytest.approx(104.8, rel=0.05)     # §1.7: W=0.5 -> 104.8
+    assert cf == pytest.approx(104.8, rel=0.05)     # W=0.5 -> 104.8
     ah = tr.AsinhTransform(T=PNR, cofactor=cf)
     x = np.linspace(-500.0, PNR, 100_001)
     dy = np.abs(ah.transform(x) - lg.transform(x)).max()
@@ -342,7 +341,7 @@ def test_asinh_cannot_reproduce_logicle():
 
 
 def test_all_transforms_share_the_interface():
-    """§4.2 の共通インタフェース: .name / .transform / .inverse。"""
+    """共通インタフェース: .name / .transform / .inverse。"""
     objs = [
         tr.LinearTransform(T=PNR),
         tr.LogTransform(T=PNR, M=M_DEFAULT),
@@ -362,7 +361,7 @@ def test_all_transforms_share_the_interface():
 
 
 def test_estimate_logicle_W_is_clipped():
-    """§8.3 T8: W=0 を渡さない（hyperlog は W>0 必須）。負値10個未満なら 0.1。"""
+    """W=0 を渡さない（hyperlog は W>0 必須）。負値10個未満なら 0.1。"""
     assert tr.estimate_logicle_W(np.array([1.0, 2.0, 3.0])) == 0.1
     rng = np.random.default_rng(1)
     x = rng.normal(0, 200, 100_000)

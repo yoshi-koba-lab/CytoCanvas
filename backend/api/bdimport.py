@@ -1,8 +1,8 @@
-"""/api/import/bdexperiment — `.Experiment`(OPC/ZIP) の取込（§5.6 / §4.8）。
+"""/api/import/bdexperiment — `.Experiment`(OPC/ZIP) の取込。
 
-★ZIP は読み取りのみで開く（罠 R14）。
-★ゲート頂点はリニアチャネル値なので変換せずに analysis space で使う（罠 E7）。
-★同梱行列は `$SPILLOVER` の転置で格納されている。core.bdexp が転置を戻して返す（罠 C5）。
+★ZIP は読み取りのみで開く。
+★ゲート頂点はリニアチャネル値なので変換せずに analysis space で使う。
+★同梱行列は `$SPILLOVER` の転置で格納されている。core.bdexp が転置を戻して返す。
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter
 
 from core import bdexp as core_bdexp
+from core.fcsfile import ByteSource
 from . import deps
 from .models import BdImportRequest, BdImportResponse
 
@@ -24,7 +25,7 @@ def _match_tubes(store: deps.EventStore, tubes: list[dict[str, Any]]
                  ) -> dict[str, str]:
     """チューブ名 → 既に読み込んである sample_id。
 
-    GUID → data_md5 → チューブ名 の順で突き合わせる（罠 P7）。
+    GUID → data_md5 → チューブ名 の順で突き合わせる。
     """
     by_guid: dict[str, str] = {}
     by_name: dict[str, str] = {}
@@ -76,7 +77,7 @@ def import_bdexperiment(req: BdImportRequest) -> Any:
                     continue
                 label = f"{path}!{part}"
                 try:
-                    meta = store.open_bytes(z.read(part), label)
+                    meta = store.open_source(ByteSource.in_zip(path, part), label)
                 except Exception as exc:
                     warnings.append(f"{part} の読み込みに失敗: {exc}")
                     continue
@@ -97,9 +98,29 @@ def import_bdexperiment(req: BdImportRequest) -> Any:
             "matched_sample_id": sample_map.get(name),
         })
 
+    # ---- 補正行列の確認（★書き換え始める前に済ませる）-----------------
+    spill = exp.get("spillover") if req.import_spillover else None
+    matrix: tuple[Any, list[str], dict[str, Any]] | None = None
+    if spill and req.apply_spillover:
+        import numpy as np
+
+        from core import comp as core_comp
+
+        S = np.asarray(spill["matrix"], dtype=np.float64)
+        names = list(spill["names"])
+        qc = core_comp.validate_matrix(S, names)
+        if not qc["ok"]:
+            raise deps.bad_request("MATRIX_REJECTED",
+                                   ".Experiment の行列が受入条件を満たさない。", qc=qc)
+        matrix = (S, names, qc)
+
     # ---- ゲート ------------------------------------------------------
     gates = core_bdexp.to_workspace_gates(exp, sample_map) if req.import_gates else []
     added: list[str] = []
+    undoable = bool(gates or matrix)
+    if undoable:
+        # ⌘Z 1回で、取り込む前に戻せる（前からあったゲートは残る）
+        deps.record_change(f"取り込み: {os.path.basename(path)}")
     if req.import_gates and gates:
         with state.lock:
             for g in gates:
@@ -114,35 +135,18 @@ def import_bdexperiment(req: BdImportRequest) -> Any:
                 store.invalidate_masks(sid, gid)
 
     # ---- 補正行列 ----------------------------------------------------
-    spill = exp.get("spillover") if req.import_spillover else None
     comp_key = None
-    if spill and req.apply_spillover:
-        import numpy as np
-
-        S = np.asarray(spill["matrix"], dtype=np.float64)
-        names = list(spill["names"])
-        from core import comp as core_comp
-
-        qc = core_comp.validate_matrix(S, names)
-        if not qc["ok"]:
-            raise deps.bad_request("MATRIX_REJECTED",
-                                   ".Experiment の行列が受入条件を満たさない。", qc=qc)
+    if matrix is not None:
+        S, names, qc = matrix
         comp_key = store.set_compensation(S, names)
         with state.lock:
-            state.comp.comp_key = comp_key
+            state.comp.comp_key = store.common_key
             state.comp.channels = names
             state.comp.matrix = S.tolist()
             state.comp.source = "file_spillover"
             state.comp.qc = deps.jsonable(qc)
             state.comp.notes = (f"{os.path.basename(path)} 同梱の行列（転置を戻して FCS 向き）。"
                                 f"共有チューブ: {spill.get('shared_by')}")
-
-    # ★ゲート／補正／サンプルを丸ごと差し替えたので undo 履歴は捨てる
-    #   （session/open と同じ扱い）。残すと ⌘Z 一回で「取込前の状態」に戻り、
-    #   取り込んだゲートと行列が消えてしまう。
-    history_cleared = 0
-    if added or comp_key or imported_fcs:
-        history_cleared = deps.clear_history()
 
     # ---- ゲートの実測カウント（取り込めたかの検証）--------------------
     counts: dict[str, Any] = {}
@@ -167,18 +171,6 @@ def import_bdexperiment(req: BdImportRequest) -> Any:
         "counts": counts,
         "comp_key": comp_key,
         "model_region_end": exp.get("model_region_end"),
-        "history_cleared": history_cleared,
+        "undoable": undoable,
         "warnings": warnings,
     })
-
-
-@router.get("/bdexperiment/parts")
-def list_parts(path: str) -> Any:
-    """`.Experiment` の中身（デバッグ・確認用）。"""
-    p = os.path.abspath(os.path.expanduser(path))
-    if not os.path.isfile(p):
-        raise deps.not_found("PATH_NOT_FOUND", f"ファイルが無い: {path}")
-    try:
-        return deps.jsonable(core_bdexp.list_parts(p))
-    except (ValueError, zipfile.BadZipFile) as exc:
-        raise deps.bad_request("BDEXP_PARSE_FAILED", f"OPC として開けない: {exc}")

@@ -1,11 +1,7 @@
 /**
  * ★ドラッグ補正モード — プロットの上で直接ドラッグして補正係数を合わせる。
  *
- * 「コンペンセーションモードのボタンを押したら、各プロットの中で
- *   ドラッグ&ドロップするだけでコンペがかかるようにしたい」（要望）
- * 「左下から右上に斜めの破線を入れ、その右下側では縦に、左上側では横に
- *   ドラッグでコンペをかけられるようにしてください」（要望・2方向化）
- * 「補正モードの時の説明書きは一切不要です、表示スペースが狭くなるので」（要望）
+ * ★説明の文は画面に出さない（プロットを広く取るため）。
  *
  * 仕様（設計の要点をそのままコードに置く）
  * ---------------------------------------------------------------------------
@@ -46,14 +42,14 @@
  *   逆方向は shearSwapped（X と Y を入れ替えるだけ。近似ではない）。
  * ★ドラッグ中はゲートの輪郭が隠れる（プレビューが上に載る）。これは意図的で、
  *   古い comp_key で引かれたゲートの位置は、係数を動かしている最中は
- *   もう正しくないため（§3.1）。離せば新しい comp_key で数え直して再表示される。
+ *   もう正しくないため。離せば新しい comp_key で数え直して再表示される。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import api from "../api/client.ts";
 import type { CompDragSourceResponse, DisplaySpec } from "../api/types.ts";
 import { inflateBase64 } from "../render/decode.ts";
-import { backgroundCss, rankGridToImageData } from "../render/colormap.ts";
-import { drawGrid, fitCanvas } from "../render/canvas.ts";
+import { backgroundCss, colormapLUT } from "../render/colormap.ts";
+import { densityDots, fitCanvas, paintDots } from "../render/canvas.ts";
 import { buildAxisTransform } from "../render/axis.ts";
 import type { AxisSpec } from "../render/axis.ts";
 import { beginDrag } from "../lib/drag.ts";
@@ -73,7 +69,6 @@ import {
   shearK,
   shearSwapped,
   smoothGrid,
-  suggestBins,
 } from "../render/compPreview.ts";
 import type { DragDir } from "../render/compPreview.ts";
 import {
@@ -99,6 +94,9 @@ export const S_MAX = 50;
  *   実際に引いた（＝合わせようとした）ときだけ「反映していない」と言う。
  */
 const PENDING_SLOP = 3;
+/** 動かしている間に描く密度の細かさとぼかし（ワークシートの密度図と同じ）。 */
+const BINS = 256;
+const SIGMA = 2.4;
 
 export type { DragDir };
 
@@ -271,13 +269,13 @@ export default function CompDragLayer(props: CompDragLayerProps) {
   );
   const isFluor = useCallback(
     (ch: string | null) =>
-      !!ch && !!sample?.channels.find((c) => c.name === ch && c.is_fluor),
+      !!ch && !!sample?.channels.find((c) => c.name === ch && c.is_fluor && c.main !== false),
     [sample],
   );
 
   /**
    * 使えない理由（null なら使える）。
-   * ★**画面には出さない**（要望: 補正モードの説明書きは一切不要）。
+   * ★**画面には出さない**（補正モードには説明の文を置かない）。
    *   押したときにだけメッセージ帯へ流す。
    */
   const blocked: string | null = useMemo(() => {
@@ -288,9 +286,7 @@ export default function CompDragLayer(props: CompDragLayerProps) {
     if (xChannel === yChannel) return "X と Y が同じチャネルです。";
     const bad = [xChannel, yChannel].filter((c) => !isFluor(c));
     if (bad.length)
-      return `補正は蛍光×蛍光でしか効きません（散乱・Time は $SPILLOVER の対象外。§8.2-C4）。蛍光chでない軸: ${bad.join(
-        " / ",
-      )}`;
+      return `補正できるのは蛍光チャネルどうしだけです（${bad.join("・")} は蛍光ではありません）。`;
     return null;
   }, [sampleId, histMode, xChannel, yChannel, isFluor]);
 
@@ -393,20 +389,15 @@ export default function CompDragLayer(props: CompDragLayerProps) {
   );
 
   /** 再ビニングのビン境界（analysis space）。ドラッグ中は変わらないので1度だけ。 */
-  const bins = useMemo(
-    () => Math.min(plot.bins, suggestBins(src?.n ?? 0)),
-    [plot.bins, src],
-  );
   const edges = useMemo(() => {
     if (!src) return null;
     return {
-      x: analysisEdges(xSpec as AxisSpec, xDisplayRange[0], xDisplayRange[1], bins),
-      y: analysisEdges(ySpec as AxisSpec, yDisplayRange[0], yDisplayRange[1], bins),
+      x: analysisEdges(xSpec as AxisSpec, xDisplayRange[0], xDisplayRange[1], BINS),
+      y: analysisEdges(ySpec as AxisSpec, yDisplayRange[0], yDisplayRange[1], BINS),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     src,
-    bins,
     JSON.stringify(xSpec),
     JSON.stringify(ySpec),
     xDisplayRange[0],
@@ -438,24 +429,16 @@ export default function CompDragLayer(props: CompDragLayerProps) {
         shearSwapped(s.xs, s.ys, k, s.sinv_xx, s.sinv_xy, scratch.x, scratch.y);
       }
       const counts = binCounts(scratch.x, scratch.y, e.x, e.y);
-      const sm = smoothGrid(counts, bins, plot.sigma);
-      const rank = densityRank(sm, counts);
-      const img = rankGridToImageData(rank, bins, plot.colormap, {
-        reverse: plot.colormapReverse,
-        background: plot.background,
-      });
-      drawGrid(ctx, img, []);
+      const rank = densityRank(smoothGrid(counts, BINS, SIGMA), counts);
+      paintDots(ctx, BINS, [densityDots(rank, colormapLUT(plot.colormap, plot.colormapReverse), s.n)]);
     },
     [
       src,
       edges,
-      bins,
       width,
       height,
-      plot.sigma,
       plot.colormap,
       plot.colormapReverse,
-      plot.background,
     ],
   );
 
@@ -586,14 +569,14 @@ export default function CompDragLayer(props: CompDragLayerProps) {
         drop();
         push(
           "warning",
-          "掴んでいる間に補正行列が変わったので、この調整は適用しませんでした" +
-            "（新しい行列の上で合わせ直してください）。",
+          "その間に補正が変わったので、適用しませんでした。もう一度合わせてください。",
         );
         return;
       }
       heldRef.current = { k: l.k, dir: l.dir };
       setHolding(true);
       void applyCompDragEntry({
+        group: s.group,
         channels: s.channels,
         baseMatrix: s.matrix,
         row,
@@ -880,8 +863,7 @@ export default function CompDragLayer(props: CompDragLayerProps) {
         (settling ? " settling" : "")
       }
       /*
-        ★ここに残すインライン値は**プロット枠の実測寸法**（PlotView の
-          offX/offY/plotW/plotH）と、**プロットの描画背景**だけ。
+        ★ここに残すインライン値は**プロット枠の実測寸法**と、**プロットの描画背景**だけ。
         - 寸法は毎フレーム変わり得るのでスタイルシートには置けない。
         - --comp-plot-bg は UI テーマではなく display ストアのユーザー設定
           （論文figを白背景で出すための設定）。トークンでは決められないので、
@@ -948,8 +930,7 @@ export default function CompDragLayer(props: CompDragLayerProps) {
         )}
         {/*
           ★軸の外に出た中央値。**線は引かない**（引くと端に貼り付いて
-            「合わせられる」ように見えてしまう）。向きの印と数値だけ出す
-            （要望: 「軸の外」の注記も数値だけの最小表現に）。
+            「合わせられる」ように見えてしまう）。向きの印と数値だけ出す。
         */}
         {[
           { l: negLine, v: negV, cls: "neg" },
@@ -981,7 +962,7 @@ export default function CompDragLayer(props: CompDragLayerProps) {
       </svg>
 
       {/*
-        ★元データが追いついていない印。**文字は出さない**（要望）ので、隅で
+        ★元データが追いついていない印。**文字は出さない**ので、隅で
           息をする小さな点ひとつだけにする。この点が出ている間に掴んだ操作は
           保留になり、消えた瞬間からそのまま合わせられる。
         ★SVG の <animate> から DOM + CSS へ移した。動きを減らす設定
@@ -991,7 +972,7 @@ export default function CompDragLayer(props: CompDragLayerProps) {
       {settling && <span className="comp-drag-busy" />}
 
       {/*
-        ★残してよい文字は**これだけ**（要望）。いま動かしている係数の値を
+        ★残してよい文字は**これだけ**。いま動かしている係数の値を
           隅に小さく重ね、離したら消す。指示・ヒント・注意書きは一切出さない。
       */}
       {coef && <div className="comp-drag-coef">{coef}</div>}

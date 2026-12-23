@@ -1,0 +1,7 @@
+# テストに使うもの。flowio・flowutils・matplotlib は、答え合わせの相手。
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
+flowio==1.4.0
+flowutils==1.2.2
+matplotlib

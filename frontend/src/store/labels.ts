@@ -23,9 +23,11 @@
  *   "CD4"** という食い違いになる（この装置は $PnS = $PnN なので影響が無いが、
  *   他機種の FCS を読むと出る）。
  *
- * ★サーバ同期は load()/save() の2本だけ。エンドポイント
- *   （GET/PUT /api/channels/labels）がまだ無い間は 404/未接続を握りつぶして
- *   localStorage のローカル状態で動く。サーバが生えたらここは無変更で繋がる。
+ * ★名前は**書類のもの**。別の実験を開いたときに、前の実験の名前を勝手に付けない
+ *   （同じ色素でも抗体は違うので、軸の名前が静かに間違う）。最後に使った名前は
+ *   この端末に覚えておき、同じパネルを開いたときに「使うか」を選べるようにする
+ *   （{@link lastLabelsFor}）。
+ * ★サーバとの出し入れは load()/save() の2本だけ。
  */
 import { useCallback } from "react";
 import { create } from "zustand";
@@ -47,8 +49,7 @@ export type LabelScope = "global" | "sample";
 /**
  * 入力補助の候補（datalist）。
  * ★**決め打ちで自動入力しない**。あくまで打鍵を減らすためのサジェスト。
- *   パネルの実際の対応は Alexa 488=CD19 / PE-Cy7=CD8 / APC=CD4 /
- *   APC-Cy7=CD3 / PerCP-Cy5.5=CD45 または CD11b（チューブで異なる）。
+ *   同じ色素でも、チューブごとに標的が違うことがある。
  */
 export const SUGGESTED_TARGETS: string[] = [
   "CD3",
@@ -71,9 +72,9 @@ export const SUGGESTED_TARGETS: string[] = [
 const STORAGE_KEY = "facs.channelLabels.v1";
 const SAVE_DEBOUNCE_MS = 600;
 
+/** この端末に覚えておくもの: 名前の出し方と、最後に使った共通の名前。 */
 interface Persisted {
   global: Record<string, string>;
-  perSample: Record<string, Record<string, string>>;
   mode: AxisLabelMode;
 }
 
@@ -109,7 +110,6 @@ function readLocal(): Partial<Persisted> {
     const j = JSON.parse(raw) as Partial<Persisted>;
     return {
       global: cleanFlat(j.global),
-      perSample: cleanNested(j.perSample),
       mode: isMode(j.mode) ? j.mode : undefined,
     };
   } catch {
@@ -157,24 +157,13 @@ interface LabelState {
   setScope: (scope: LabelScope) => void;
   /** そのサンプルの個別設定を全部消す（共通に戻す）。 */
   clearSample: (sampleId: string) => void;
-  /** 全部消す。 */
-  clearAll: () => void;
+  /** 共通の名前をまとめて入れる（{@link lastLabelsFor} の結果など）。 */
+  applyGlobal: (names: Record<string, string>) => void;
 
-  /**
-   * サーバ → ローカル。無ければ localStorage を使う。
-   *
-   * 既定（起動時）は「サーバが空でローカルに入力済み」なら**ローカルを押し上げる**
-   * （オフラインで付けた名前を消さない）。ワークスペースの読込では
-   * `serverWins: true` を渡す。そのワークスペースにターゲット名が無いなら
-   * 「無い」が正解なので、前のセッションの名前を残してはいけない。
-   */
-  load: (opts?: { serverWins?: boolean }) => Promise<void>;
-  /** ローカル → サーバ。エンドポイントが無ければ黙って localStorage だけ。 */
-  /**
-   * ローカル → サーバ。エンドポイントが無ければ黙って localStorage だけ。
-   * `{sync:true}` は「起動時の押し上げ」= Undo 履歴に段を作らない。
-   */
-  save: (opts?: { sync?: boolean }) => Promise<void>;
+  /** サーバ（＝いまの書類）の名前に合わせる。書類に無ければ「無い」が正しい。 */
+  load: () => Promise<void>;
+  /** 画面 → サーバ。 */
+  save: () => Promise<void>;
   /**
    * 溜まっているデバウンスを今すぐ吐き出す。
    * ★ワークスペース保存の直前に必ず呼ぶこと。打鍵から 600ms 以内に
@@ -185,12 +174,10 @@ interface LabelState {
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-const boot = readLocal();
-
 export const useLabelStore = create<LabelState>()((set, get) => ({
-  global: boot.global ?? {},
-  perSample: boot.perSample ?? {},
-  mode: boot.mode ?? DEFAULT_AXIS_LABEL_MODE,
+  global: {},
+  perSample: {},
+  mode: readLocal().mode ?? DEFAULT_AXIS_LABEL_MODE,
   scope: "global",
   serverSynced: null,
   saving: false,
@@ -263,54 +250,39 @@ export const useLabelStore = create<LabelState>()((set, get) => ({
     scheduleSave(get);
   },
 
-  clearAll: () => {
-    set({ global: {}, perSample: {} });
+  applyGlobal: (names) => {
+    set((s) => ({ global: { ...s.global, ...cleanFlat(names) } }));
     scheduleSave(get);
   },
 
-  load: async (opts) => {
+  load: async () => {
     let res;
     try {
       res = await api.channels.labels({ timeoutMs: 8000 });
     } catch {
-      // 404（未実装）・未接続はエラーにしない。ローカル状態のまま使える。
       set({ serverSynced: false });
       return;
     }
-    const global = cleanFlat(res.global);
-    const perSample = cleanNested(res.per_sample);
-    const serverEmpty =
-      !Object.keys(global).length && !Object.keys(perSample).length;
-    const local = get();
-    const localEmpty =
-      !Object.keys(local.global).length && !Object.keys(local.perSample).length;
-    if (serverEmpty && !localEmpty && !opts?.serverWins) {
-      // ★サーバが空でローカルに入力済み（オフラインで付けた名前）。
-      //   ここで上書きすると入力が消えるので、逆にローカルを押し上げる。
-      set({ serverSynced: true });
-      // ★起動時の押し上げ。ユーザ操作ではないので Undo の段にしない。
-      void get().save({ sync: true });
-      return;
-    }
-    set({ global, perSample, serverSynced: true });
+    set({
+      global: cleanFlat(res.global),
+      perSample: cleanNested(res.per_sample),
+      serverSynced: true,
+    });
     persist(get);
   },
 
-  save: async (opts) => {
+  save: async () => {
     const s = get();
     // ★replace:true が要る。サーバの既定は部分更新なので、消したターゲット名が
     //   （キーごと落ちるため）サーバ側に残ってしまう。全量を持っているのは UI 側。
     // ★★送る前に「いま読み込んでいるサンプルに実在する $PnN」だけに絞る。
-    //   localStorage は端末に残るので、別パネルの FCS を開くと知らない色素名が
-    //   混じる。サーバは知らないチャネルを 400 UNKNOWN_CHANNEL で弾くので、
-    //   絞らないと **PUT 全体が落ちて以後どの名前も同期されなくなる**。
-    //   絞って落とした分は localStorage には残す（元のパネルを開き直せば復活）。
+    //   サンプルを閉じると、もう無いチャネルの名前が残る。サーバは知らない
+    //   チャネルを 400 UNKNOWN_CHANNEL で弾くので、絞らないと **PUT 全体が
+    //   落ちて以後どの名前も届かなくなる**。
     const body: ChannelLabelsPutRequest = {
       global: pruneFlat(s.global),
       per_sample: prunePerSample(s.perSample),
       replace: true,
-      // ★ユーザの編集ではなく同期なら履歴に積ませない（サーバもこれを見る）
-      ...(opts?.sync ? { sync: true } : {}),
     };
     persist(get);
     set({ saving: true });
@@ -325,10 +297,10 @@ export const useLabelStore = create<LabelState>()((set, get) => ({
   },
 
   flush: async () => {
-    if (saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-    }
+    // ★溜まっていなければ送らない（送ると、何も変えていないのに履歴が1段増える）
+    if (!saveTimer && get().serverSynced !== false) return;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
     await get().save();
   },
 }));
@@ -399,7 +371,21 @@ function prunePerSample(
 
 function persist(get: () => LabelState): void {
   const s = get();
-  writeLocal({ global: s.global, perSample: s.perSample, mode: s.mode });
+  // ★名前の無い書類を開いても、最後に使った名前は消さない
+  const global = Object.keys(s.global).length ? s.global : (readLocal().global ?? {});
+  writeLocal({ global, mode: s.mode });
+}
+
+/**
+ * 最後に使った共通の名前のうち、`channels` に当てはまるもの。
+ * ★その名前を付けたチャネルが**全部**そろっているときだけ返す（同じパネルとみなす）。
+ */
+export function lastLabelsFor(channels: Iterable<string>): Record<string, string> | null {
+  const names = readLocal().global ?? {};
+  const keys = Object.keys(names);
+  if (!keys.length) return null;
+  const have = new Set(channels);
+  return keys.every((k) => have.has(k)) ? names : null;
 }
 
 /** 打鍵ごとに PUT を投げない。localStorage は即時、サーバは少し待ってから。 */
@@ -425,16 +411,6 @@ export function channelLabel(
 ): string {
   if (!channel) return "";
   return useLabelStore.getState().labelFor(channel, sampleId ?? null);
-}
-
-/** ターゲット名だけ（未設定なら色素名）。ゲート名など短くしたい場所用。 */
-export function channelShortLabel(
-  channel: string | null | undefined,
-  sampleId?: string | null,
-): string {
-  if (!channel) return "";
-  const t = useLabelStore.getState().targetFor(channel, sampleId ?? null);
-  return t ?? channel;
 }
 
 /** ターゲット名が付いているか（付いていなければ null）。 */

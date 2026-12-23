@@ -1,4 +1,4 @@
-"""§7 段階0 — `core/store.py`（EventStore）の結線。
+"""`core/store.py`（EventStore）の結線。
 
 `core/comp.py` の float64 実装と `EventStore.analysis()` の float32 常駐が
 同じ答えを出すことを固定する。ここがずれると「補正エディタで見た値」と
@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.stage0, pytest.mark.realdata]
 
 
 def test_store_exposes_channels_by_name_only(store, sample_id):
-    """★§8.1 P6: `column()` は名前しか受け取らない。"""
+    """★`column()` は名前しか受け取らない。"""
     meta = store.meta(sample_id)
     assert meta.n_events == N_EVENTS
     assert len(meta.channels) == 19
@@ -29,7 +29,7 @@ def test_store_exposes_channels_by_name_only(store, sample_id):
 
 def test_raw_is_untouched_by_compensation(store, sample_id, S_recommended,
                                           fluor_names):
-    """`raw()` は常に未補正のまま。飽和の事実を消さない（§4.7）。"""
+    """`raw()` は常に未補正のまま。飽和の事実を消さない。"""
     before = np.array(store.raw(sample_id), copy=True)
     store.set_compensation(S_recommended, fluor_names)
     try:
@@ -63,7 +63,7 @@ def test_analysis_matches_float64_reference(store, sample_id, S_recommended,
 def test_compensation_cache_is_keyed_by_matrix_content(store, sample_id,
                                                        S_file, S_recommended,
                                                        fluor_names):
-    """§8.2 C14: comp_key は行列の内容から決まる。同じ行列なら同じキー。"""
+    """comp_key は行列の内容から決まる。同じ行列なら同じキー。"""
     store.set_compensation(S_file, fluor_names)
     k1 = store.comp_key
     store.set_compensation(S_recommended, fluor_names)
@@ -80,7 +80,7 @@ def test_compensation_cache_is_keyed_by_matrix_content(store, sample_id,
 
 def test_setting_compensation_invalidates_masks(store, sample_id, p1_p2_gates,
                                                 S_recommended, fluor_names):
-    """§3.1: マスクは analysis space 上で計算されているので行列変更で破棄する。"""
+    """マスクは analysis space 上で計算されているので行列変更で破棄する。"""
     from core import gating
 
     gating.recompute(store, sample_id, p1_p2_gates, store.comp_key)
@@ -94,7 +94,7 @@ def test_setting_compensation_invalidates_masks(store, sample_id, p1_p2_gates,
 
 
 def test_column_is_contiguous_and_readonly(store, sample_id):
-    """§4.4: Fortran order で持ち、1列をコピー無しで返す（書き換え禁止）。"""
+    """Fortran order で持ち、1列をコピー無しで返す（書き換え禁止）。"""
     col = store.column(sample_id, "FSC-A")
     assert col.flags["C_CONTIGUOUS"] or col.flags["F_CONTIGUOUS"]
     assert not col.flags["WRITEABLE"], "呼び出し側の書き換えで store が壊れる"

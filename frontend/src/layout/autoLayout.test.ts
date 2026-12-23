@@ -1,7 +1,7 @@
 /**
  * autoLayout.ts の単体テスト（`npx vitest run`）。
  *
- * ゲート木は __fixtures__/gateTree.json（典型的な散乱ゲーティングの合成データ）
+ * ゲート木は __fixtures__/gateTree.json（よくある散乱のゲートの形だけを持つ、作ったデータ）
  * をそのまま読んで検証する。
  */
 import { describe, expect, it } from "vitest";
@@ -361,7 +361,7 @@ describe("壊れた木・特殊なゲートでも落ちない", () => {
 });
 
 // ---------------------------------------------------------------------------
-describe("典型的な散乱ゲーティングの木（__fixtures__/gateTree.json）", () => {
+describe("よくある散乱のゲート（P1 → P2）", () => {
   interface RawGate {
     id: string;
     name: string;
@@ -429,7 +429,7 @@ describe("典型的な散乱ゲーティングの木（__fixtures__/gateTree.jso
   });
 
   it("描く母集団は親（タイルの gateId）で、重ねるのは自分", () => {
-    // ★リクエストの組み立ては store/layout.ts が持つ。ここは
+    // ★リクエストの組み立ては store/plotRequest.ts が持つ。ここは
     //   「gateId = 親、overlays = 自分」だけを固定する。
     const tiles = buildGatingStrategy(gates, { sampleId: SID });
     expect(tiles[1].gateId).toBe(gates[0].id);

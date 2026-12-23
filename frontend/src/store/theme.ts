@@ -7,12 +7,14 @@
  * ★index.html 側で先に適用しておくので、ここでは同期するだけ（ちらつき防止）。
  */
 import { create } from "zustand";
+import { host } from "../lib/host.ts";
 
 export type Theme = "dark" | "light";
 const KEY = "cytocanvas.theme";
 
 function apply(t: Theme) {
   document.documentElement.setAttribute("data-theme", t);
+  host?.setTheme(t);
   try {
     localStorage.setItem(KEY, t);
   } catch {

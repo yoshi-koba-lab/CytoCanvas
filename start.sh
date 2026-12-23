@@ -1,226 +1,219 @@
 #!/usr/bin/env bash
 #
-# cytocanvas をバックエンド + フロントまとめて起動する。
+# CytoCanvas を起動する。
 #
-#   ./start.sh              バックエンド(8777) + vite dev(5273)。Ctrl-C で両方止まる
-#   ./start.sh --single     フロントをビルドしてバックエンド1本(8777)で配信する
-#   ./start.sh --backend    バックエンドだけ
-#   ./start.sh --stop       起動しっぱなしのプロセスを止める
+#   ./start.sh              起動して画面を開く（すでに動いていれば画面だけ開く）
+#   ./start.sh --restart    立ち上げ直す
+#   ./start.sh --stop       止める（起動した画面で Ctrl-C でもよい）
+#   ./start.sh --dev        開発用。画面を vite で動かし、変更をすぐ反映する
+#   ./start.sh --backend    処理部分だけ
 #
-# 環境変数で上書きできる:
-#   FACS_PYTHON=/opt/anaconda3/bin/python3   Python
-#   FACS_PORT=8777                            バックエンドのポート
-#   FACS_WEB_PORT=5273                        vite dev のポート
-#   FACS_NO_OPEN=1                            ブラウザを自動で開かない
+# 環境変数:
+#   FACS_PORT=8777          ポート
+#   FACS_WEB_PORT=5273      --dev の画面のポート
+#   FACS_PYTHON=...         使う Python（3.12 以降）
+#   FACS_CACHE_DIR=...      部品とログの置き場所
+#   FACS_NO_OPEN=1          ブラウザを開かない
 #
-# ★元データ（/Volumes/DATA/... など）は読み取りしかしない。
-#   ワークスペース JSON や書き出しは、ユーザが指定した別の場所にだけ書く。
+# Python の部品・組み立てた画面・ログは、このフォルダの外（キャッシュ）に置く。
+# このフォルダが Dropbox や iCloud の中にあっても、同期に載せないため。
+# 測定ファイル（FCS）は読むだけで、書き換えない。
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BACKEND="$HERE/backend"
-FRONTEND="$HERE/frontend"
-RUNDIR="$HERE/.run"
-mkdir -p "$RUNDIR"
-
-PY="${FACS_PYTHON:-/opt/anaconda3/bin/python3}"
+if [ -n "${FACS_CACHE_DIR:-}" ]; then CACHE="$FACS_CACHE_DIR"
+elif [ "$(uname)" = "Darwin" ]; then CACHE="$HOME/Library/Caches/CytoCanvas"
+else CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/cytocanvas"; fi
 PORT="${FACS_PORT:-8777}"
 WEB_PORT="${FACS_WEB_PORT:-5273}"
-# ★pid/log は **ポート別**。共有にすると、別ポートで動かした検証用プロセスの
-#   --stop が本番（8777）を kill する事故が起きる（実際に起きた）。
-BACK_PIDF="$RUNDIR/backend.$PORT.pid"
-WEB_PIDF="$RUNDIR/frontend.$WEB_PORT.pid"
-BACK_LOG="$RUNDIR/backend.$PORT.log"
-WEB_LOG="$RUNDIR/frontend.$WEB_PORT.log"
-MODE="dev"
+RUN="$CACHE/run"
+# ★pid とログはポートごと。検証用に別のポートで動かしたものと取り違えない。
+PIDF="$RUN/backend.$PORT.pid"
+LOG="$RUN/backend.$PORT.log"
+WEB_PIDF="$RUN/web.$WEB_PORT.pid"
+WEB_LOG="$RUN/web.$WEB_PORT.log"
+mkdir -p "$RUN"
 
-case "${1:-}" in
-  --single|--build) MODE="single" ;;
-  --backend)        MODE="backend" ;;
-  --stop)           MODE="stop" ;;
-  -h|--help)        sed -n '2,20p' "$0"; exit 0 ;;
-  "")               ;;
-  *) echo "不明な引数: $1（--single / --backend / --stop / --help）" >&2; exit 2 ;;
-esac
+MODE="app"; RESTART=0
+for a in "$@"; do
+  case "$a" in
+    --restart) RESTART=1 ;;
+    --dev)     MODE="dev" ;;
+    --backend) MODE="backend" ;;
+    --stop)    MODE="stop" ;;
+    -h|--help) sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "分からない指定: $a（--help で一覧）" >&2; exit 2 ;;
+  esac
+done
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'エラー: %s\n' "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
-say()  { printf '\033[36m[facs]\033[0m %s\n' "$*"; }
-warn() { printf '\033[33m[facs]\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[31m[facs]\033[0m %s\n' "$*" >&2; exit 1; }
-
-port_pid() {  # 指定ポートを LISTEN している PID
-  lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1
-}
-
-# 1つの pid ファイルを止める。返り値 0 = 実際に止めた。
+# 止める
+# ---------------------------------------------------------------------------
+# ★終わるのを待つ。処理部分は、終わるときに自動保存を書き切る。
 stop_pidfile() {
-  local f="$1" pid
+  local f="$1" pid i
   [ -f "$f" ] || return 1
-  pid="$(cat "$f" 2>/dev/null || true)"
-  if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
-    # 子（uvicorn の reloader / npm の vite）ごと落とす
-    pkill -P "$pid" 2>/dev/null || true
-    rm -f "$f"
-    return 0
-  fi
-  rm -f "$f"          # 死んだ pid の置き土産は掃除する
-  return 1
+  pid="$(cat "$f" 2>/dev/null)"; rm -f "$f"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  pkill -TERM -P "$pid" 2>/dev/null
+  kill -TERM "$pid" 2>/dev/null
+  for i in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.1; done
+  kill -KILL "$pid" 2>/dev/null
+  return 0
 }
 
-# --stop の対象。
-#   引数なし         … **このスクリプトが起動した全インスタンス**（pid ファイルを総なめ）
-#   FACS_PORT 等あり … そのポートのものだけ
-#
-# ★総なめにする理由: pid/log をポート別にしたのは、検証用に別ポートで動かした
-#   プロセスの --stop が本番（8777）を kill する事故を防ぐため。ただし当初は
-#   「いまの環境変数から決まる2つ」しか見ていなかったので、FACS_PORT=9000 で
-#   起動したインスタンスは素の `--stop` から**見えず**、「起動中のプロセスは
-#   見つからなかった」と言いながら生き残っていた（事故の裏返し）。
-#   pid ファイルは必ずこのスクリプトが書いたものなので、総なめでも他人の
-#   プロセスを撃つことはない。
-stop_all() {
-  local stopped=0 f
+if [ "$MODE" = "stop" ]; then
+  n=0
   if [ -n "${FACS_PORT:-}${FACS_WEB_PORT:-}" ]; then
-    for f in "$BACK_PIDF" "$WEB_PIDF"; do
-      stop_pidfile "$f" && stopped=1
-    done
+    stop_pidfile "$PIDF" && n=1
+    stop_pidfile "$WEB_PIDF" && n=1
   else
-    for f in "$RUNDIR"/backend.*.pid "$RUNDIR"/frontend.*.pid; do
-      [ -e "$f" ] || continue          # glob が展開されなかった場合
-      stop_pidfile "$f" && stopped=1
-    done
+    for f in "$RUN"/*.pid; do [ -e "$f" ] && stop_pidfile "$f" && n=1; done
   fi
-  [ "$stopped" = 1 ] && say "停止した。" || say "起動中のプロセスは見つからなかった。"
-}
-
-if [ "$MODE" = "stop" ]; then stop_all; exit 0; fi
-
-# ---------------------------------------------------------------------------
-# 事前チェック
-# ---------------------------------------------------------------------------
-command -v "$PY" >/dev/null 2>&1 || PY="$(command -v python3 || true)"
-[ -n "$PY" ] || die "python3 が見つからない。FACS_PYTHON=... で指定すること。"
-
-"$PY" - <<'EOF' || die "Python の依存が足りない。 pip install -r backend/requirements.txt"
-import sys
-missing = []
-for m in ("fastapi", "uvicorn", "numpy", "scipy", "pydantic", "PIL"):
-    try:
-        __import__(m)
-    except ImportError:
-        missing.append(m)
-if missing:
-    print("不足:", ", ".join(missing), file=sys.stderr)
-    sys.exit(1)
-EOF
-
-if [ "$MODE" != "backend" ]; then
-  command -v npm >/dev/null 2>&1 || die "npm が見つからない（Node 20+ が要る）。"
-  if [ ! -d "$FRONTEND/node_modules" ]; then
-    say "フロントの依存を入れる（初回のみ・数十秒）…"
-    (cd "$FRONTEND" && npm install --no-audit --no-fund) || die "npm install に失敗した。"
-  fi
+  [ "$n" = 1 ] && say "止めました。" || say "動いていません。"
+  exit 0
 fi
 
-# 既に上がっているものがあれば止める（ポートの取り合いを避ける）
-if [ -n "$(port_pid "$PORT")" ]; then
-  warn "ポート $PORT は既に使われている。前回のプロセスを止める。"
-  stop_all
-  sleep 1
-  [ -z "$(port_pid "$PORT")" ] || die "ポート $PORT を開放できなかった（別アプリが使っている）。"
+# ---------------------------------------------------------------------------
+# 用意（初回と、更新したときだけ時間がかかる）
+# ---------------------------------------------------------------------------
+sum_of() { (cd "$HERE" && find "$@" -type f ! -name '*.test.ts' ! -name '*.pyc' ! -name '.DS_Store' -print0 2>/dev/null \
+              | LC_ALL=C sort -z | xargs -0 shasum | shasum | cut -c1-12); }
+
+python_ok() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 12))' >/dev/null 2>&1; }
+
+prepare_python() {
+  local req="$HERE/backend/requirements.txt" p py="" uv
+  VENV="$CACHE/python-$(shasum "$req" | cut -c1-12)"
+  [ -f "$VENV/.ready" ] && "$VENV/bin/python" -c 'pass' >/dev/null 2>&1 && return
+  for p in "${FACS_PYTHON:-}" python3.14 python3.13 python3.12 python3 \
+           /opt/homebrew/bin/python3 /usr/local/bin/python3 /opt/anaconda3/bin/python3; do
+    [ -n "$p" ] && command -v "$p" >/dev/null 2>&1 && python_ok "$p" && py="$(command -v "$p")" && break
+  done
+  uv="$(command -v uv || true)"
+  [ -n "$py$uv" ] || die "Python 3.12 以降が見つかりません。https://www.python.org/downloads/ から入れてください。"
+  say "Python の部品を用意しています（初回だけ・1分ほど）…"
+  rm -rf "$VENV"
+  if [ -n "$uv" ]; then
+    "$uv" venv -q --python "${py:-3.12}" "$VENV" \
+      && "$uv" pip install -q --python "$VENV/bin/python" -r "$req"
+  else
+    "$py" -m venv "$VENV" && "$VENV/bin/python" -m pip install -q --disable-pip-version-check -r "$req"
+  fi || { rm -rf "$VENV"; die "Python の部品を用意できませんでした（ネットワークにつながっているか確認してください）。"; }
+  touch "$VENV/.ready"
+  for p in "$CACHE"/python-*; do [ "$p" = "$VENV" ] || rm -rf "$p"; done
+}
+
+prepare_web() {
+  local want src="$CACHE/web/src/frontend" lock
+  want="$(sum_of frontend/src frontend/public frontend/index.html frontend/package.json \
+                 frontend/package-lock.json frontend/vite.config.ts shared)"
+  WEB_DIST="$CACHE/web/dist"
+  [ "$(cat "$WEB_DIST/.built" 2>/dev/null)" = "$want" ] && return
+  command -v npm >/dev/null 2>&1 || die "Node.js が見つかりません。https://nodejs.org/ から 22.12 以降を入れてください。"
+  node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=12)?0:1)' \
+    || die "Node.js が古いです（$(node --version)）。22.12 以降にしてください。"
+  say "画面を組み立てています…"
+  mkdir -p "$src"
+  rm -rf "$src/src" "$src/public" "$CACHE/web/src/shared"
+  (cd "$HERE" && tar cf - --exclude node_modules --exclude dist frontend shared) \
+    | tar xf - -C "$CACHE/web/src" || die "画面の元をコピーできませんでした。"
+  lock="$(shasum "$src/package-lock.json" | cut -c1-12)"
+  if [ "$(cat "$src/node_modules/.lock" 2>/dev/null)" != "$lock" ]; then
+    (cd "$src" && npm ci --no-audit --no-fund --no-progress --loglevel=error >/dev/null) \
+      || die "画面の部品を用意できませんでした（ネットワークにつながっているか確認してください）。"
+    printf '%s' "$lock" > "$src/node_modules/.lock"
+  fi
+  (cd "$src" && node_modules/.bin/vite build --outDir "$CACHE/web/dist.new" --emptyOutDir --logLevel error) \
+    || die "画面を組み立てられませんでした。"
+  printf '%s' "$want" > "$CACHE/web/dist.new/.built"
+  rm -rf "$WEB_DIST" && mv "$CACHE/web/dist.new" "$WEB_DIST"
+}
+
+prepare_python
+[ "$MODE" = "app" ] && prepare_web
+BUILD="$(sum_of backend/api backend/core backend/requirements.txt)-$(cat "${WEB_DIST:-/nonexistent}/.built" 2>/dev/null || echo none)"
+
+# ---------------------------------------------------------------------------
+# すでに動いているか
+# ---------------------------------------------------------------------------
+URL="http://127.0.0.1:$PORT/"
+open_url() { [ "${FACS_NO_OPEN:-}" = "1" ] || { command -v open >/dev/null 2>&1 && open "$1"; } || true; }
+
+health="$(curl -fsS -m 3 "${URL}api/health" 2>/dev/null || true)"
+if [ -n "$health" ]; then
+  case "$health" in
+    *'"name":"CytoCanvas"'*) ;;
+    *'"n_samples":0'*) RESTART=1 ;;
+    *) [ "$RESTART" = 1 ] || die "ポート $PORT で以前の版が動いています。作業を保存してから ./start.sh --restart で入れ替えてください。" ;;
+  esac
+  if [ "$RESTART" = 0 ] && [ "$MODE" = "app" ]; then
+    case "$health" in *"\"build\":\"$BUILD\""*) say "動いています: $URL"; open_url "$URL"; exit 0 ;; esac
+    say "新しい版に入れ替えます（開いている内容は引き継がれます）…"
+  fi
+  if ! stop_pidfile "$PIDF"; then
+    # このスクリプトの記録に無い（以前の版の start.sh や、手で起動したもの）
+    old="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)"
+    case "$(ps -o command= -p "${old:-0}" 2>/dev/null)" in
+      *"uvicorn api.main:app"*) echo "$old" > "$PIDF"; stop_pidfile "$PIDF" ;;
+      *) die "ポート $PORT を空けられませんでした。" ;;
+    esac
+  fi
+elif [ -n "$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)" ]; then
+  die "ポート $PORT は別のアプリが使っています。FACS_PORT=8778 ./start.sh のように番号を変えてください。"
 fi
 
 # ---------------------------------------------------------------------------
 # 起動
 # ---------------------------------------------------------------------------
-PIDS=()
 cleanup() {
-  echo
-  say "終了処理…"
-  for pid in "${PIDS[@]:-}"; do
-    [ -n "${pid:-}" ] || continue
-    pkill -P "$pid" 2>/dev/null || true
-    kill "$pid" 2>/dev/null || true
-  done
-  rm -f "$BACK_PIDF" "$WEB_PIDF"
-  wait 2>/dev/null || true
-  say "停止した。"
+  trap - INT TERM EXIT
+  [ "$MODE" = "dev" ] && stop_pidfile "$WEB_PIDF"
+  # 別の start.sh が入れ替えた後なら、そちらのものを止めない
+  [ "$(cat "$PIDF" 2>/dev/null)" = "$PID" ] && stop_pidfile "$PIDF"
+  exit "${1:-0}"
 }
-trap cleanup INT TERM EXIT
+RELOAD=()
+[ "$MODE" = "dev" ] && RELOAD=(--reload --reload-dir "$HERE/backend")
+# ★端末を閉じただけで処理部分が即死しないように HUP は無視させ、下の cleanup から止める
+#   （終わるときに自動保存を書き切るため）。
+( trap "" HUP; cd "$HERE/backend" \
+  && FACS_WEB_DIST="${WEB_DIST:-}" FACS_BUILD="$BUILD" PYTHONDONTWRITEBYTECODE=1 \
+     exec "$VENV/bin/python" -m uvicorn api.main:app --host 127.0.0.1 --port "$PORT" \
+          --log-level warning ${RELOAD[@]+"${RELOAD[@]}"} ) > "$LOG" 2>&1 &
+PID=$!
+echo "$PID" > "$PIDF"
+trap 'cleanup 0' INT TERM HUP
+trap 'cleanup $?' EXIT
 
-if [ "$MODE" = "single" ]; then
-  say "フロントをビルドする…"
-  (cd "$FRONTEND" && npm run build) || die "ビルドに失敗した。"
-fi
-
-say "バックエンドを起動する（127.0.0.1:$PORT）…"
-( cd "$BACKEND" && exec "$PY" -m uvicorn api.main:app --host 127.0.0.1 --port "$PORT" ) \
-  > "$BACK_LOG" 2>&1 &
-BACK_PID=$!
-PIDS+=("$BACK_PID")
-echo "$BACK_PID" > "$BACK_PIDF"
-
-# health が返るまで待つ（最大30秒）
-for i in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then break; fi
-  if ! kill -0 "$BACK_PID" 2>/dev/null; then
-    warn "バックエンドが落ちた。ログ:"; tail -30 "$BACK_LOG" >&2; exit 1
-  fi
-  sleep 0.5
+for i in $(seq 1 300); do
+  curl -fsS -m 2 "${URL}api/health" >/dev/null 2>&1 && break
+  kill -0 "$PID" 2>/dev/null || { tail -20 "$LOG" >&2; die "起動できませんでした（ログ: $LOG）。"; }
+  sleep 0.1
 done
-curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 \
-  || { warn "バックエンドが応答しない。ログ:"; tail -30 "$BACK_LOG" >&2; exit 1; }
-say "バックエンド OK: http://127.0.0.1:$PORT/api/health"
-
-URL="http://127.0.0.1:$PORT/"
 
 if [ "$MODE" = "dev" ]; then
-  say "フロント（vite dev）を起動する…"
-  # ★vite の /api プロキシ先は VITE_API_TARGET で決まる（既定 8777）。
-  #   FACS_PORT を変えたときにこれを渡さないと、バックエンドは $PORT に
-  #   立つのにブラウザからの /api は 8777（＝別に動いている本番）へ飛ぶ。
-  #   検証用インスタンスが利用者のセッションを壊すので、必ず一致させる。
-  ( cd "$FRONTEND" && VITE_API_TARGET="http://127.0.0.1:$PORT" \
-      exec npm run dev -- --port "$WEB_PORT" ) \
-    > "$WEB_LOG" 2>&1 &
-  WEB_PID=$!
-  PIDS+=("$WEB_PID")
-  echo "$WEB_PID" > "$WEB_PIDF"
-  # ★vite は ::1 にだけ bind する。127.0.0.1 ではなく localhost で開くこと。
+  [ -d "$HERE/frontend/node_modules" ] || (cd "$HERE/frontend" && npm ci --no-audit --no-fund) \
+    || die "画面の部品を用意できませんでした。"
+  # ★中継先を必ず渡す。渡さないと、別のポートで動かした検証用の画面が 8777 を操作する。
+  ( cd "$HERE/frontend" && VITE_API_TARGET="http://127.0.0.1:$PORT" \
+      exec npx vite --port "$WEB_PORT" --strictPort ) > "$WEB_LOG" 2>&1 &
+  echo $! > "$WEB_PIDF"
   URL="http://localhost:$WEB_PORT/"
-  for i in $(seq 1 60); do
-    curl -fsS "$URL" >/dev/null 2>&1 && break
-    if ! kill -0 "$WEB_PID" 2>/dev/null; then
-      warn "vite が落ちた。ログ:"; tail -30 "$WEB_LOG" >&2; exit 1
-    fi
-    sleep 0.5
-  done
+  for i in $(seq 1 100); do curl -fsS -m 2 "$URL" >/dev/null 2>&1 && break; sleep 0.1; done
 fi
 
-echo
-say "起動した ->  $URL"
-if [ "$MODE" = "dev" ]; then
-  say "  バックエンド: http://127.0.0.1:$PORT/api/health   ログ: $BACK_LOG"
-  say "  フロント    : $URL                                ログ: $WEB_LOG"
-else
-  say "  ログ: $BACK_LOG"
-fi
-say "止めるときは Ctrl-C（別ターミナルからなら ./start.sh --stop）"
-echo
+say "起動しました: $URL"
+say "止めるときは Ctrl-C（別の画面からは ./start.sh --stop）"
+[ "$MODE" = "backend" ] || open_url "$URL"
 
-if [ "${FACS_NO_OPEN:-}" != "1" ] && command -v open >/dev/null 2>&1; then
-  open "$URL" >/dev/null 2>&1 || true
+while kill -0 "$PID" 2>/dev/null; do sleep 1; done
+# 止められた（--stop・入れ替え）なら静かに終わる。落ちたのなら理由を出す
+if [ "$(cat "$PIDF" 2>/dev/null)" = "$PID" ]; then
+  tail -20 "$LOG" >&2
+  rm -f "$PIDF"
+  die "処理部分が止まりました（ログ: $LOG）。"
 fi
-
-# どちらかが死ぬまで待つ。
-# ★macOS 標準の bash は 3.2 で `wait -n` が無いので、素朴なポーリングにする。
-while :; do
-  for pid in "${PIDS[@]}"; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      warn "プロセス $pid が終了した。全体を止める。"
-      exit 1     # trap cleanup が残りを片付ける
-    fi
-  done
-  sleep 1
-done

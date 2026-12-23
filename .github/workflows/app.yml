@@ -1,0 +1,94 @@
+# テストし、Mac アプリを組み立てて、できたアプリを実際に動かして確かめる。
+# v1.2.3 のようなタグを付けて push すると、DMG を GitHub の Releases に載せる。
+name: CytoCanvas
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  app:
+    # 処理部分（Python）を丸ごと入れるので、アプリは、その種類の Mac でしか作れない。
+    # macos-15-intel は GitHub の最後の Intel 機（2027年8月まで）。無くなったら、その行を消す。
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: 処理部分のテスト
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r backend/requirements-dev.txt
+          "$RUNNER_TEMP/venv/bin/python" -m pytest
+
+      - name: 画面のテスト
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+
+      - name: アプリを組み立てて、動かす
+        env:
+          FACS_CACHE_DIR: ${{ runner.temp }}/cytocanvas
+          FACS_PYTHON: python
+          E2E_SHOTS: ${{ runner.temp }}/shots
+        run: desktop/build.sh --test
+
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: 失敗したときの画面-${{ matrix.runner }}
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dmg-${{ matrix.runner }}
+          path: desktop/dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: app
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dmg-*
+          path: dmg
+          merge-multiple: true
+      - name: Releases に載せる
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # タグと、アプリの版が食い違っていたら載せない
+          grep -qx "VERSION = \"${TAG#v}\"" backend/core/version.py
+          # CHANGELOG.md の、この版の節だけを説明にする
+          awk -v v="## ${TAG#v}" 'index($0, "## ") == 1 {on = (index($0, v) == 1); next} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$TAG" dmg/*.dmg --title "CytoCanvas ${TAG#v}" --notes-file notes.md --verify-tag

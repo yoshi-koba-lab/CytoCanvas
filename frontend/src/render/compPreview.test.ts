@@ -24,7 +24,6 @@ import {
   shearK,
   shearSwapped,
   smoothGrid,
-  suggestBins,
 } from "./compPreview.ts";
 
 // ---------------------------------------------------------------------------
@@ -74,7 +73,7 @@ function rng(seed: number): () => number {
   };
 }
 
-/** §1.6 の実測に近い形の 5ch 行列（非対角 > 1 も入れる）。 */
+/** 実測に近い形の 5ch 行列（非対角 > 1 も入れる）。 */
 function sampleMatrix(): number[][] {
   return [
     [1, 0.5741, 0.0664, 0.0102, 0.0031],
@@ -373,15 +372,6 @@ describe("densityRank", () => {
   it("support が空なら全部 0（落ちない）", () => {
     const r = densityRank(Float64Array.from([1, 2]), Uint32Array.from([0, 0]));
     expect(Array.from(r)).toEqual([0, 0]);
-  });
-});
-
-describe("suggestBins", () => {
-  it("backend の suggest_bins と同じ値（n=10^4 -> 128 / 10^5 以上 -> 512）", () => {
-    expect(suggestBins(10_000)).toBe(128);
-    expect(suggestBins(100_000)).toBe(512);
-    expect(suggestBins(10_000_000)).toBe(512);
-    expect(suggestBins(1)).toBe(64);
   });
 });
 

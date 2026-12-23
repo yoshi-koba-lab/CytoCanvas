@@ -1,4 +1,4 @@
-"""/api/fs/* — 「場所」を選ぶためのディレクトリ一覧（§5 の補助）。
+"""/api/fs/* — 「場所」を選ぶためのディレクトリ一覧（の補助）。
 
 画面のパス入力（読み込み / 保存 / ワークシート読込）を手打ちからプルダウンに
 するためだけの最小 API。**読むだけ**で、作成・削除・移動・書き込みは一切しない。
@@ -6,7 +6,7 @@
 - ``GET /api/fs/roots``        … 出発点の一覧（最近使った場所 / マウント済み
   ボリューム / ホーム・デスクトップ・書類）
 - ``GET /api/fs/list?path=``   … そのディレクトリの中身。サブディレクトリと
-  **開ける拡張子のファイル**（.fcs / .facsws / .json / .Experiment）だけ。
+  **開ける拡張子のファイル**（.fcs / .lmd / .facsws / .json / .Experiment）だけ。
   先頭に親ディレクトリ（``..``）を入れる。
 
 ★安全策
@@ -19,12 +19,12 @@
 
 ★「最近使った場所」は最大10件。読み込み・保存が成功したときに ``remember()``
   を呼ぶ（session.py / workspace.py）。
-  **プロセスをまたいで残す**（``~/.cytocanvas/recent.json``）。以前はメモリ
-  だけだったので、アプリを再起動するたびに空になり「覚えてくれない」状態だった。
+  **プロセスをまたいで残す**（core/appdirs.py の置き場所の ``recent.json``）。
   - 書き出しは一時ファイル＋ ``os.replace`` （途中で落ちても壊れた JSON を
     残さない）。読み書きに失敗しても**例外は出さない**（履歴は捨ててよい）。
   - 置き場所は ``FACS_STATE_DIR`` で差し替えられる（テスト・検証で本番の
-    ``~/.cytocanvas`` を汚さないため）。
+    記録を汚さないため）。
+  - 開いた・保存したワークシートのパスも同じファイルに残す（``worksheets``）。
   - 読み直したときに**消えている場所も落とさない**。USB が外れているだけの
     ことがあるので、``build_roots`` が ``available=False`` を付けて出す。
 """
@@ -33,11 +33,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from typing import Any
 
 from fastapi import APIRouter
 
+from core import appdirs
 from . import deps
 from .models import Res
 
@@ -45,10 +47,17 @@ router = APIRouter(prefix="/api/fs", tags=["fs"])
 
 #: 画面から開ける拡張子（小文字）。これ以外のファイルは一覧に出さない。
 #: ``.fcsws.json`` は ``.json`` で拾える。
-OPENABLE_EXTS: tuple[str, ...] = (".fcs", ".facsws", ".json", ".experiment")
+OPENABLE_EXTS: tuple[str, ...] = (".fcs", ".lmd", ".facsws", ".json", ".experiment")
+
+#: ``?exts=`` で**明示したときだけ**出せる拡張子。細胞画像の出所（抽出 TIFF の zip・
+#: FACSChorus の .cvw）を選ぶ画面用。★既定の一覧（FCS を開く画面）には出さない。
+PICKABLE_EXTS: tuple[str, ...] = OPENABLE_EXTS + (".zip", ".cvw")
 
 #: 1回の一覧で返す最大件数。
 MAX_ENTRIES = 2000
+
+#: macOS の「中身がまだクラウドにある」印（<sys/stat.h>）。
+SF_DATALESS = 0x40000000
 
 #: パスの深さ上限（シンボリックリンクの輪に無限に潜らせない）。
 MAX_DEPTH = 40
@@ -57,6 +66,7 @@ MAX_DEPTH = 40
 RECENT_MAX = 10
 
 _recent: list[str] = []
+_worksheets: list[str] = []
 _recent_lock = threading.Lock()
 #: ディスクから読み直したか（初回の recent()/remember() で1度だけ）。
 _recent_loaded = False
@@ -64,9 +74,7 @@ _recent_loaded = False
 
 def _state_path() -> str:
     """「最近使った場所」の保存先。``FACS_STATE_DIR`` があればそちらの下。"""
-    base = os.environ.get("FACS_STATE_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cytocanvas")
-    return os.path.join(base, "recent.json")
+    return appdirs.state_path("recent.json")
 
 
 def _load_locked() -> None:
@@ -75,30 +83,27 @@ def _load_locked() -> None:
     if _recent_loaded:
         return
     _recent_loaded = True
+    appdirs.adopt_legacy("recent.json")
     try:
         with open(_state_path(), encoding="utf-8") as fh:
             data = json.load(fh)
-        items = data.get("recent") if isinstance(data, dict) else data
-        if not isinstance(items, list):
-            return
-        for d in items:
+    except Exception:                       # 無い・壊れている。履歴は捨ててよい
+        return
+    items = data.get("recent") if isinstance(data, dict) else data
+    sheets = data.get("worksheets") if isinstance(data, dict) else None
+    for src, dst in ((items, _recent), (sheets, _worksheets)):
+        for d in src if isinstance(src, list) else []:
             # ★存在しない場所も落とさない（USB が外れているだけのことがある）。
-            if isinstance(d, str) and d and d not in _recent:
-                _recent.append(d)
-        del _recent[RECENT_MAX:]
-    except Exception:                       # pragma: no cover - 履歴は捨ててよい
-        pass
+            if isinstance(d, str) and d and d not in dst:
+                dst.append(d)
+        del dst[RECENT_MAX:]
 
 
 def _save_locked() -> None:
     """ディスクへ書き戻す（``_recent_lock`` を持って呼ぶこと）。"""
     try:
-        path = _state_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"recent": list(_recent)}, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)               # 途中で落ちても壊れた JSON を残さない
+        appdirs.write_json_atomic(_state_path(), {
+            "recent": list(_recent), "worksheets": list(_worksheets)})
     except Exception:                       # pragma: no cover - 履歴は捨ててよい
         pass
 
@@ -116,7 +121,7 @@ def remember(path: str | None) -> None:
             return
         ap = os.path.abspath(os.path.expanduser(str(path)))
         d = ap if os.path.isdir(ap) else os.path.dirname(ap)
-        if not d or not os.path.isdir(d):
+        if not d or not os.path.isdir(d) or appdirs.is_dropped(ap):
             return
         with _recent_lock:
             _load_locked()
@@ -129,6 +134,24 @@ def remember(path: str | None) -> None:
         pass
 
 
+def remember_worksheet(path: str) -> None:
+    """開いた・保存したワークシートを積む（フォルダのほうも :func:`remember` で積む）。"""
+    remember(path)
+    try:
+        ap = os.path.abspath(os.path.expanduser(str(path)))
+        if appdirs.is_dropped(ap):
+            return
+        with _recent_lock:
+            _load_locked()
+            if ap in _worksheets:
+                _worksheets.remove(ap)
+            _worksheets.insert(0, ap)
+            del _worksheets[RECENT_MAX:]
+            _save_locked()
+    except Exception:                       # pragma: no cover - 記録は捨ててよい
+        pass
+
+
 def recent() -> list[str]:
     """新しい順の「最近使った場所」。"""
     with _recent_lock:
@@ -136,11 +159,32 @@ def recent() -> list[str]:
         return list(_recent)
 
 
+def recent_worksheets() -> list[str]:
+    """新しい順の「最近使ったワークシート」（パス）。"""
+    with _recent_lock:
+        _load_locked()
+        return list(_worksheets)
+
+
+def default_save_dir() -> str | None:
+    """最初に出す保存先。前に保存した場所、無ければ「書類」。
+
+    ★FCS のあるフォルダは勧めない（測定データの置き場に書き足さない）。
+    """
+    home = os.path.expanduser("~")
+    for d in [*(os.path.dirname(p) for p in recent_worksheets()),
+              os.path.join(home, "Documents"), home]:
+        if os.path.isdir(d) and os.access(d, os.W_OK):
+            return d
+    return None
+
+
 def clear_recent() -> None:
     """全部消す（ディスクからも消える）。テストの後始末にも使う。"""
     global _recent_loaded
     with _recent_lock:
         _recent.clear()
+        _worksheets.clear()
         # ★消した直後にディスクの分を読み直さない（消えたことにならない）。
         _recent_loaded = True
         _save_locked()
@@ -170,6 +214,7 @@ class FsEntry(Res):
     kind: str
     size: int | None = None
     mtime: float | None = None
+    online_only: bool = False
 
 
 class FsListResponse(Res):
@@ -210,17 +255,33 @@ def _wanted_exts(exts: str | None) -> tuple[str, ...]:
     if not exts:
         return OPENABLE_EXTS
     want = tuple(e for e in (x.strip().lower() for x in exts.split(","))
-                 if e in OPENABLE_EXTS)
+                 if e in PICKABLE_EXTS)
     return want or OPENABLE_EXTS
 
 
-def _stat_of(path: str) -> tuple[int | None, float | None]:
+def natural_key(name: str) -> tuple[Any, ...]:
+    """数字を数として並べる（"Tube_2" が "Tube_10" より先）。"""
+    parts = re.split(r"(\d+)", str(name).casefold())
+    return tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in parts if p)
+
+
+def is_online_only(st: os.stat_result) -> bool:
+    """中身がまだクラウドにだけ在るファイルか（開くときに取り寄せが起きる）。"""
+    return bool(getattr(st, "st_flags", 0) & SF_DATALESS)
+
+
+def _stat_of(path: str) -> dict[str, Any]:
     """壊れたリンクや権限不足でも落とさない stat。"""
     try:
         st = os.stat(path)
-        return int(st.st_size), float(st.st_mtime)
     except OSError:
-        return None, None
+        return {"size": None, "mtime": None, "online_only": False}
+    return {"size": int(st.st_size), "mtime": float(st.st_mtime),
+            "online_only": is_online_only(st)}
+
+
+#: /Volumes に見えることがある、macOS 自身が使うボリューム。
+SYSTEM_VOLUMES = {"Recovery", "Preboot", "VM", "Update", "com.apple.TimeMachine.localsnapshots"}
 
 
 def _volumes() -> list[tuple[str, str]]:
@@ -232,11 +293,13 @@ def _volumes() -> list[tuple[str, str]]:
     try:
         with os.scandir("/Volumes") as it:
             for de in it:
-                if de.name.startswith("."):
+                if de.name.startswith(".") or de.name in SYSTEM_VOLUMES:
                     continue
                 try:
                     if not de.is_dir():
                         continue
+                    if de.is_symlink() and os.path.realpath(de.path) == os.sep:
+                        continue            # 起動ディスク。ホームなどから入れる
                 except OSError:             # 応答しないネットワークボリューム等
                     continue
                 out.append((de.name, de.path))
@@ -317,15 +380,11 @@ def list_dir(path: str, show_hidden: bool = False,
                 if len(dirs) + len(files) >= MAX_ENTRIES:
                     truncated = True
                     break
+                row = {"name": de.name, "path": de.path, **_stat_of(de.path)}
                 if is_dir:
-                    _size, mtime = _stat_of(de.path)
-                    dirs.append({"name": de.name, "path": de.path,
-                                 "kind": "dir", "size": None, "mtime": mtime})
+                    dirs.append({**row, "kind": "dir", "size": None})
                 else:
-                    size, mtime = _stat_of(de.path)
-                    files.append({"name": de.name, "path": de.path,
-                                  "kind": "file", "size": size,
-                                  "mtime": mtime})
+                    files.append({**row, "kind": "file"})
     except PermissionError:
         raise deps.ApiError(403, "PERMISSION_DENIED",
                             f"読み取りの権限が無い: {ap}", path=ap)
@@ -334,8 +393,8 @@ def list_dir(path: str, show_hidden: bool = False,
             "LIST_FAILED",
             f"一覧を取得できない: {ap}（{type(exc).__name__}: {exc}）", path=ap)
 
-    dirs.sort(key=lambda e: str(e["name"]).lower())
-    files.sort(key=lambda e: str(e["name"]).lower())
+    dirs.sort(key=lambda e: natural_key(e["name"]))
+    files.sort(key=lambda e: natural_key(e["name"]))
 
     parent = os.path.dirname(ap)
     if parent == ap:                        # ルート（"/"）には親が無い

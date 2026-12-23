@@ -1,0 +1,3 @@
+# Mac アプリの処理部分を1つのフォルダにまとめる道具（build.sh が使う）
+-r ../backend/requirements.txt
+pyinstaller==6.22.3

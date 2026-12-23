@@ -1,31 +1,30 @@
 """
 core/transforms.py -- 表示変換（display transforms）。numpy のみに依存。
 
-移植元: reference/ref_transforms.py（brentq と 3.3e-16 一致、10^6点単調性検証済み）。
-数値コアは無変更。追加したのは型ヒントと、ARCHITECTURE.md §4.2 の新規契約:
+logicle は、方程式を数値で解いた答え（scipy の brentq）と 3.3e-16 の差で一致する。
 
     build_transform(spec)              ワークスペースJSON の display spec -> 変換オブジェクト
     build_transform_for_data(spec, x)  上記 + LUT で包む（描画用。138ms -> 39ms）
     suggest_display(ch, col, ...)      実データから既定の display spec を提案
 
-共通インタフェース（ARCHITECTURE.md §4.2）:
+共通インタフェース:
 
     .name                              -> str
     .transform(x: ArrayLike)           -> np.ndarray   analysis space -> display [0,1]
     .inverse(y: ArrayLike)             -> np.ndarray   display -> analysis space
 
-座標系（§3.1）:
+座標系:
     * transform の入力は **analysis space**（蛍光は補正済み・リニアチャネル値）。
     * 出力は **display space**。1.0 が軸上端(T)、データ値 0 は x1=(W+A)/(M+A) に写る。
     * ★ゲート頂点は analysis space に保存する。ここの変換はゲート計算に使わない。
 
-実装上の要点（§8.3 の罠）:
-    T6  T = $PnR = 262144。**262143 ではない**（飽和値 262143 は display 0.999996）。
-    T1  logicle は反射形。落とすと負イベントが 1024px 軸で最大65画素ずれる。
-    T2/T3 x1 近傍は 16項 Taylor。ただし帯域を |x-x1| < w/4 に限る（外すと発散）。
-    T5  LUT は必ず LUTTransform.for_data で実データ範囲に合わせる（固定レンジ禁止）。
-    T9  PnDISPLAY=LOG は「対数っぽく見せろ」の意。log10 にすると A488 で 16.2% が消える。
-    T12 per-channel W はゲートの可搬性を壊さない（ゲートは analysis space）。
+実装上の要点:
+    - T = $PnR = 262144。**262143 ではない**（飽和値 262143 は display 0.999996）。
+    - logicle は反射形。落とすと負イベントが 1024px 軸で最大65画素ずれる。
+    - x1 近傍は 16項 Taylor。ただし帯域を |x-x1| < w/4 に限る（外すと発散）。
+    - LUT は必ず LUTTransform.for_data で実データ範囲に合わせる（固定レンジ禁止）。
+    - PnDISPLAY=LOG は「対数っぽく見せろ」の意。log10 にすると A488 で 16.2% が消える。
+    - per-channel W はゲートの可搬性を壊さない（ゲートは analysis space）。
 
 LOGICLE 定義 (Moore & Parks, Cytometry A 2012 / GatingML 2.0 sec 6.3)
 ---------------------------------------------------------------------
@@ -61,7 +60,7 @@ forward は B(y) = value の根で、ベクトル化した safeguarded Newton �
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Protocol
+from typing import Any, Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -70,7 +69,7 @@ LN10: float = float(np.log(10.0))
 _EPS: float = float(np.finfo(np.float64).eps)
 _TAYLOR_LENGTH: int = 16
 
-#: $PnR の実測値。飽和値は 262143 = T - 1（§2-F / 罠 T6）。混同しないこと。
+#: $PnR の実測値。飽和値は 262143 = T - 1。混同しないこと。
 DEFAULT_T: float = 262144.0
 #: 既定の decade 数。log10 だと軸下端が T/10^4.5 = 8.29 になり負値が全部落ちる。
 DEFAULT_M: float = 4.5
@@ -84,7 +83,7 @@ ArrayLike = npt.ArrayLike
 # 共通インタフェース（構造的型。実行時 isinstance には使わない）
 # --------------------------------------------------------------------------
 class DisplayTransform(Protocol):
-    """§4.2 の共通インタフェース。全変換クラスがこれを満たす。"""
+    """共通インタフェース。全変換クラスがこれを満たす。"""
 
     name: str
 
@@ -147,7 +146,7 @@ class LogTransform:
     `clip_display=None` なら NaN を返す（描画から落としたいときはこちら）。
 
     ★このデータでは使えない: M=4.5 の軸下端は T/10^4.5 = 8.29 で、
-      Alexa 488-A は合計 16.2% が描画不能になる（§1.8）。
+      Alexa 488-A は合計 16.2% が描画不能になる。
     """
 
     name = "log10"
@@ -160,6 +159,8 @@ class LogTransform:
     ) -> None:
         self.T = float(T)
         self.M = float(M)
+        if self.T <= 0 or self.M <= 0:
+            raise ValueError("T and M must be positive")
         self.clip_display = clip_display
         self.offset = self.T / 10.0**self.M
 
@@ -189,10 +190,10 @@ class AsinhTransform:
     閉形式の逆変換を持ち、負値を含む全実数で定義される。CyTOF/Cytobank の
     cofactor=5、BD 蛍光では 150 が慣用。
 
-    ★logicle の見た目は再現できない（§1.7）。0 と T を揃えた shape-matched
+    ★logicle の見た目は再現できない。0 と T を揃えた shape-matched
       比較でも max|Δy| = 0.035 = 1024px 軸で約36画素ずれる。
     ★data 0 -> display 0 なので、[0,1] にそのまま描くと負イベント 10〜18% が
-      軸外になる（罠 T10）。軸下端を transform(min(data)) まで下げること。
+      軸外になる。軸下端を transform(min(data)) まで下げること。
     """
 
     name = "asinh"
@@ -200,8 +201,8 @@ class AsinhTransform:
     def __init__(self, T: float = DEFAULT_T, cofactor: float = 150.0) -> None:
         self.T = float(T)
         self.cofactor = float(cofactor)
-        if self.cofactor <= 0:
-            raise ValueError("cofactor must be positive")
+        if self.T <= 0 or self.cofactor <= 0:
+            raise ValueError("T and cofactor must be positive")
         self._norm = float(np.arcsinh(self.T / self.cofactor))
 
     def transform(self, x: ArrayLike) -> np.ndarray:
@@ -274,7 +275,7 @@ class LogicleTransform:
     Moore & Parks logicle。T=軸上端、W=線形化幅(decade)、M=全decade、A=追加の負decade。
 
     制約（参照実装と同じ）: T>0, W>=0, M>0, 2W<=M, -A<=W, A+W<=M-W。
-    M=4.5 なら W の上限は 2.25（罠 T7）。
+    M=4.5 なら W の上限は 2.25。
     """
 
     name = "logicle"
@@ -468,7 +469,7 @@ class HyperlogTransform:
         f_a = exp(b x1) + c_a x1 ; a = T/(exp(b) + c_a - f_a)
         c = c_a a ; f = f_a a
 
-    EH(1) = T, EH(x1) = 0。★W > 0 が必須（罠 T8）。
+    EH(1) = T, EH(x1) = 0。★W > 0 が必須。
     """
 
     name = "hyperlog"
@@ -618,7 +619,7 @@ class LUTTransform:
     np.interp が data -> display を写す。節点では厳密で、補間誤差は
     display 1ビン分の曲率で抑えられる（n=4096 で 2.00e-07 = 1024px 軸の 1/5000画素）。
 
-    ★罠 T5: np.interp は範囲外を端点にクランプする。固定レンジの LUT を作ると
+    ★np.interp は範囲外を端点にクランプする。固定レンジの LUT を作ると
       max|Δy| = 0.26（軸の1/4）ずれる。必ず `for_data` で実データ範囲に合わせること。
     ★統計・ゲートには使わない（display 専用）。
     """
@@ -731,7 +732,7 @@ def logicle_equivalent_cofactor(lg: LogicleTransform) -> float:
 
 
 # --------------------------------------------------------------------------
-# ワークスペース spec <-> 変換オブジェクト（§4.2 新規）
+# ワークスペース spec <-> 変換オブジェクト（新規）
 # --------------------------------------------------------------------------
 #: suggest_display が付ける診断キー。display spec 本体ではない。
 DIAGNOSTIC_KEYS: frozenset[str] = frozenset(
@@ -805,7 +806,7 @@ def build_transform_for_data(
     pad: float = 0.05,
 ) -> LUTTransform:
     """
-    描画用。`build_transform` の結果を実データ範囲に合わせた LUT で包む（罠 T5）。
+    描画用。`build_transform` の結果を実データ範囲に合わせた LUT で包む。
     logicle 10^6点で 138ms -> 39ms、誤差 2.0e-07（1024px 軸の 1/5000画素）。
     """
     return LUTTransform.for_data(build_transform(spec), data, n=n, pad=pad)
@@ -858,7 +859,7 @@ def _pct_offscale(tr: DisplayTransform, col: np.ndarray) -> float:
     ★これは「描画不能」の意味ではない。estimate_logicle_W は負値の5%分位点を
       軸下端に合わせる規則なので、負イベントのほぼ 5%（＝全体の 0.04〜0.72%）は
       構造的に display < 0 に出る。軸下端を `display_min` まで下げれば全点入る
-      （罠 T10）。この値は「軸を [0,1] に固定したときの見積り」として UI に出す。
+。この値は「軸を [0,1] に固定したときの見積り」として UI に出す。
     """
     if col.size == 0:
         return 0.0
@@ -881,16 +882,16 @@ def suggest_display(
     W: float | None = None,
 ) -> dict[str, Any]:
     """
-    チャネルの実データから既定の display spec を提案する（§4.2）。
+    チャネルの実データから既定の display spec を提案する。
 
         is_scatter -> linear（PnDISPLAY=LOG かつ負値が有意なら logicle）
         is_time    -> linear
         is_fluor   -> logicle(T=$PnR, M=4.5, A=0, W=estimate_logicle_W(col))
 
     判断材料は3つ:
-      1. **$PnR**（= T = 262144。飽和値 262143 ではない。罠 T6）
+      1. **$PnR**（= T = 262144。飽和値 262143 ではない）
       2. **PnDISPLAY** キーワード（LIN/LOG）。★LOG は log10 の指定ではなく
-         「対数っぽく見せろ」の意（罠 T9）。log10 を使うと Alexa 488-A で
+         「対数っぽく見せろ」の意。log10 を使うと Alexa 488-A で
          16.2% が描画不能になるので、LOG は **logicle** に写す。
       3. **実データの負値割合**。負値があるほど W が大きくなり線形域が広がる。
          負値10個未満なら W=0.1（実質 log スケール）。
@@ -906,21 +907,21 @@ def suggest_display(
          "pndisplay":"LOG","reason":"fluorescence; 10.9% negative -> logicle W=0.425"}
 
     `W` を明示すると estimate_logicle_W の代わりに使う（全ch共通 W を使いたい場合）。
-    ただし既定は **per-channel W**（§9.2 の裁定。共通 W=0.5 だと V450-A / V500-C-A で
+    ただし既定は **per-channel W**（の裁定。共通 W=0.5 だと V450-A / V500-C-A で
     1.67% / 2.02% が軸外になるが、per-channel なら実測 0.04〜0.72%）。
 
     ★`display_min` / `display_max` は実データ min/max の display 座標。
-      **描画側はここを軸範囲に使うこと**（罠 T10）。[0,1] に固定すると
+      **描画側はここを軸範囲に使うこと**。[0,1] に固定すると
       `pct_offscale` 分（負イベントの約5%）が軸下端に積み上がる。
     """
     col = np.asarray(col, dtype=np.float64).ravel()
     n = int(col.size)
     finite = col[np.isfinite(col)]
 
-    pnr = float(getattr(ch, "pnr", DEFAULT_T) or DEFAULT_T)
+    pnr = float(getattr(ch, "top", 0) or getattr(ch, "pnr", DEFAULT_T) or DEFAULT_T)
     if not np.isfinite(pnr) or pnr <= 0:
         pnr = DEFAULT_T
-    T = pnr  # ★$PnR そのもの。262143 にしない（罠 T6 / §2-F）
+    T = pnr  # ★$PnR そのもの。262143 にしない
 
     is_time = bool(getattr(ch, "is_time", False))
     is_scatter = bool(getattr(ch, "is_scatter", False))
@@ -939,7 +940,7 @@ def suggest_display(
         reason = "time channel -> linear"
     elif is_scatter and not (disp == "LOG" and pct_negative >= 1.0):
         # 既定は linear。SSC-A の 0.05% 負値は軸下端を min まで下げて吸収する
-        # （§9.2）。PnDISPLAY=LOG かつ負値が 1% を超える散乱chだけ logicle。
+        # PnDISPLAY=LOG かつ負値が 1% を超える散乱chだけ logicle。
         spec = {"type": "linear", "T": T, "A": 0.0}
         reason = f"scatter -> linear (PnDISPLAY={disp}, {pct_negative:.2f}% negative)"
     else:
@@ -973,27 +974,6 @@ def suggest_display(
     return out
 
 
-def suggest_display_all(
-    channels: Iterable[ChannelMetaLike],
-    data: np.ndarray,
-    *,
-    text: dict | None = None,
-    **kwargs: Any,
-) -> dict[str, dict[str, Any]]:
-    """
-    全チャネル分の `suggest_display` を `{$PnN: spec}` で返す。
-    `POST /api/transform/suggest` のレスポンスそのもの（§5.6）。
-
-    data は analysis space の (N, PAR)。列は `ch.index` で引く。
-    """
-    out: dict[str, dict[str, Any]] = {}
-    for ch in channels:
-        out[str(ch.name)] = suggest_display(
-            ch, data[:, int(ch.index)], text=text, **kwargs
-        )
-    return out
-
-
 __all__ = [
     "DEFAULT_T",
     "DEFAULT_M",
@@ -1012,5 +992,4 @@ __all__ = [
     "build_transform_for_data",
     "display_spec",
     "suggest_display",
-    "suggest_display_all",
 ]

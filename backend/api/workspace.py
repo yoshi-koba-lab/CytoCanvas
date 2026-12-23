@@ -1,4 +1,4 @@
-"""/api/workspace/* — ワークシートの保存・読込（§5.6 / §6）。
+"""/api/workspace/* — ワークシートの保存・読込。
 
 2 つの容器を扱う。
 
@@ -16,13 +16,15 @@ from __future__ import annotations
 import os
 from typing import Any
 
-import numpy as np
 from fastapi import APIRouter
 
-from core import comp as core_comp
-from core import workspace as core_ws
-from . import deps, fs
-from .models import (WorkspaceDocResponse, WorkspaceEstimateRequest,
+from core import appdirs
+from core import derived as core_derived
+from core import bundle, workspace as core_ws, wscheck
+from core.fcsfile import ByteSource
+from . import deps, fs, images
+from .autosaver import get_autosaver
+from .models import (WorkspaceEstimateRequest,
                      WorkspaceEstimateResponse, WorkspaceLoadRequest,
                      WorkspaceLoadResponse, WorkspaceSaveRequest,
                      WorkspaceSaveResponse)
@@ -32,28 +34,42 @@ router = APIRouter(prefix="/api/workspace", tags=["workspace"])
 _PROV_OK = {"self", "file", "measured", "manual"}
 
 
-def _clean_provenance(prov: Any) -> Any:
-    """§6 の provenance は self/file/measured/manual のみ。それ以外は manual に寄せる。"""
-    if not isinstance(prov, list):
-        return None
-    return [[(v if v in _PROV_OK else "manual") for v in row] for row in prov]
+def _comp_doc(comp: deps.CompState) -> dict[str, Any]:
+    """補正の節。
+
+    書類の provenance に書けるのは self/file/measured/manual だけ（古い版も読む）。
+    誰も決めていないマス（画面では「未設定」）は manual と書き、位置を undecided に残す。
+    """
+    doc = comp.to_workspace()
+    prov = doc.get("provenance")
+    if isinstance(prov, list):
+        doc["undecided"] = [[i, j] for i, row in enumerate(prov) for j, v in enumerate(row)
+                            if v not in _PROV_OK]
+        doc["provenance"] = [[v if v in _PROV_OK else "manual" for v in row] for row in prov]
+    else:
+        doc["provenance"] = None
+    if doc.get("matrix") is None or doc.get("source") is None:
+        doc["source"] = "none"
+    return doc
 
 
 def build_doc(name: str | None = None) -> dict[str, Any]:
-    """現在のセッション状態を §6 のワークスペース文書に落とす。"""
+    """現在のセッション状態を ワークスペース文書に落とす。"""
     store = deps.get_store()
     state = deps.get_state()
     doc = core_ws.new_document(name or state.name or "untitled")
     if state.created:
         doc["created"] = state.created
 
-    controls_by_sample = {v: k for k, v in (state.comp.controls or {}).items()}
+    comps = [state.comp, *(g.comp for g in state.groups if g.comp is not None)]
+    controls_by_sample = {v: k for c in comps for k, v in (c.controls or {}).items()}
+    unstained = {c.unstained for c in comps if c.unstained}
 
     samples = []
     for m in store.list():
         role = "sample"
         primary = None
-        if state.comp.unstained and m.sample_id == state.comp.unstained:
+        if m.sample_id in unstained:
             role = "unstained"
         elif m.sample_id in controls_by_sample:
             role = "single_stain"
@@ -68,6 +84,7 @@ def build_doc(name: str | None = None) -> dict[str, Any]:
             "path": m.path,
             "sha256": m.sha256,
             "data_md5": m.data_md5,
+            **({"dataset": m.dataset} if m.dataset else {}),
             "fcs_guid": m.guid,
             "tube_name": m.tube_name,
             "role": role,
@@ -81,57 +98,100 @@ def build_doc(name: str | None = None) -> dict[str, Any]:
         })
     doc["samples"] = samples
 
-    # ★marker（ターゲット名）の持ち主は EventStore（§4.4）。ここでは写すだけ。
+    # ★marker（ターゲット名）の持ち主は EventStore。ここでは写すだけ。
     #   name（$PnN = 色素名）は不変。
     global_markers = store.channel_targets()
     doc["channels"] = [
         {"name": n,
          "marker": global_markers.get(n),
          "display": state.displays.get(n),
-         "range": None}
+         "range": state.ranges.get(n)}
         for n in store.known_channels()
     ]
 
-    comp = state.comp.to_workspace()
-    comp["provenance"] = _clean_provenance(comp.get("provenance"))
-    if comp.get("matrix") is None and comp.get("source") not in ("none", None):
-        comp["source"] = "none"
-    if comp.get("source") is None:
-        comp["source"] = "none"
-    doc["compensation"] = comp
+    doc["compensation"] = _comp_doc(state.comp)
+    doc["groups"] = [{**g.to_workspace(),
+                      "compensation": _comp_doc(g.comp) if g.comp is not None else None}
+                     for g in state.groups]
 
     doc["gates"] = [dict(g) for g in state.gate_list()]
     doc["layouts"] = list(state.layouts)
     doc["ui"] = dict(state.ui)
-    # ★保存する文書に ndarray / NaN を残さない（core.workspace.save は json.dumps する）
+    if state.derived:
+        doc["derived"] = list(state.derived)
+    manual = {k: v for k, v in images.manual_sources().items() if store.has(k)}
+    if manual:
+        doc["ui"]["image_sources"] = manual
+    else:
+        doc["ui"].pop("image_sources", None)
+    # ★保存する文書に ndarray / NaN を残さない（core.workspace.save が JSON にする）
     return deps.jsonable(doc)
 
 
+def _dataset_of(s: dict[str, Any]) -> int:
+    """1つの FCS に複数の測定が入っているときの番号（ふつうは 0）。"""
+    v = s.get("dataset")
+    return v if isinstance(v, int) and v >= 0 else 0
+
+
+def _close_others(doc: dict[str, Any]) -> list[str]:
+    """文書に無いサンプルと、同じ id で中身の違うサンプルを閉じる。
+
+    ★サンプル id は起動ごとに s1, s2, … と振る。別のフォルダを開いたまま
+      ワークシートを読むと、文書の s1 が「いま開いている別の s1」に当たり、
+      **違うデータにゲートと補正が掛かる**。中身（sha256）で見分ける。
+    """
+    store = deps.get_store()
+    want = {str(s.get("id")): (str(s.get("sha256") or "").lower(), _dataset_of(s))
+            for s in doc.get("samples") or [] if isinstance(s, dict)}
+    closed: list[str] = []
+    for m in store.list():
+        ref = want.get(m.sample_id)
+        if ref is None or ref[1] != m.dataset or \
+                (ref[0] and ref[0] != str(m.sha256).lower()):
+            store.close(m.sample_id)
+            closed.append(m.sample_id)
+    return closed
+
+
+def title_of(s: Any) -> str:
+    """画面に出すサンプルの名前（store/session.ts の displayName と同じ）。``s`` は書類の中の1件か SampleMeta。"""
+    get = s.get if isinstance(s, dict) else lambda k: getattr(s, "sample_id" if k == "id" else k)
+    return str(get("tube_name") or os.path.basename(str(get("path") or "")) or get("id"))
+
+
+def changed_note(title: str) -> str:
+    return f"{title}: 保存した後に、元のファイルの中身が変わっています"
+
+
 def apply_doc(doc: dict[str, Any], open_missing: bool = False,
-              embedded: dict[str, bytes] | None = None,
-              bundle_path: str | None = None,
-              members: dict[str, str] | None = None) -> dict[str, Any]:
-    """文書の内容をセッションに反映する（読込時）。
+              sources: dict[str, bundle.BundleMemberRef] | None = None,
+              ) -> dict[str, Any]:
+    """文書の内容をセッションに反映する（読込・自動保存からの復元）。
 
-    ``embedded`` があれば **元ファイルより優先して**そのバイト列から復元する
-    （自己完結ワークシート。元 FCS が到達不能でも開ける）。
+    ``sources`` は FCS の在り処（開いた ``.facsws`` の中の member）。**元ファイル
+    より優先する**（自己完結ワークシート。元 FCS が到達不能でも開ける）。
+    ★1本ずつ読む。全部を先にメモリへ載せると、実験1回分で数 GB になる。
+      読み終えたバイトも抱えない（同じバイトはそのバンドルの中に在り、保存し直す
+      ときは ZIP から ZIP へストリームで流せる）。
 
-    ``bundle_path`` / ``members`` は ``embedded`` の出どころ（今開いた
-    ``.facsws`` とその member 名）。★これが分かるときは元バイトを**抱えない**。
-    同じバイトはそのバンドルの中に在り、保存し直すときは ZIP から ZIP へ
-    ストリームで流せる（``core.workspace.remember_source_ref``）。
+    ``open_missing=True``（画面からの読込）は**入れ替え**。いま開いている別の
+    サンプルは閉じる。False は文書だけを当てる従来の動作。
     """
     store = deps.get_store()
     state = deps.get_state()
     report: dict[str, Any] = {"opened": [], "missing": [], "warnings": [],
-                              "embedded": [], "already_loaded": []}
-    embedded = embedded or {}
+                              "embedded": [], "already_loaded": [], "closed": [],
+                              "changed": []}
+    sources = sources or {}
+    if open_missing:
+        report["closed"] = _close_others(doc)
 
     loaded = {m.sample_id for m in store.list()}
     for s in doc.get("samples") or []:
         if not isinstance(s, dict):
             continue
-        sid, path = s.get("id"), s.get("path")
+        sid, path, title = s.get("id"), s.get("path"), title_of(s)
         if not sid:
             continue
         if sid in loaded:
@@ -144,34 +204,37 @@ def apply_doc(doc: dict[str, Any], open_missing: bool = False,
             if isinstance(want, str) and want and isinstance(cur, str) and \
                     cur.lower() != want.lower():
                 report["warnings"].append(
-                    f"{sid}: 既に開いているデータが保存時と違う"
-                    f"（{want[:12]}… -> {cur[:12]}…）")
+                    f"{title}: 開いているファイルの中身が、保存したときと違います")
             report["already_loaded"].append(sid)
             continue
 
-        data = embedded.get(sid)
-        if data is not None:
+        ref = sources.get(sid) or bundle.archive_ref(path, s.get("sha256"))
+        if ref is not None and (sid in sources or open_missing):
             # ★path_label には元のパスを残す（保存し直したとき参照が変わらない）。
             label = path if isinstance(path, str) and path else f"{sid}.fcs"
             try:
-                meta = store.open_bytes(data, path_label=label, sample_id=sid)
+                src = ByteSource.in_zip(ref.path, ref.member)
+                meta = store.open_source(src, label, sid, dataset=_dataset_of(s))
             except Exception as exc:
                 report["warnings"].append(
-                    f"{sid}: 埋め込みの FCS を解析できない ({exc})")
-                report["missing"].append({"sample_id": sid, "path": path,
-                                          "detail": f"埋め込みが壊れている: {exc}"})
-                continue
-            member = (members or {}).get(sid)
-            if bundle_path and isinstance(member, str) and member:
-                # ★バイト列は覚えない。バンドルの中の member を指すだけ。
-                core_ws.remember_source_ref(sid, bundle_path, member,
-                                            meta.sha256, len(data))
+                    f"{title}: ワークシートに入っている FCS を読めません（{exc}）")
+                # 元ファイルがあればそちらを開く（下へ続ける）
+                if not (path and os.path.isfile(path)):
+                    report["missing"].append({
+                        "sample_id": sid, "path": path,
+                        "detail": f"埋め込みが壊れている: {exc}"})
+                    continue
             else:
-                # 後ろにファイルが無い経路（.Experiment 由来など）はやむを得ず抱える
-                core_ws.remember_source(sid, data)
-            report["opened"].append(meta.sample_id)
-            report["embedded"].append(meta.sample_id)
-            continue
+                want = str(ref.sha256 or s.get("sha256") or "")
+                if want and want.lower() != meta.sha256.lower():
+                    report["warnings"].append(
+                        f"{title}: ワークシートに入っている FCS の中身が、保存したときと違います")
+                # ★バイト列は覚えない。バンドルの中の member を指すだけ。
+                bundle.remember_source_ref(sid, ref.path, ref.member,
+                                            meta.sha256, src.size)
+                report["opened"].append(meta.sample_id)
+                report["embedded"].append(meta.sample_id)
+                continue
 
         if not open_missing:
             continue
@@ -180,60 +243,59 @@ def apply_doc(doc: dict[str, Any], open_missing: bool = False,
                                       "detail": "ファイルが見つからない"})
             continue
         try:
-            meta = store.open(path, sample_id=sid)
+            meta = store.open(path, sample_id=sid, dataset=_dataset_of(s))
             report["opened"].append(meta.sample_id)
+            want = s.get("sha256")
+            if isinstance(want, str) and want and want.lower() != meta.sha256.lower():
+                report["changed"].append({"sample_id": sid, "path": path})
         except Exception as exc:
-            report["warnings"].append(f"{sid}: {path} を開けない ({exc})")
+            report["warnings"].append(f"{title}: {path} を開けません（{exc}）")
             report["missing"].append({"sample_id": sid, "path": path,
                                       "detail": str(exc)})
 
+    derived = doc.get("derived") or []
+    state.set_derived(store, derived)                      # ゲートの軸になっていることがある
+    for m in store.list():
+        if any(m.sample_id in r["columns"] and not core_derived.fits(r, m) for r in derived):
+            report["warnings"].append(
+                f"{title_of(m)}: ファイルの中身が変わったので、UMAP・FlowSOM の値は使えません")
     with state.lock:
+        state.epoch += 1
         state.name = doc.get("name") or state.name
         state.created = doc.get("created")
         state.gates.clear()
         for g in doc.get("gates") or []:
             state.gates[str(g["id"])] = dict(g)
         state.displays.clear()
+        state.ranges.clear()
         for c in doc.get("channels") or []:
             if c.get("display"):
                 state.displays[c["name"]] = dict(c["display"])
+            if c.get("range"):
+                state.ranges[c["name"]] = [float(v) for v in c["range"]]
         state.roles = {s["id"]: {k: s.get(k) for k in
                                  ("role", "primary_channel", "include_in_analysis")}
                        for s in (doc.get("samples") or []) if s.get("id")}
         state.layouts = list(doc.get("layouts") or [])
         state.ui = dict(doc.get("ui") or {})
+    images.restore_sources(store, state.ui.pop("image_sources", None))
 
     # チャネルのターゲット名（$PnN は不変）。古い文書はどちらのキーも無いので空になる。
     g_markers, per_markers = core_ws.channel_markers(doc)
     store.load_channel_labels(g_markers, per_markers)
 
-    comp = doc.get("compensation") or {}
-    names = list(comp.get("channels") or [])
-    mat = comp.get("matrix")
-    if mat is not None and names:
-        S = np.asarray(mat, dtype=np.float64)
-        qc = core_comp.validate_matrix(S, names)
-        try:
-            key = store.set_compensation(S, names)
-        except ValueError as exc:
-            raise deps.bad_request("BAD_MATRIX",
-                                   f"保存されていた補正行列を適用できない: {exc}")
+    try:
+        comp = deps.CompState.from_workspace(doc.get("compensation"))
+        store.set_compensation(comp.matrix, comp.channels)
         with state.lock:
-            state.comp = deps.CompState(
-                comp_key=key, channels=names, matrix=S.tolist(),
-                source=comp.get("source", "manual"), notes=comp.get("notes", ""),
-                provenance=comp.get("provenance"),
-                qc=deps.jsonable(comp.get("qc") or qc),
-                controls=dict(comp.get("controls") or {}),
-                unstained=comp.get("unstained"),
-                estimate_params=comp.get("estimate_params"))
-        report["comp_key"] = key
-    else:
-        store.set_compensation(None, [])
-        with state.lock:
-            state.comp = deps.CompState(comp_key=store.comp_key, source="none",
-                                        notes=comp.get("notes", ""))
-        report["comp_key"] = store.comp_key
+            comp.comp_key = store.common_key
+            state.comp = comp
+            known = {m.sample_id for m in store.list()}
+            state.load_groups({**g, "samples": [s for s in g.get("samples") or [] if s in known]}
+                              for g in doc.get("groups") or [])
+            report["comp_key"] = state.apply_groups(store)
+    except ValueError as exc:
+        raise deps.bad_request("BAD_MATRIX", f"保存されていた補正行列を適用できない: {exc}")
 
     deps.sync_gate_parents(store, state)
     # ★ゲート・補正・ターゲット名を丸ごと差し替えたので undo 履歴は捨てる
@@ -243,20 +305,6 @@ def apply_doc(doc: dict[str, Any], open_missing: bool = False,
     return report
 
 
-@router.get("/doc", response_model=WorkspaceDocResponse)
-def current_doc() -> Any:
-    doc = build_doc()
-    return deps.jsonable({"doc": doc, "errors": core_ws.validate(doc),
-                          "lint": core_ws.lint(doc)})
-
-
-@router.post("/validate", response_model=WorkspaceDocResponse)
-def validate_doc(doc: dict[str, Any]) -> Any:
-    errors = core_ws.validate(doc)
-    return deps.jsonable({"doc": doc, "errors": errors,
-                          "lint": core_ws.lint(doc) if not errors else []})
-
-
 def _to_bundle_path(path: str) -> str:
     """``exp002.fcsws.json`` -> ``exp002.facsws``（``.json`` を剥がして付け直す）。"""
     stem = path
@@ -264,7 +312,7 @@ def _to_bundle_path(path: str) -> str:
         stem = stem[:-5]
     if stem.lower().endswith(".fcsws"):
         stem = stem[:-6]
-    return stem + core_ws.BUNDLE_EXT
+    return stem + bundle.BUNDLE_EXT
 
 
 def _target_format(path: str, fmt: str,
@@ -282,7 +330,7 @@ def _target_format(path: str, fmt: str,
     if fmt == "json":
         return "json", path, ""
     if fmt == "bundle":
-        return "bundle", (path if ext else path + core_ws.BUNDLE_EXT), ""
+        return "bundle", (path if ext else path + bundle.BUNDLE_EXT), ""
     if ext == ".json":
         if embed_explicit:
             new = _to_bundle_path(path)
@@ -291,7 +339,7 @@ def _target_format(path: str, fmt: str,
                 "（プレーン JSON にはイベントを入れられない）")
         return "json", path, ""
     if not ext:
-        return "bundle", path + core_ws.BUNDLE_EXT, ""
+        return "bundle", path + bundle.BUNDLE_EXT, ""
     return "bundle", path, ""
 
 
@@ -301,7 +349,7 @@ def _fallback_sources(doc: dict[str, Any]) -> dict[str, Any]:
     ★到達できるファイルは**ディスクから読み直す**（メモリのコピーより
       「今のファイル」が正。中身が変わっていれば save_bundle が警告する）。
     ★返すのはバイト列とは限らない。バンドルから開いたものは
-      :class:`core.workspace.BundleMemberRef` で、保存時にそこから流す。
+      :class:`core.bundle.BundleMemberRef` で、保存時にそこから流す。
     """
     out: dict[str, Any] = {}
     for s in doc.get("samples") or []:
@@ -313,7 +361,8 @@ def _fallback_sources(doc: dict[str, Any]) -> dict[str, Any]:
         if isinstance(path, str) and path and os.path.isfile(path):
             continue
         want = s.get("sha256")
-        src = core_ws.source_entry(sid, want if isinstance(want, str) else None)
+        src = bundle.source_entry(sid, want if isinstance(want, str) else None) \
+            or bundle.archive_ref(path, want)
         if src is not None:
             out[sid] = src
     return out
@@ -327,7 +376,7 @@ def estimate(req: WorkspaceEstimateRequest | None = None) -> Any:
     """
     r = req or WorkspaceEstimateRequest()
     doc = r.doc if r.doc is not None else build_doc(r.name)
-    est = core_ws.estimate_bundle(doc, sources=_fallback_sources(doc))
+    est = bundle.estimate_bundle(doc, sources=_fallback_sources(doc))
     # 画面側が読むキー名も同じ値で入れておく（呼ぶ側の別名解決に頼らない）
     est["bytes_embedded"] = est["embedded_bytes"]
     est["bytes_linked"] = est["referenced_bytes"]
@@ -350,27 +399,35 @@ def estimate_get(embed: bool | None = None, path: str | None = None) -> Any:
 @router.post("/save", response_model=WorkspaceSaveResponse)
 def save(req: WorkspaceSaveRequest) -> Any:
     state = deps.get_state()
+    given = os.path.abspath(os.path.expanduser(req.path))
+    if os.path.isdir(given):
+        # ★拡張子を足して「フォルダ名.facsws」を隣に作らない（頼んでいない場所に
+        #   頼んでいない名前のファイルができる）
+        raise deps.bad_request(
+            "PATH_IS_DIRECTORY",
+            f"保存先がフォルダになっている。ファイル名まで指定すること: {given}",
+            path=given)
     doc = req.doc if req.doc is not None else build_doc(req.name)
-    errors = core_ws.validate(doc)
+    errors = wscheck.validate(doc)
     if errors:
         raise deps.bad_request("WORKSPACE_INVALID",
                                "ワークスペース文書がスキーマに合わない。", errors=errors)
     want_embed = req.want_embed
     fmt, path, note = _target_format(
-        os.path.abspath(os.path.expanduser(req.path)), req.format,
+        given, req.format,
         embed_explicit=req.embed_was_explicit and want_embed)
     d = os.path.dirname(path)
     if d and not os.path.isdir(d):
         raise deps.bad_request("DIR_NOT_FOUND", f"保存先ディレクトリが無い: {d}")
 
     out: dict[str, Any] = {"ok": True, "path": path, "format": fmt,
-                           "lint": core_ws.lint(doc), "embed_fcs": want_embed,
+                           "lint": wscheck.lint(doc), "embed_fcs": want_embed,
                            "embedded": False, "embedded_samples": 0,
                            "embedded_sample_ids": [], "skipped": [],
                            "warnings": ([note] if note else [])}
     try:
         if fmt == "bundle":
-            res = core_ws.save_bundle(doc, path,
+            res = bundle.save_bundle(doc, path,
                                       sources=_fallback_sources(doc),
                                       embed_fcs=want_embed)
             ids = list(res["embedded"])
@@ -386,7 +443,7 @@ def save(req: WorkspaceSaveRequest) -> Any:
                 out["warnings"].append(
                     "拡張子が .json なのでプレーン JSON で保存した"
                     "（FCS は埋め込んでいない）。元ファイルを移動・削除すると"
-                    f"開けない。自己完結にするなら {core_ws.BUNDLE_EXT} で保存すること")
+                    f"開けない。自己完結にするなら {bundle.BUNDLE_EXT} で保存すること")
     except (OSError, ValueError) as exc:
         # ValueError は dumps が NaN/Inf を見つけたとき（壊れた JSON を書かない）
         raise deps.bad_request("WRITE_FAILED",
@@ -394,9 +451,13 @@ def save(req: WorkspaceSaveRequest) -> Any:
                                path=path)
     with state.lock:
         state.workspace_path = path
+        state.workspace_embed = bool(out["embedded"])
         state.name = doc.get("name") or state.name
+    if req.doc is None:
+        get_autosaver().mark_saved()
+        get_autosaver().flush()              # この直後に落ちても、ここから戻せるように
     out["bytes"] = os.path.getsize(path)
-    fs.remember(path)          # 保存先を「最近使った場所」に積む
+    fs.remember_worksheet(path)
     return deps.jsonable(out)
 
 
@@ -408,22 +469,20 @@ def load(req: WorkspaceLoadRequest) -> Any:
     if not os.path.isfile(path):
         raise deps.not_found("PATH_NOT_FOUND", f"ファイルが無い: {req.path}")
 
-    kind = core_ws.container_kind(path)
+    kind = bundle.container_kind(path)
     manifest: dict[str, Any] | None = None
-    embedded_data: dict[str, bytes] = {}
-    embedded_members: dict[str, str] = {}
+    sources: dict[str, bundle.BundleMemberRef] = {}
     warnings: list[str] = []
     try:
         if kind == "bundle":
-            b = core_ws.read_bundle(path)
+            b = bundle.read_bundle(path, with_data=False)
             doc = b["doc"]
             manifest = b["manifest"]
-            embedded_data = b["fcs"]
-            embedded_members = b["members_by_sample"]
+            sources = b["refs"]
             warnings = list(b["warnings"])
         elif kind == "zip":
             raise ValueError(
-                f"ZIP だが {core_ws.BUNDLE_DOC} が入っていない"
+                f"ZIP だが {bundle.BUNDLE_DOC} が入っていない"
                 "（.Experiment なら POST /api/bdimport で取り込むこと）")
         else:
             doc = core_ws.load(path)
@@ -431,7 +490,7 @@ def load(req: WorkspaceLoadRequest) -> Any:
         raise deps.bad_request("WORKSPACE_LOAD_FAILED",
                                f"読み込みに失敗した: {type(exc).__name__}: {exc}",
                                path=path)
-    errors = core_ws.validate(doc)
+    errors = wscheck.validate(doc)
     if errors:
         raise deps.bad_request("WORKSPACE_INVALID",
                                "読み込んだ文書がスキーマに合わない。", errors=errors)
@@ -444,37 +503,41 @@ def load(req: WorkspaceLoadRequest) -> Any:
 
     applied_report: dict[str, Any] = {}
     if req.apply:
+        # ★いまの内容は消える。先に自動保存へ書き切っておく（戻れるように）
+        get_autosaver().begin()
         applied_report = apply_doc(doc, open_missing=open_missing,
-                                   embedded=embedded_data,
-                                   bundle_path=path if kind == "bundle" else None,
-                                   members=embedded_members)
+                                   sources=sources)
+        # 落とされたファイルの写しには上書きさせない（元のファイルは変わらないので、
+        # 保存したつもりになる）。次の保存で場所を聞く
+        copy = appdirs.is_dropped(path)
         with state.lock:
-            state.workspace_path = path
+            state.workspace_path = None if copy else path
+            state.workspace_embed = bool(sources)
+        get_autosaver().mark_saved()
 
-    fs.remember(path)          # 読み込んだ場所を「最近使った場所」に積む
+    fs.remember_worksheet(path)
 
-    resolve = core_ws.resolve_samples(doc, store)
     restored = set(applied_report.get("embedded") or [])
+    resolve = core_ws.resolve_samples(
+        doc, store, just_opened=set(applied_report.get("opened") or []) - restored)
     missing = [dict(m) for m in (applied_report.get("missing") or [])]
+    titles = {s.get("id"): title_of(s) for s in doc.get("samples") or [] if isinstance(s, dict)}
     for r in resolve:
         sid = r.get("sample_id")
         if sid in restored:
             continue          # 埋め込みから復元済み。元ファイルの状態は関係ない
         if r.get("status") == "changed":
-            warnings.append(
-                f"{sid}: 元ファイルの中身が保存時と違う（{r.get('detail')}）")
-        elif r.get("status") == "missing" and not any(
+            warnings.append(changed_note(titles.get(sid, sid)))
+        elif r.get("status") == "missing" and not r.get("loaded") and not any(
                 m.get("sample_id") == sid for m in missing):
             missing.append({"sample_id": sid, "path": r.get("path"),
                             "detail": r.get("detail")})
     warnings.extend(applied_report.get("warnings") or [])
-    if missing:
-        names = "、".join(str(m.get("sample_id")) for m in missing)
-        warnings.append(f"元 FCS が見つからないサンプル: {names}"
-                        "（開けたものだけで続行した）")
 
+    if doc.get("derived"):                    # 細胞ごとの値は、画面には要らない
+        doc = {**doc, "derived": [core_derived.outline(r) for r in doc["derived"]]}
     return deps.jsonable({
-        "doc": doc, "resolve": resolve, "lint": core_ws.lint(doc),
+        "doc": doc, "resolve": resolve, "lint": wscheck.lint(doc),
         "applied": bool(req.apply), "apply_report": applied_report,
         "comp_key": store.comp_key, "format": kind, "manifest": manifest,
         "embedded": bool(restored), "embedded_samples": len(restored),
