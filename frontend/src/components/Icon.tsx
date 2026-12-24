@@ -18,7 +18,8 @@ export type IconName =
   | "pencil"
   | "image" | "vector" | "document"
   | "clock" | "drive" | "arrow-up" | "cloud"
-  | "cells" | "shuffle" | "arrow-down" | "expand" | "tune" | "pin" | "grip" | "wand";
+  | "cells" | "shuffle" | "arrow-down" | "expand" | "tune" | "pin" | "grip" | "wand"
+  | "terrain" | "cube";
 
 const P: Record<IconName, string> = {
   worksheet: "M2 3h5v5H2zM9 3h5v5H9zM2 10h5v3H2zM9 10h5v3H9z",
@@ -57,6 +58,9 @@ const P: Record<IconName, string> = {
   eye: "M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8zM8 10a2 2 0 100-4 2 2 0 000 4z",
   "eye-off": "M6.2 4A6.6 6.6 0 018 3.5c4 0 6.5 4.5 6.5 4.5a12 12 0 01-2.2 2.7M9.9 11.9a6.6 6.6 0 01-1.9.6c-4 0-6.5-4.5-6.5-4.5A12 12 0 014 5.2M2 2l12 12",
   more: "M8 4.2v.1M8 7.95v.1M8 11.7v.1",
+  // ---- 描き方 ----
+  terrain: "M1.5 12.5L6 4.5l3 5.2M7.6 7.4L9.8 5l4.7 7.5zM1.5 12.5h13",
+  cube: "M8 1.8l5.5 3v6.4L8 14.2l-5.5-3V4.800zM2.5 4.8L8 7.9l5.5-3.100M8 7.9v6.3",
   // ---- プロットの種別 ----
   density: "M2 2v12h12M5 4h8v8H5zM5 6.67h8M5 9.33h8M7.67 4v8M10.33 4v8",
   dots: "M2 2v12h12M5.2 10.3a0.3 0.3 0 1 0 0.6 0a0.3 0.3 0 1 0 -0.6 0M8 8.4a0.3 0.3 0 1 0 0.6 0a0.3 0.3 0 1 0 -0.6 0M10.8 6.3a0.3 0.3 0 1 0 0.6 0a0.3 0.3 0 1 0 -0.6 0M9.5 10.6a0.3 0.3 0 1 0 0.6 0a0.3 0.3 0 1 0 -0.6 0M12.3 9.2a0.3 0.3 0 1 0 0.6 0a0.3 0.3 0 1 0 -0.6 0",

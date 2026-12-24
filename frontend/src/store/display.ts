@@ -45,6 +45,9 @@ import type { HasChannels } from "../lib/channels.ts";
 import { NO_EXTRAS, onNewAxis } from "../lib/extras.ts";
 import type { PlotExtras } from "../lib/extras.ts";
 import type { PlotLook } from "../layout/plotContent.ts";
+import type { ReliefStyle } from "../render/relief/field.ts";
+import { canDraw, onSupport } from "../render/relief/gl.ts";
+import type { Terrain } from "../render/relief/look.ts";
 import { useSessionStore } from "./session.ts";
 import { DEFAULT_SPEC, withDefaultSpecs } from "../lib/scales.ts";
 import { type RangeMode, validPair, cleanRanges, resolveDisplayRange } from "../lib/ranges.ts";
@@ -53,6 +56,13 @@ import { type RangeMode, validPair, cleanRanges, resolveDisplayRange } from "../
 
 export const MODE_IDS = ["density", "dot", "contour", "hist", "plate", "heat"] as const;
 export type PlotMode = (typeof MODE_IDS)[number];
+
+/**
+ * 密度プロットの描き方。スタンダード（これまでの密度の絵）・等高線・模型・粒。
+ * ★プロットの種別の "contour"（輪郭線）とは別のもの。
+ */
+export const STYLE_IDS = ["standard", "contour", "model", "bead"] as const satisfies readonly ("standard" | ReliefStyle)[];
+export type PlotStyle = (typeof STYLE_IDS)[number];
 
 /** 軸に置くチャネルの数。 */
 export const axisCount = (mode: PlotMode): 0 | 1 | 2 =>
@@ -75,7 +85,7 @@ export interface PlotSettings {
   colormapReverse: boolean;
   /**
    * プロットの背景（白 / 黒）。**種別を問わず効く**（密度は空ビンをこの色にし、
-   * 散布・等高線・ヒストグラムは線と点をこの背景用のインクで描く）。
+   * 散布・輪郭線・ヒストグラムは線と点をこの背景用のインクで描く）。
    */
   background: Background;
   /**
@@ -93,6 +103,13 @@ export interface PlotSettings {
   histBins: number;
   /** ヒストグラムの山をならして描く。 */
   histSmooth: boolean;
+  /** 密度プロットの描き方。 */
+  style: PlotStyle;
+  /** 山を立てて見せる（等高線・模型・粒）。false なら真上から。 */
+  relief: boolean;
+  /** 「等高線」の色。ほかの描き方の配色とは別に覚える。 */
+  terrain: Terrain;
+  terrainReverse: boolean;
   /** 単一プロットに重ねるもの。 */
   extras: PlotExtras;
 }
@@ -101,7 +118,14 @@ export interface PlotSettings {
 export const lookOf = (p: PlotSettings): PlotLook => ({
   colormap: p.colormap, colormapReverse: p.colormapReverse, background: p.background,
   showOutliers: p.showOutliers, histSmooth: p.histSmooth,
+  relief: p.relief, terrain: p.terrain, terrainReverse: p.terrainReverse,
 });
+
+/** 使う描き方。立体を描けない環境では、選んであってもスタンダード。 */
+export const styleOf = (p: PlotSettings): PlotStyle => (canDraw() ? p.style : "standard");
+
+/** 保存されていた値を読む。知らない値は既定に戻す。 */
+export const plotStyle = (v: unknown): PlotStyle => STYLE_IDS.find((s) => s === v) ?? "standard";
 
 export const DEFAULT_PLOT: PlotSettings = {
   xChannel: null,
@@ -117,6 +141,10 @@ export const DEFAULT_PLOT: PlotSettings = {
   yRangeMode: "fixed",
   histBins: 256,
   histSmooth: true,
+  style: "standard",
+  relief: true,
+  terrain: "terrain",
+  terrainReverse: false,
   extras: NO_EXTRAS,
 };
 
@@ -542,3 +570,6 @@ export function offscaleKey(
 ): string {
   return `${sampleId}|${compKey ?? ""}|${channel}|${specKey(spec)}`;
 }
+
+// styleOf の答えが変わるので、描き直す
+onSupport(() => useDisplayStore.setState((s) => ({ plot: { ...s.plot } })));

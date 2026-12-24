@@ -4,7 +4,7 @@ import { plotAxesOf } from "../../lib/channels.ts";
 import { populationName } from "../../lib/gates.ts";
 import { countOf } from "../../render/plotData.ts";
 import { useCompStore } from "../../store/comp.ts";
-import { axisCount, hasPlane, useDisplayStore, useSpecOf } from "../../store/display.ts";
+import { axisCount, hasPlane, styleOf, useDisplayStore, useSpecOf } from "../../store/display.ts";
 import type { AxisKey } from "../../store/display.ts";
 import { fileStem } from "../../store/exports.ts";
 import { exportFigure, singlePlotPage } from "../../store/figure.ts";
@@ -23,6 +23,7 @@ import LookMenu from "./LookMenu.tsx";
 import Plot from "./Plot.tsx";
 import PopulationPicker from "./PopulationPicker.tsx";
 import Toolbar from "./Toolbar.tsx";
+import StyleMenu from "./StyleMenu.tsx";
 import { modesFor } from "./modes.ts";
 import { useSampleDrop } from "./sampleDrop.ts";
 import { NO_DATA, usePlotData } from "./usePlotData.ts";
@@ -51,7 +52,8 @@ export default function SinglePlot() {
     setPlot({ xChannel: xChannel ?? x, yChannel: yChannel ?? y });
   }, [sample, xChannel, yChannel, setPlot]);
 
-  const env = useMemo(() => ({ specOf, fixedRanges, compKey, histBins }), [specOf, fixedRanges, compKey, histBins]);
+  const style = styleOf(plot);
+  const env = useMemo(() => ({ specOf, fixedRanges, compKey, histBins, style }), [specOf, fixedRanges, compKey, histBins, style]);
   const tile = useMemo(
     () => ({ ...emptyTile({ xChannel, yChannel, gateId, mode, xRangeMode, yRangeMode, extras }), id: "single" }),
     [xChannel, yChannel, gateId, mode, xRangeMode, yRangeMode, extras],
@@ -166,6 +168,7 @@ export default function SinglePlot() {
             <b>{n.toLocaleString()}</b> 個
           </span>
         )}
+        <StyleMenu />
         <LookMenu />
         <ExportMenu
           save={(format) => {

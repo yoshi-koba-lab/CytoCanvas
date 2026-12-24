@@ -6,11 +6,12 @@ import type { FitModel } from "../lib/fit.ts";
 import { GATE_COLORS, ROOT_LABEL, clustersOf, gateColorOf, operandsOf, populationKey } from "../lib/gates.ts";
 import type { Cluster } from "../lib/gates.ts";
 import { firstChannels } from "../lib/analysis.ts";
-import { axisCount, hasPlane, useDisplayStore } from "./display.ts";
+import { axisCount, hasPlane, styleOf, useDisplayStore } from "./display.ts";
 import { fallbackDisplayRange, resolveDisplayRange } from "../lib/ranges.ts";
-import type { PlotMode } from "./display.ts";
+import type { PlotMode, PlotStyle } from "./display.ts";
 import type { RangeMode } from "../lib/ranges.ts";
 import type { Tile } from "../layout/tiles.ts";
+import type { ReliefStyle } from "../render/relief/field.ts";
 import { useCompStore } from "./comp.ts";
 import { gateApplies } from "./gates.ts";
 import { displayName } from "./session.ts";
@@ -21,6 +22,8 @@ export interface PlotEnv {
   fixedRanges: Record<string, [number, number]>;
   histBins: number;
   compKey: string | null;
+  /** 密度プロットの描き方。 */
+  style: PlotStyle;
 }
 
 /** いまの設定（画面を持たない書き出しから使う）。 */
@@ -30,6 +33,7 @@ export function currentEnv(): PlotEnv {
     specOf: (channel, sampleId) => d.specFor(channel, sampleId),
     fixedRanges: d.fixedRanges,
     histBins: d.plot.histBins,
+    style: styleOf(d.plot),
     compKey: useCompStore.getState().compKey,
   };
 }
@@ -135,10 +139,12 @@ export function gridDetail(mode: PlotMode, large: boolean) {
   return { bins, sigma: bins * 0.0094, rank: true }; // ぼかしは、軸に対して同じ幅
 }
 
+const PLAIN = { z: null, pool: null, heat: null, fit: null, relief: null, kinds: [] };
+
 /** 軸が決まっていない（描きようがない）なら null。 */
 export function tileRequest(
   t: Tile, sampleId: string | null, env: PlotEnv, large = false,
-  { z, pool, heat, fit }: Pick<Overlay, "z" | "pool" | "heat" | "fit"> = { z: null, pool: null, heat: null, fit: null },
+  { z, pool, heat, fit, relief, kinds }: Pick<Overlay, "z" | "pool" | "heat" | "fit" | "relief" | "kinds"> = PLAIN,
 ): TileRequest | null {
   if (!sampleId) return null;
   const axis = (name: "x" | "y", channel: string) => ({
@@ -166,7 +172,8 @@ export function tileRequest(
       ...common,
       x: axis("x", t.xChannel),
       y: axis("y", t.yChannel!),
-      ...gridDetail(t.mode, large),
+      ...(relief ? { bins: 512, rank: false, relief: true } : gridDetail(t.mode, large)),
+      ...(kinds.length ? { kinds: kinds.map((k) => k.id) } : {}),
       ...(z ? { z: { channel: z.channel, display: z.spec, range: z.range, range_space: "display" }, bins: 512 } : {}),
     },
   };
@@ -225,6 +232,38 @@ export interface Overlay {
   } | null;
   /** 土台のヒストグラムに当てはめるもの。 */
   fit: FitModel | null;
+  /** 立体に描くときの描き方。重ね描きと、チャネルの値で色を付けた図は、スタンダードで描く。 */
+  relief: ReliefStyle | null;
+  /** 粒の色を決めるゲート（後のものほど優先）。 */
+  kinds: Kind[];
+}
+
+/** 細胞の種類。`main` でないのは、中のゲートへ進む途中にあるだけの集団。 */
+export interface Kind {
+  id: string;
+  color: string;
+  main: boolean;
+}
+
+/** 分けられる種類の数（backend/api/plot.py の MAX_KINDS）。 */
+const MOST_KINDS = 250;
+
+/** 描いている集団の中のゲートを、上から順に。細胞は、いちばん奥のゲートの色になる。 */
+function kindsOf(gateId: string | null, gates: readonly Gate[]): Kind[] {
+  const under = (id: string | null) => gates.filter((g) => (g.parent ?? null) === id);
+  const out: Kind[] = [];
+  for (let level = under(gateId), seen = new Set<string>(); level.length;) {
+    const next: Gate[] = [];
+    for (const g of level) {
+      if (seen.has(g.id)) continue;
+      seen.add(g.id);
+      const inside = under(g.id);
+      out.push({ id: g.id, color: gateColorOf(g, gates), main: !inside.length || under(g.parent ?? null).length > 1 });
+      next.push(...inside);
+    }
+    level = next;
+  }
+  return out.slice(-MOST_KINDS);
 }
 
 /** まとめて描いたときの、サンプルの名前。 */
@@ -283,6 +322,10 @@ export function overlayOf(
   const z = t.extras.zChannel;
   const drawn = (pool ?? [sampleId]).map(sampleOf);
   const inAll = drawn.map((s) => s?.channels.find((c) => c.name === z));
+  const color = z && sampleId && (t.mode === "density" || t.mode === "dot") && inAll.every(Boolean)
+    ? colorOf(inAll[0]!, sampleId, env, gates)
+    : null;
+  const relief = t.mode === "density" && !color && !layers.length && env.style !== "standard" ? env.style : null;
   return {
     name: name([
       pool ? ALL_SAMPLES : base ? displayName(base) : "",
@@ -291,9 +334,9 @@ export function overlayOf(
     layers: layers.map(({ own, ...l }) => ({ ...l, name: name(own) })),
     extras: t.extras,
     pool,
-    z: z && sampleId && (t.mode === "density" || t.mode === "dot") && inAll.every(Boolean)
-      ? colorOf(inAll[0]!, sampleId, env, gates)
-      : null,
+    z: color,
+    relief,
+    kinds: relief === "bead" ? kindsOf(t.gateId ?? null, gates) : [],
     heat: t.mode === "heat" ? heatOf(t, drawn.filter((s) => s !== null), env, gates) : null,
     fit: t.mode === "hist" ? t.extras.fit : null,
   };
@@ -332,6 +375,7 @@ export function planPlot(
       base, shape(pool ?? [sampleId], t.gateId), overlay.heat?.rows.map((r) => shape(pool ?? [sampleId], r.id)),
       layers.map((l) => [l.id, l.pool, shape(l.pool ?? [l.sampleId], l.gateId)]),
       overlay.fit?.like && shape([overlay.fit.like], t.gateId),
+      overlay.kinds.map((k) => shape(pool ?? [sampleId], k.id)),
     ]),
   };
 }

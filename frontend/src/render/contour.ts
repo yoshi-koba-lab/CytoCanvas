@@ -1,5 +1,5 @@
 /**
- * 等高線。線の内側に入る細胞の割合が 10% ずつ増えるように引く（FlowJo の equal probability）。
+ * 輪郭線。線の内側に入る細胞の割合が 10% ずつ増えるように引く（FlowJo の equal probability）。
  * 密度に等間隔で引くと、最も濃い集団のまわりに線が全部集まってしまう。
  */
 import { smoothGrid } from "./compPreview.ts";

@@ -7,6 +7,7 @@ import { gateColorOf, gateText, hasShape, populationName } from "../lib/gates.ts
 import { gateInk } from "../render/colormap.ts";
 import { countOf } from "../render/plotData.ts";
 import type { PlotData } from "../render/plotData.ts";
+import type { Pose } from "../render/relief/camera.ts";
 import { hasPlane } from "../store/display.ts";
 import { fallbackDisplayRange } from "../lib/ranges.ts";
 import { gateApplies } from "../store/gates.ts";
@@ -33,6 +34,8 @@ export interface PageContext {
   activeSampleId: string | null;
   env: PlotEnv;
   look: PlotLook;
+  /** 単一プロットのときだけ: 立体の図を傾ける向き。真上からなら null。 */
+  pose?: Pose | null;
 }
 
 const drawn = (ctx: PageContext, t: Tile) =>
@@ -93,6 +96,7 @@ export function buildPageTiles(ctx: PageContext, tiles: Tile[], subtitles: boole
     const ySpec = ctx.env.specOf(t.yChannel, sid);
     return {
       content,
+      pose: ctx.pose,
       note: picture ? undefined : (d?.note ?? d?.err ?? "データがありません"),
       x: t.mode === "heat" ? BARE_AXIS : {
         channel: t.xChannel ?? "",
@@ -120,7 +124,9 @@ export function buildPageTiles(ctx: PageContext, tiles: Tile[], subtitles: boole
         : undefined,
       gates: (hasPlane(t.mode) ? overlayGatesOf(ctx, t) : []).map((gate) => ({
         gate,
+        own: gateColorOf(gate, all),
         color: gateInk(gateColorOf(gate, all), ctx.look.background),
+        counts: counts?.[gate.id],
         ...gateText(gate.name || gate.id, counts?.[gate.id]),
       })),
       // 前のタイルに重ねたゲートの中を描いているときだけ（つながっていない2枚を結ばない）

@@ -11,7 +11,7 @@ interface ModeInfo {
 export const PLOT_MODES: ModeInfo[] = [
   { id: "density", label: "密度", icon: "density" },
   { id: "dot", label: "散布", icon: "dots" },
-  { id: "contour", label: "等高線", icon: "contour" },
+  { id: "contour", label: "輪郭線", icon: "contour" },
   { id: "hist", label: "ヒストグラム", icon: "histogram" },
   { id: "heat", label: "ヒートマップ", icon: "heat" },
   { id: "plate", label: "プレート", icon: "plate" },

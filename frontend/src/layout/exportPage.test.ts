@@ -46,10 +46,11 @@ const counts = new Uint16Array(bins * bins);
 for (let ix = 0; ix < bins; ix++)
   for (let iy = 0; iy < bins; iy++) counts[ix * bins + iy] = 90 * Math.exp(-((ix - 16) ** 2 + (iy - 10) ** 2) / 40);
 
-const over = (gate: Gate, full: string) => ({ gate, full, short: "81.4%", color: "#0072b2" });
+const over = (gate: Gate, full: string) => ({ gate, full, short: "81.4%", color: "#0072b2", own: "#0072b2" });
 
 const LOOK: PlotLook = {
   colormap: "flowjo", colormapReverse: false, background: "light", showOutliers: true, histSmooth: false,
+  relief: true, terrain: "terrain", terrainReverse: false,
 };
 const gridOf = (n: number) => ({
   bins, counts, rank: Float32Array.from(counts, (v) => v / 90), xRange: [0, 1] as [number, number],
@@ -64,6 +65,8 @@ function tileOf(mode: PlotMode, look: Partial<PlotLook> = {}, layers: PlotConten
       hist: mode === "hist" ? { bins: 4, range: [0, 1], counts: [1, 4, 2, 0] } : null,
       layers,
       byValue: false,
+      relief: null,
+      beads: [],
       look: { ...LOOK, ...look },
       extras: { histScale: "max", histStack: false },
     },
@@ -117,7 +120,7 @@ describe("描かれるもの", () => {
     expect(faint([[100_000, 120_000]])).toEqual([px(50_000), px(80_000)]);
   });
 
-  it("密度と散布だけが絵。等高線とヒストグラムは線のまま（画像にしない）", () => {
+  it("密度と散布だけが絵。輪郭線とヒストグラムは線のまま（画像にしない）", () => {
     for (const [mode, images] of [["density", 1], ["dot", 1], ["contour", 0], ["hist", 0]] as const) {
       const { ops, scene } = draw([tileOf(mode, { showOutliers: false })]);
       expect([mode, kinds(ops, "image").length, scene.images.length]).toEqual([mode, images, images]);
@@ -129,7 +132,7 @@ describe("描かれるもの", () => {
     expect(colors("hist").filter((c) => c === "#1f4e79").length).toBe(2); // 塗りと外形
   });
 
-  it("重ねたものは、散布では同じ1枚の絵、等高線とヒストグラムでは色の違う線になる", () => {
+  it("重ねたものは、散布では同じ1枚の絵、輪郭線とヒストグラムでは色の違う線になる", () => {
     const layer = { grid: gridOf(900), hist: { bins: 4, range: [0, 1] as [number, number], counts: [0, 3, 9, 1] }, color: "#b3462f" };
     const lines = (t: PageTile) => kinds(draw([t]).ops, "path").map((o) => o[4]);
     expect(kinds(draw([tileOf("dot", {}, [layer])]).ops, "image").length).toBe(1);
@@ -139,7 +142,7 @@ describe("描かれるもの", () => {
     expect([h.filter((v) => v === "#1f4e79").length, h.filter((v) => v === "#b3462f").length]).toEqual([1, 1]);
   });
 
-  it("重ねた細胞が少なければ、1個ずつ丸で描く（等高線にはしない）", () => {
+  it("重ねた細胞が少なければ、1個ずつ丸で描く（輪郭線にはしない）", () => {
     const layer = { grid: gridOf(40), hist: null, color: "#b3462f" };
     const cells = counts.filter((v) => v > 0).length;
     for (const mode of ["density", "dot", "contour"] as const) {

@@ -15,6 +15,7 @@ import numpy as np
 from fastapi import APIRouter
 
 from core import binning as core_binning
+from core import relief as core_relief
 from core.fits import FitError
 from . import deps, fitting
 from .models import (AxisRequest, DisplaySpec, GridRequest, GridResponse, HeatRequest,
@@ -192,19 +193,71 @@ def _joined_axis(store: deps.EventStore, state: deps.SessionState,
     return PreparedAxis(ax.channel, spec, vals, drange, data_range, tr, exact)
 
 
+#: サンプルと、その中の描く細胞のマスク（None = 全部）
+Parts = list[tuple[str, np.ndarray | None]]
+
+
 def _population(store: deps.EventStore, state: deps.SessionState, sample_id: str,
                 pool: list[str] | None, gate_id: str | None, comp_key: str, cache: BatchCache
-                ) -> tuple[Callable[[AxisRequest], PreparedAxis], np.ndarray | None]:
+                ) -> tuple[Callable[[AxisRequest], PreparedAxis], np.ndarray | None, Parts]:
     """描く細胞。軸を用意する関数と、その値に掛けるマスク（まとめるときは、もう掛けてあるので None）。"""
     deps.require_sample(store, sample_id)
     if not pool:
         mask = _cached_mask(store, state, sample_id, gate_id, comp_key, cache)
-        return lambda ax: prepare_axis(store, state, sample_id, ax, comp_key, mask, cache), mask
+        return (lambda ax: prepare_axis(store, state, sample_id, ax, comp_key, mask, cache), mask,
+                [(sample_id, mask)])
     for sid in pool:
         deps.require_sample(store, sid)
     parts = [(sid, _cached_mask(store, state, sid, gate_id, comp_key, cache))
              for sid in dict.fromkeys(pool)]
-    return lambda ax: _joined_axis(store, state, parts, ax, comp_key, cache), None
+    return lambda ax: _joined_axis(store, state, parts, ax, comp_key, cache), None, parts
+
+
+def _mask_or_none(store: deps.EventStore, state: deps.SessionState, sample_id: str, gate_id: str,
+                  comp_key: str, cache: BatchCache) -> np.ndarray | None:
+    """そのサンプルで使わないゲートなら None。"""
+    try:
+        return _cached_mask(store, state, sample_id, gate_id, comp_key, cache)
+    except deps.ApiError as e:
+        if e.detail["code"] != "GATE_NOT_APPLICABLE":
+            raise
+        return None
+
+
+def _kinds(store: deps.EventStore, state: deps.SessionState, parts: Parts, gate_ids: list[str],
+           comp_key: str, cache: BatchCache) -> np.ndarray:
+    """描く細胞ごとの種類。``gate_ids`` の k 番目のゲートに入っていれば k（1 から）で、後のものが勝つ。"""
+    out = []
+    for sid, m in parts:
+        n = deps.require_sample(store, sid).n_events if m is None else int(np.count_nonzero(m))
+        kind = np.zeros(n, dtype=np.uint8)
+        for k, gate_id in enumerate(gate_ids, 1):
+            inside = _mask_or_none(store, state, sid, gate_id, comp_key, cache)
+            if inside is not None:
+                kind[inside if m is None else inside[m]] = k
+        out.append(kind)
+    return np.concatenate(out)
+
+
+#: 粒の色を分けられるゲートの数
+MAX_KINDS = 250
+
+
+def _relief(req: GridRequest, px: PreparedAxis, py: PreparedAxis, mask: np.ndarray | None, parts: Parts,
+            comp_key: str, cache: BatchCache) -> dict[str, Any]:
+    """立体に描くための高さと、粒の並び。"""
+    ranges = px.display_range, py.display_range
+    inside = px.n_in_range(mask) & py.n_in_range(mask)
+    out = {"relief": core_relief.relief(
+        core_binning.bin2d(px.values, py.values, *ranges, bins=req.bins, mask=inside)).to_payload()}
+    if req.kinds is not None:
+        if len(req.kinds) > MAX_KINDS:
+            raise deps.bad_request("TOO_MANY_KINDS", f"色を分けられるゲートは {MAX_KINDS} 個まで。")
+        kind = _kinds(deps.get_store(), deps.get_state(), parts, req.kinds, comp_key, cache)
+        flat, keep = core_binning.cells(px.values, py.values, *ranges, req.bins, mask)
+        out["cells"] = core_relief.clusters(
+            flat, kind if keep is None else kind[keep], req.bins, len(req.kinds) + 1).to_payload()
+    return out
 
 
 def _grid_core(req: GridRequest, cache: BatchCache) -> dict[str, Any]:
@@ -215,7 +268,7 @@ def _grid_core(req: GridRequest, cache: BatchCache) -> dict[str, Any]:
     store = deps.get_store()
     state = deps.get_state()
     comp_key = deps.resolve_comp_key(store, req.comp_key)
-    axis, mask = _population(store, state, req.sample_id, req.pool, req.gate_id, comp_key, cache)
+    axis, mask, parts = _population(store, state, req.sample_id, req.pool, req.gate_id, comp_key, cache)
     px, py = axis(req.x), axis(req.y)
 
     if req.sigma < 0:
@@ -240,6 +293,8 @@ def _grid_core(req: GridRequest, cache: BatchCache) -> dict[str, Any]:
         payload["clusters"] = [
             {"cluster": round(z * top), "n": n, "at": at, "reach": reach}
             for z, n, at, reach in core_binning.centers(px.values, py.values, pz.values, mask)]
+    if req.relief:
+        payload.update(_relief(req, px, py, mask, parts, comp_key, cache))
 
     n_in = int(np.count_nonzero(px.n_in_range(mask) & py.n_in_range(mask)))
     payload.update({
@@ -268,8 +323,8 @@ def grid(req: GridRequest) -> Any:
 def histogram(req: HistogramRequest) -> Any:
     store = deps.get_store()
     comp_key = deps.resolve_comp_key(store, req.comp_key)
-    axis, mask = _population(store, deps.get_state(), req.sample_id, req.pool, req.gate_id, comp_key,
-                             BatchCache())
+    axis, mask, _ = _population(store, deps.get_state(), req.sample_id, req.pool, req.gate_id, comp_key,
+                                BatchCache())
     p = axis(AxisRequest(channel=req.channel, display=req.display, range=req.range,
                          range_space=req.range_space))
     if not (8 <= req.bins <= 4096):
@@ -355,12 +410,8 @@ def heat(req: HeatRequest) -> Any:
     cache = BatchCache()
 
     def cells(sid: str, gate_id: str) -> np.ndarray:
-        try:
-            return np.flatnonzero(_cached_mask(store, state, sid, gate_id, comp_key, cache))
-        except deps.ApiError as e:
-            if e.detail["code"] != "GATE_NOT_APPLICABLE":
-                raise
-            return np.empty(0, dtype=np.intp)
+        inside = _mask_or_none(store, state, sid, gate_id, comp_key, cache)
+        return np.empty(0, dtype=np.intp) if inside is None else np.flatnonzero(inside)
 
     rows = [[cells(sid, g) for sid in sids] for g in req.rows]
     columns, ranges = [], []

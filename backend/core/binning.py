@@ -52,6 +52,7 @@ except ImportError:  # pragma: no cover
 
 
 __all__ = [
+    "cells",
     "bin2d",
     "mean2d",
     "most2d",
@@ -133,7 +134,7 @@ def _bin_index(
     return idx.astype(np.int32), keep
 
 
-def _cells(
+def cells(
     x: Any, y: Any, xrange: tuple[float, float], yrange: tuple[float, float],
     bins: int, mask: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
@@ -204,7 +205,7 @@ def bin2d(
     10^7=79ms。np.histogram2d は 10^7 で 937.5ms。
     """
     bins = int(bins)
-    flat, _ = _cells(x, y, xrange, yrange, bins, mask)
+    flat, _ = cells(x, y, xrange, yrange, bins, mask)
     return np.bincount(flat, minlength=bins * bins).reshape(bins, bins)
 
 
@@ -224,7 +225,7 @@ def mean2d(
       マスの中の1個の明るい細胞に引っぱらせないため。
     """
     bins = int(bins)
-    flat, keep = _cells(x, y, xrange, yrange, bins, mask)
+    flat, keep = cells(x, y, xrange, yrange, bins, mask)
     v, _ = _apply_mask(_as_1d(z, "z"), None, mask)
     if keep is not None:
         v = v[keep]
@@ -254,7 +255,7 @@ def most2d(
     空のマスは 0、z の値が無い細胞だけのマスは、いちばん小さい正の値（1/65535）。
     """
     bins = int(bins)
-    flat, keep = _cells(x, y, xrange, yrange, bins, mask)
+    flat, keep = cells(x, y, xrange, yrange, bins, mask)
     v, _ = _apply_mask(_as_1d(z, "z"), None, mask)
     if keep is not None:
         v = v[keep]

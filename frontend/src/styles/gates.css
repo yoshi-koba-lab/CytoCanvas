@@ -30,6 +30,19 @@
   font-weight: var(--fw-medium);
 }
 .gate-label.sel { font-weight: var(--fw-bold); }
+/* 立体の図の上の、割合と名前（layout/reliefLabels.ts） */
+.gate-label.relief {
+  stroke: none;
+  font-weight: var(--fw-medium);
+  transition: transform 300ms var(--ease);
+}
+.gate-label.relief > .halo { stroke-linejoin: round; }
+.relief-labels.moving .gate-label.relief { transition: none; }
+.gate-label.relief .name { font-weight: 700; }
+.gate-label.relief.sel .percent { font-weight: 700; }
+.relief-pole { stroke-width: 0.9px; }
+.plot.relief .gate-shape { transition: opacity 300ms var(--ease); }
+.gate-shape.away { opacity: 0; }
 .gate-handle {
   fill: var(--gate-casing);
   stroke-width: 1.8px;

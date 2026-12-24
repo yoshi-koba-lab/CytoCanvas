@@ -84,7 +84,7 @@ export async function fetchPlots(jobs: readonly PlotJob[], signal?: AbortSignal)
         : {
             kind: "grid",
             req: {
-              ...base.req, ...who, rank: false, z: undefined,
+              ...base.req, ...who, rank: false, z: undefined, relief: undefined, kinds: undefined,
               x: { ...base.req.x, range: (r.res as GridResponse).x_range },
               y: { ...base.req.y, range: (r.res as GridResponse).y_range },
             },
@@ -101,6 +101,7 @@ export async function fetchPlots(jobs: readonly PlotJob[], signal?: AbortSignal)
       ...EMPTY,
       ...(await decoded(r)),
       colored: base.kind === "grid" ? base.req.z?.channel : undefined,
+      kinds: base.kind === "grid" ? base.req.kinds : undefined,
       layers: over.flatMap((o, k) => (o.i === i && layers[k] ? [{ id: o.id, ...layers[k] }] : [])),
     };
   }));

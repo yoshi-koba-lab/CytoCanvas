@@ -1,5 +1,5 @@
 /**
- * プロットの中身（密度・散布・等高線・ヒストグラム・プレート・ヒートマップと、重ねたもの）を描く。画面と書き出しで共通。
+ * プロットの中身（密度・散布・輪郭線・ヒストグラム・プレート・ヒートマップと、重ねたもの）を描く。画面と書き出しで共通。
  * 線は線のまま、密度と点だけを絵にする（点は数万個になり、線で持つと Illustrator が重い）。
  */
 import type { FitResult } from "../api/types.ts";
@@ -16,6 +16,8 @@ import type { Contours } from "../render/contour.ts";
 import { histPicture } from "../render/histogram.ts";
 import type { HistPicture } from "../render/histogram.ts";
 import type { GridData, HistData, PlateData, PlotData } from "../render/plotData.ts";
+import type { ReliefStyle } from "../render/relief/field.ts";
+import type { Bead, Terrain } from "../render/relief/look.ts";
 import type { PlotMode } from "../store/display.ts";
 import type { Overlay } from "../store/plotRequest.ts";
 import { circle } from "./painter.ts";
@@ -31,6 +33,11 @@ export interface PlotLook {
   background: Background;
   showOutliers: boolean;
   histSmooth: boolean;
+  /** 立体の図を、山を立てて見せるか（false なら真上から）。 */
+  relief: boolean;
+  /** 「等高線」の色。 */
+  terrain: Terrain;
+  terrainReverse: boolean;
 }
 
 export interface ContentLayer {
@@ -55,13 +62,33 @@ export interface PlotContent {
   fit?: FitResult | null;
   look: PlotLook;
   extras: Pick<PlotExtras, "histScale" | "histStack">;
+  /** 立体に描くときの描き方（描くのは layout/relief.ts）。null なら、ここで描く。 */
+  relief: ReliefStyle | null;
+  /** 粒の色。grid.cells の種類の 1 番から。 */
+  beads: Bead[];
+}
+
+/**
+ * いまのデータで描ける描き方。描き方を替えてからデータが届くまでは、`last`（いま出している描き方）のまま。
+ */
+function drawnAs(mode: PlotMode, d: PlotData, want: ReliefStyle | null, last: ReliefStyle | null): ReliefStyle | null {
+  const { grid } = d;
+  if (mode !== "density" || !grid?.relief) return null;
+  const can = (s: ReliefStyle | null) => (s === "bead" ? !!grid.cells : s !== null || !!grid.rank);
+  return can(want) ? want : can(last) ? last : grid.cells ? "bead" : "contour";
 }
 
 export function contentOf(
   mode: PlotMode, d: PlotData, over: Overlay, look: PlotLook, labelOf: (channel: string) => string,
+  last: ReliefStyle | null = null,
 ): PlotContent {
+  const relief = drawnAs(mode, d, over.relief, last);
   return {
     mode,
+    relief,
+    beads: relief === "bead"
+      ? (d.kinds ?? []).map((id) => over.kinds.find((k) => k.id === id) ?? { color: "#808080", main: false })
+      : [],
     grid: d.grid,
     hist: d.hist,
     plate: d.plate,
@@ -115,7 +142,7 @@ export function countAxisOf(c: PlotContent): { name: string; top: number | null 
   };
 }
 
-/** 等高線は重いので、同じデータで計算し直さない。 */
+/** 輪郭線は重いので、同じデータで計算し直さない。 */
 const known = new WeakMap<GridData, Contours>();
 function contoursOf(g: GridData): Contours {
   const c = known.get(g) ?? eventContours(g.counts, g.bins);

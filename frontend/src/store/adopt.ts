@@ -11,7 +11,8 @@ import type {
 } from "../api/types.ts";
 import { extrasFromSpec } from "../lib/extras.ts";
 import { gatesFor } from "../lib/gates.ts";
-import { DEFAULT_PLOT, MODE_IDS, useDisplayStore } from "./display.ts";
+import { normalizeColormap } from "../render/colormap.ts";
+import { DEFAULT_PLOT, MODE_IDS, plotStyle, useDisplayStore } from "./display.ts";
 import { withDefaultSpecs } from "../lib/scales.ts";
 import type { AxisBook } from "./display.ts";
 import type { PlotSettings } from "./display.ts";
@@ -70,6 +71,8 @@ export function adoptDisplays(state: SessionStateResponse, samples: SampleMeta[]
   for (const k of STYLE_KEYS) {
     if (typeof saved[k] === typeof DEFAULT_PLOT[k]) style[k] = saved[k];
   }
+  if (style.style !== undefined) style.style = plotStyle(style.style);
+  if (style.terrain !== undefined && style.terrain !== "terrain") style.terrain = normalizeColormap(String(style.terrain));
   d.setPlot({
     ...(style as Partial<PlotSettings>),
     xRangeMode: rangeMode(modes.x),

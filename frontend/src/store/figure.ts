@@ -8,6 +8,7 @@ import { CanvasPainter, ScenePainter, SvgPainter } from "../layout/painter.ts";
 import type { Painter } from "../layout/painter.ts";
 import type { PlotData } from "../render/plotData.ts";
 import { withDpi } from "../render/png.ts";
+import type { Pose } from "../render/relief/camera.ts";
 import { lookOf, useDisplayStore } from "./display.ts";
 import { documentName, exclusive, useDocumentStore } from "./document.ts";
 import { deliver, safe } from "./exports.ts";
@@ -15,6 +16,7 @@ import { useGateStore } from "./gates.ts";
 import { gateMapsNow } from "./gateScope.ts";
 import { emptyTile } from "../layout/tiles.ts";
 import type { Tile } from "../layout/tiles.ts";
+import { useOrbit } from "./orbit.ts";
 import { ALL_SAMPLES, currentEnv, planPlot, tileProblem } from "./plotRequest.ts";
 import { usePrefs } from "./prefs.ts";
 import { samplesInOrder } from "./sampleGroups.ts";
@@ -29,6 +31,8 @@ export interface FigurePage {
   cols: number;
   /** サンプルを決めていないタイルが描くサンプル。 */
   sampleId: string | null;
+  /** 単一プロットのときだけ: 立体の図を傾ける向き。真上からなら null。 */
+  pose?: Pose | null;
 }
 
 /** 単一プロットの画面を、タイル1枚のページとして見る。 */
@@ -41,6 +45,7 @@ export function singlePlotPage(): FigurePage | null {
     tiles: [emptyTile({ sampleId, xChannel, yChannel, gateId, mode, xRangeMode, yRangeMode, extras })],
     cols: 1,
     sampleId,
+    pose: plot.relief ? useOrbit.getState().pose : null,
   };
 }
 
@@ -88,6 +93,7 @@ async function compose(page: FigurePage): Promise<{ tiles: PageTile[]; options: 
     activeSampleId: page.sampleId,
     env: currentEnv(),
     look: lookOf(useDisplayStore.getState().plot),
+    pose: page.pose,
   };
   const heading = usePrefs.getState().figureHeading;
   const sample = onlySample(page);

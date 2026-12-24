@@ -177,6 +177,89 @@ test("ワークシートを PDF に書き出す。保存先を選ばなければ
   assert.equal(fs.readFileSync(pdf).subarray(0, 5).toString(), "%PDF-");
 });
 
+/** 密度プロットの描き方の、いまの名前。 */
+const style = () => it.page.locator(".toolbar .style-btn").first().textContent();
+
+test("密度プロットの描き方を替えても、割合は同じ。図にも書き出せる", async () => {
+  await sample("tube B");
+  await label("62.5").waitFor();
+  const tiles = await it.page.locator(".tile .plot").count();
+  const done = it.page.locator(".msgbar", { hasText: "書き出しました" });
+  for (const name of ["等高線", "粒", "模型"]) {
+    await it.page.locator(".toolbar .style-btn").first().click();
+    const item = it.page.getByRole("menuitem", { name, exact: true });
+    if (await item.isDisabled()) {                     // 立体を描けない機械（WebGL2 が無い）
+      await it.page.keyboard.press("Escape");
+      assert.equal(await style(), "スタンダード");
+      continue;
+    }
+    await item.click();
+    const drawn = () => it.page.locator(".plot-relief").evaluateAll((all) => all.map((c) => {
+      const { data } = c.getContext("2d").getImageData(0, 0, c.width, c.height);
+      const colors = new Set();
+      for (let i = 0; i < data.length; i += 4) if (data[i + 3]) colors.add((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]);
+      return colors.size > 50;                         // 白紙でない
+    }));
+    assert.deepEqual(await until(drawn, (got) => got.length === tiles && got.every(Boolean)), Array(tiles).fill(true));
+    assert.equal(await style(), name);
+    await label("62.5").waitFor();
+    await sample("tube A");
+    await label("25.0").waitFor();
+    await sample("tube B");
+    await label("62.5").waitFor();
+
+    const pdf = path.join(dir, `${name}.pdf`);
+    await it.answer({ export: pdf });
+    await it.page.locator(".toolbar .export-btn").first().click();
+    await it.page.locator(".export-pop button", { hasText: "PDF" }).first().click();
+    await offered("export");
+    await done.filter({ hasText: `${name}.pdf` }).waitFor();
+    const size = await until(() => fs.statSync(pdf).size, (n) => n > 50_000);
+    assert.ok(size > 50_000, `${name}: ${size}`);      // 絵が入っている
+  }
+});
+
+test("単一プロットの山は、引いて回せる。何も無いところの2度押しで、もとの向きに戻る", async () => {
+  if ((await style()) === "スタンダード") return;        // 立体を描けない機械
+  const tab = (name) => it.page.locator(".topbar").getByText(name, { exact: true }).click();
+  await tab("単一プロット");
+  const board = it.page.locator(".relief-single.up");
+  await board.waitFor();
+  /** 動き終わったときの向き（軸の名前の場所と傾き）。 */
+  const pose = async () => {
+    let last = null;
+    return until(async () => {
+      const [now, before] = [await it.page.locator(".orbit-name").first().getAttribute("transform"), last];
+      last = now;
+      return now === before && now;
+    }, Boolean);
+  };
+  const { mouse } = it.page;
+  const { x, y, height } = await board.boundingBox();
+  const corner = [x + 16, y + height - 16];
+  const first = await pose();
+  await mouse.move(...corner);
+  await mouse.down();
+  await mouse.move(corner[0] + 160, corner[1] - 40, { steps: 6 });
+  await mouse.up();
+  const turned = await pose();
+  assert.notEqual(turned, first);
+  await mouse.dblclick(...corner);
+  assert.equal(await until(pose, (now) => now === first), first);
+
+  // 戻っている途中で掴んだら、そこで止まる（離すまで、戻る動きに持っていかれない）
+  await mouse.move(...corner);
+  await mouse.down();
+  await mouse.move(corner[0] + 160, corner[1] - 40, { steps: 6 });
+  await mouse.up();
+  await mouse.dblclick(...corner);
+  await mouse.down();
+  await mouse.move(corner[0] + 60, corner[1], { steps: 3 });
+  assert.notEqual(await pose(), first);
+  await mouse.up();
+  await tab("ワークシート");
+});
+
 test("イベントを FCS で書き出す名前は、元のファイルと重ならない", async () => {
   await it.answer({ export: null });
   await sample("tube A");
@@ -204,6 +287,7 @@ test("保存しないで閉じても、次に続きから始められる", async
   await it.page.keyboard.press("Enter");
   await it.page.locator(".fm-dirty").waitFor();
   const before = await tree(3);
+  const look = await style();
   assert.match(before[2], /^P1\n/);
   await it.answer({ message: 2 });                     // 保存しない
   await it.close();
@@ -212,4 +296,5 @@ test("保存しないで閉じても、次に続きから始められる", async
   assert.equal(await offered("open"), dir);
   await it.page.locator(".st-open").first().click();   // 「前の作業に戻る」
   assert.deepEqual(await until(() => tree(3), (now) => isDeepStrictEqual(now, before)), before);
+  assert.equal(await style(), look);
 });

@@ -12,7 +12,7 @@ function hill(bins: number, peaks: [number, number, number][]): Float32Array {
   return out;
 }
 
-describe("等高線", () => {
+describe("輪郭線", () => {
   it("1つの山は、閉じた1本の線になり、半径も位置も合う", () => {
     const [line, ...rest] = contourLines(hill(64, [[20, 40, 10]]), 64, 0.5);
     expect(rest).toEqual([]);

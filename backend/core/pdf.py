@@ -8,7 +8,10 @@ PDF の命令に置き換えるだけ。版面や配色はここでは決めな�
     ["image", x, y, w, h, 画像の番号]
     ["rect",  x, y, w, h, 塗り|None, 線|None, 線の太さ, 不透明度]
     ["path",  [x0, y0, x1, y1, …], 閉じるか, 塗り|None, 線|None, 線の太さ, 不透明度]
-    ["text",  x, y(文字の下端), "l"|"c"|"r", 大きさ, 色, 太字か, 縦書き向きか, 文字列, 幅]
+    ["text",  x, y(文字の下端), "l"|"c"|"r", 大きさ, 色, 太字か, 向き, 文字列, 幅, 縁?]
+
+文字の向きは、左へ 90° 回すなら true、回さないなら false、ほかは右へ回す角度（ラジアン）。
+縁 [色, 太さ, 不透明度] があれば、文字を塗らずに、縁だけを引く。
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import base64
 import binascii
 import io
 import logging
+import math
 import os
 import re
 import sys
@@ -407,16 +411,21 @@ def _content(page: _Page, texts: dict[int, list[tuple[_Face | None, str]]],
             wide = sum(face.width[face.code[ord(c)]] for face, s in runs if face for c in s)
             wide = wide * size / 1000 or float(op[9])
             back = {"l": 0.0, "c": 0.5, "r": 1.0}[op[3]] * wide
-            turn = "0 1 -1 0" if op[7] else "1 0 0 1"
-            at = (x, H - y - back) if op[7] else (x - back, H - y)
-            out.append(f"BT {_rgb(op[5])} rg {turn} {_n(at[0])} {_n(at[1])} Tm")
+            angle, = _numbers([-math.pi / 2 if op[7] is True else op[7]])
+            cos, sin = math.cos(angle), math.sin(angle)
+            place = f"{_n(cos)} {_n(-sin)} {_n(sin)} {_n(cos)} {_n(x - back * cos)} {_n(H - y + back * sin)} Tm"
+            show = []
             for face, s in runs:
                 if face is None:            # どの書体にも無い字
-                    out.append(f"/F0 {_n(size)} Tf ({'?' * len(s)}) Tj")
+                    show.append(f"/F0 {_n(size)} Tf ({'?' * len(s)}) Tj")
                 else:
                     hexes = "".join(f"{face.code[ord(c)]:04x}" for c in s)
-                    out.append(f"/F{fonts.index(face) + 1} {_n(size)} Tf <{hexes}> Tj")
-            out.append("ET")
+                    show.append(f"/F{fonts.index(face) + 1} {_n(size)} Tf <{hexes}> Tj")
+            if len(op) > 10:                # 縁だけ
+                color, (lw, a) = op[10][0], _numbers(op[10][1:3])
+                out += [f"q {alpha(a)} gs {_rgb(color)} RG {_n(lw)} w", f"BT 1 Tr {place}", *show, "ET", "Q"]
+            else:
+                out += [f"BT {_rgb(op[5])} rg {place}", *show, "ET"]
         else:
             raise SceneError(f"知らない種類です: {kind!r}")
     return "\n".join(out)
