@@ -38,14 +38,22 @@ export async function inflateBase64(b64: string): Promise<Uint8Array> {
   return new Uint8Array(buf);
 }
 
-/** base64(zlib(uint16 LE)) -> Uint16Array（バイト境界がずれても安全にコピーする）。 */
-export async function decodeU16(b64: string): Promise<Uint16Array> {
-  const bytes = await inflateBase64(b64);
+/** uint16 LE の並び（バイト境界がずれても安全にコピーする）。 */
+export function bytesToU16(bytes: Uint8Array): Uint16Array {
   const n = bytes.byteLength >> 1;
   const out = new Uint16Array(n);
   for (let i = 0; i < n; i++) out[i] = bytes[2 * i] | (bytes[2 * i + 1] << 8);
   return out;
 }
+
+/** uint32 LE の並び。 */
+export function bytesToU32(bytes: Uint8Array): Uint32Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return Uint32Array.from({ length: bytes.byteLength >> 2 }, (_, i) => view.getUint32(4 * i, true));
+}
+
+/** base64(zlib(uint16 LE)) -> Uint16Array */
+export const decodeU16 = async (b64: string): Promise<Uint16Array> => bytesToU16(await inflateBase64(b64));
 
 /** 密度ランク（uint16 0..65535）-> Float32Array [0,1]。 */
 export async function decodeRank(b64: string): Promise<Float32Array> {
@@ -55,7 +63,7 @@ export async function decodeRank(b64: string): Promise<Float32Array> {
   return out;
 }
 
-/** 生カウントグリッド（uint16）。ドットプロット・等高線・ツールチップで使う。 */
+/** 生カウントグリッド（uint16）。ドットプロット・輪郭線・ツールチップで使う。 */
 export async function decodeCounts(b64: string): Promise<Uint16Array> {
   return decodeU16(b64);
 }

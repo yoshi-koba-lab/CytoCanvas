@@ -1,4 +1,4 @@
-/** プロットの絵（密度・散布・等高線・ヒストグラムと、重ねたもの）。軸の範囲が動いている間は、描き直さずに絵を伸び縮みさせる。 */
+/** プロットの絵（密度・散布・輪郭線・ヒストグラムと、重ねたもの）。軸の範囲が動いている間は、描き直さずに絵を伸び縮みさせる。 */
 import { useEffect, useRef } from "react";
 import { CanvasPainter } from "../../layout/painter.ts";
 import { paintContent } from "../../layout/plotContent.ts";

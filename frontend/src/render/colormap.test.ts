@@ -92,7 +92,7 @@ describe("背景", () => {
   });
 });
 
-describe("★線と点のインク（散布・等高線・ヒストグラム・外れ値）", () => {
+describe("★線と点のインク（散布・輪郭線・ヒストグラム・外れ値）", () => {
   /** "#rrggbb" / "rgba(r, g, b, a)" を背景に重ねた実色。 */
   const onBackground = (
     css: string,
@@ -133,7 +133,7 @@ describe("★線と点のインク（散布・等高線・ヒストグラム・�
   });
 
   it("★線と点は背景に対して 4.5:1 以上（黒背景に黒い点を打たない）", () => {
-    // 以前は散布・等高線・ヒストグラムが黒インク決め打ちで、黒背景では消えた
+    // 以前は散布・輪郭線・ヒストグラムが黒インク決め打ちで、黒背景では消えた
     for (const bg of ["light", "dark"] as const) {
       const ink = plotInk(bg);
       for (const key of ["dot", "contour", "histStroke"] as const) {

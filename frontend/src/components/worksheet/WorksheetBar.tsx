@@ -11,6 +11,7 @@ import GateTools from "../gates/GateTools.tsx";
 import Icon from "../Icon.tsx";
 import Menu from "../Menu.tsx";
 import LookMenu from "../plot/LookMenu.tsx";
+import StyleMenu from "../plot/StyleMenu.tsx";
 import Toolbar from "../plot/Toolbar.tsx";
 
 export interface WorksheetBarProps {
@@ -66,6 +67,7 @@ export default function WorksheetBar({ page, onArrange, onAdd, onReset }: Worksh
         </button>
       </div>
       <span className="spacer" />
+      <StyleMenu />
       <LookMenu />
       <ExportMenu
         save={(format) => void exportFigure(format, [page()], active ? `${sampleStem(active)}_gating` : "gating")}

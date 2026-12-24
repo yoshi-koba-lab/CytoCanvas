@@ -3,6 +3,8 @@ import type {
   ClusterSpot, FitResult, GridResponse, HeatResponse, HistogramResponse, PlateResponse,
 } from "../api/types.ts";
 import { decodeCounts, decodeRank } from "./decode.ts";
+import { decodeClusters, decodeRelief } from "./relief/field.ts";
+import type { Clusters, Field } from "./relief/field.ts";
 
 export interface GridData {
   bins: number;
@@ -19,6 +21,10 @@ export interface GridData {
   nInRange: number;
   /** 軸の上限を超えた割合（%）。[X, Y]。 */
   above?: [number, number];
+  /** 立体に描くための高さ。 */
+  relief?: Field;
+  /** 種類ごとの細胞（粒にする）。 */
+  cells?: Clusters;
 }
 
 export interface HistData {
@@ -64,6 +70,8 @@ export interface PlotData {
   layers?: LayerData[];
   /** 格子の色（rank）が、密度ではなくこのチャネルの値。 */
   colored?: string;
+  /** 細胞の種類（grid.cells の kind）の 1 番からのゲート。 */
+  kinds?: readonly string[];
 }
 
 /** 描いている細胞の数。 */
@@ -73,7 +81,10 @@ export const countOf = (d: Pick<PlotData, "grid" | "hist" | "plate" | "heat"> | 
 
 /** base64+zlib の展開が非同期なので Promise になる。 */
 export async function decodeGrid(res: GridResponse): Promise<GridData> {
-  const [rank, counts] = await Promise.all([res.rank ? decodeRank(res.rank) : null, decodeCounts(res.grid)]);
+  const [rank, counts, relief, cells] = await Promise.all([
+    res.rank ? decodeRank(res.rank) : null, decodeCounts(res.grid),
+    res.relief ? decodeRelief(res.relief, res.bins) : null, res.cells ? decodeClusters(res.cells) : null,
+  ]);
   return {
     bins: res.bins,
     xRange: res.x_range,
@@ -84,6 +95,8 @@ export async function decodeGrid(res: GridResponse): Promise<GridData> {
     nInRange: res.n_in_range ?? res.n_events,
     ...(res.clusters ? { clusters: res.clusters } : {}),
     above: [res.x?.off?.[1] ?? 0, res.y?.off?.[1] ?? 0],
+    ...(relief ? { relief } : {}),
+    ...(cells ? { cells } : {}),
   };
 }
 

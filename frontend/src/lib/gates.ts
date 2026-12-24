@@ -233,10 +233,13 @@ export function populationName(gateId: string | null, gates: readonly { id: stri
   return gateId ? (gates.find((g) => g.id === gateId)?.name ?? "（削除されたゲート）") : ROOT_LABEL;
 }
 
+/** 親の集団に対する割合。 */
+export const percentText = (c: GateCounts, detailed = false): string => c.pct_parent.toFixed(detailed ? 2 : 1);
+
 /** プロットに添える、名前と割合。`short` は割合だけ（狭いところ用）。 */
 export function gateText(name: string, c: GateCounts | undefined, detailed = false): { full: string; short: string } {
   if (!c) return { full: name, short: "" };
-  const short = `${c.pct_parent.toFixed(detailed ? 2 : 1)}%`;
+  const short = `${percentText(c, detailed)}%`;
   return { full: detailed ? `${name}  ${c.n.toLocaleString("en-US")} (${short})` : `${name} ${short}`, short };
 }
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import re
 import zlib
 
@@ -112,6 +113,23 @@ def test_alignment_uses_the_real_width() -> None:
     assert left("l") == 200
     assert 200 - left("r") == pytest.approx(2 * (200 - left("c")), abs=0.01)
     assert 20 < 200 - left("r") < 35        # A は 0.6〜0.75 em
+
+
+def test_text_can_lean() -> None:
+    """右へ回す角度（画面の向き）。真左へは true でも書ける。"""
+    def matrix(turn: object) -> list[float]:
+        c = Read(pdf.render(scene(text("A", x=40, y=100, turn=turn)))).content()
+        return [float(v) for v in re.search(r"rg (.*) Tm", c)[1].split()]
+    assert matrix(False) == [1, 0, 0, 1, 40, 200]
+    assert matrix(True) == [0, 1, -1, 0, 40, 200] == matrix(-math.pi / 2)
+    assert matrix(math.pi / 6) == pytest.approx([0.866, -0.5, 0.5, 0.866, 40, 200])
+
+
+def test_an_outline_is_drawn_without_filling() -> None:
+    r = Read(pdf.render(scene([*text("43.9"), ["#ffffff", 4, 0.88]], text("43.9"))))
+    assert r.texts() == ["43.9", "43.9"]
+    assert re.search(r"q /A0 gs 1 1 1 RG 4 w\nBT 1 Tr 1 0 0 1 50 250 Tm\n[^\n]*\nET\nQ\nBT 0\.\d+ [^\n]* rg 1 0",
+                     r.content())
 
 
 def test_lines_and_fills_are_vectors() -> None:

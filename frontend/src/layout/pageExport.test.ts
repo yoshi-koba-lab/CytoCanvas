@@ -25,8 +25,11 @@ const ctxOf = (patch: Partial<PageContext> = {}): PageContext => ({
   samples: [{ sample_id: SID, tube_name: "Tube_001", channels: [] } as unknown as SampleMeta],
   counts: { [SID]: { cells: count(92.3), live: count(81.4), cd4: count(55.55), orphan: count(12) } },
   activeSampleId: SID,
-  env: { specOf: () => DEFAULT_SPEC, fixedRanges: {}, compKey: null, histBins: 256 },
-  look: { colormap: "flowjo", colormapReverse: false, background: "light", showOutliers: true, histSmooth: true },
+  env: { specOf: () => DEFAULT_SPEC, fixedRanges: {}, compKey: null, histBins: 256, style: "standard" },
+  look: {
+    colormap: "flowjo", colormapReverse: false, background: "light", showOutliers: true, histSmooth: true,
+    relief: true, terrain: "terrain", terrainReverse: false,
+  },
   ...patch,
 });
 const tileOf = (gateId: string | null, patch: Partial<Tile> = {}) =>

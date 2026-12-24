@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { plotAxesOf } from "../../lib/channels.ts";
 import { useCompStore } from "../../store/comp.ts";
-import { useDisplayStore, useSpecOf } from "../../store/display.ts";
+import { styleOf, useDisplayStore, useSpecOf } from "../../store/display.ts";
 import type { FigurePage } from "../../store/figure.ts";
 import { refreshGateCountsIfStale } from "../../store/gateCounts.ts";
 import { useGateStore } from "../../store/gates.ts";
@@ -90,9 +90,10 @@ export default function Worksheet({ shown }: { shown: boolean }) {
   const specOf = useSpecOf();
   const fixedRanges = useDisplayStore((s) => s.fixedRanges);
   const histBins = useDisplayStore((s) => s.plot.histBins);
+  const style = useDisplayStore((s) => styleOf(s.plot));
   const env = useMemo<PlotEnv>(
-    () => ({ specOf, fixedRanges, compKey, histBins }),
-    [specOf, fixedRanges, compKey, histBins],
+    () => ({ specOf, fixedRanges, compKey, histBins, style }),
+    [specOf, fixedRanges, compKey, histBins, style],
   );
   const plans = useMemo(() => {
     return tiles.map((t) => planPlot(

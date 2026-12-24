@@ -23,7 +23,7 @@ def test_grid_and_grids_agree_and_columns_are_shared(api_client, tmp_path) -> No
     for item, got in zip(items[:2], many["results"]):
         got = {k: v for k, v in got.items() if k not in ("index", "ok", "elapsed_ms")}
         assert got == api_client.post("/api/plot/grid", json=item).json()
-    # 点と等高線は件数だけで描く。順位を頼まなくても、件数は同じ
+    # 点と輪郭線は件数だけで描く。順位を頼まなくても、件数は同じ
     plain = api_client.post("/api/plot/grid", json={**items[0], "rank": False}).json()
     assert plain["rank"] is None and plain["grid"] == many["results"][0]["grid"]
     # 色を別のチャネルにしても、件数は同じ。色の付くマスも、細胞のいるマスと同じ

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Gate, SampleMeta } from "../api/types.ts";
+import type { Gate, GridRequest, SampleMeta } from "../api/types.ts";
 import { fallbackDisplayRange } from "../lib/ranges.ts";
 import { emptyTile } from "../layout/tiles.ts";
 import { NO_EXTRAS, toggleLayer } from "../lib/extras.ts";
@@ -15,6 +15,7 @@ const env: PlotEnv = {
   fixedRanges: { "PE-A": [0.1, 0.9] },
   histBins: 200,
   compKey: "m1",
+  style: "standard",
 };
 const tile = emptyTile({ xChannel: "FSC-A", yChannel: "PE-A", gateId: "g1" });
 
@@ -182,6 +183,48 @@ describe("重ねるもの", () => {
     expect(job.base).toMatchObject({ req: { z: { channel: "APC-A", range_space: "display" }, rank: true, bins: 512 } });
     expect(view({ ...t, xChannel: "FSC-A", yChannel: "FSC-A" }, "s3").z).toBeNull();
     expect(view({ ...t, mode: "contour" }).z).toBeNull();
+  });
+
+  describe("密度プロットの描き方", () => {
+    const drawn = (style: PlotEnv["style"]) => ({ ...env, style });
+    const plan = (style: PlotEnv["style"], t = tile, gates = gatesOf) => planPlot(t, "s1", drawn(style), samples, gates, false);
+    const req = (...a: Parameters<typeof plan>) => plan(...a).job!.base.req as GridRequest;
+
+    it("スタンダードは、これまでと同じことを頼む。立体の図は、色の代わりに高さを頼む", () => {
+      expect(req("standard")).toMatchObject({ bins: 256, rank: true });
+      expect(req("standard")).not.toHaveProperty("relief");
+      for (const style of ["contour", "model", "bead"] as const) {
+        expect(req(style)).toMatchObject({ bins: 512, rank: false, relief: true, sample_id: "s1", gate_id: "g1", comp_key: "m1" });
+      }
+      expect(plan("contour").key).toBe(plan("model").key); // 同じデータで描ける
+    });
+
+    it("粒だけ、中のゲートごとに分けてもらう。途中にあるだけの集団は、色を抑える", () => {
+      expect(req("contour")).not.toHaveProperty("kinds");
+      expect(req("bead").kinds).toEqual(["g2"]);
+      const top = { ...tile, gateId: null };
+      expect(req("bead", top).kinds).toEqual(["g1", "g2"]); // 奥のものほど後（後のものが優先）
+      expect(overlayOf(top, "s1", drawn("bead"), samples, gatesOf).kinds).toEqual([
+        { id: "g1", color: "#112233", main: false }, { id: "g2", color: "#445566", main: true },
+      ]);
+    });
+
+    it("粒の色を替えても取り直さない。中のゲートの形が変われば、粒だけ取り直す", () => {
+      const changed = (patch: object) => () => new Map(tree.map((g) => [g.id, g.id === "g2" ? { ...g, ...patch } as Gate : g]));
+      expect(plan("bead", tile, changed({ color: "#000000", name: "x" })).key).toBe(plan("bead").key);
+      expect(plan("bead", tile, changed({ lo: 5 })).key).not.toBe(plan("bead").key);
+      expect(plan("contour", tile, changed({ lo: 5 })).key).toBe(plan("contour").key);
+    });
+
+    it("密度のほかの種別・重ね描き・チャネルの値で色を付けた図は、スタンダードのまま", () => {
+      for (const t of [
+        { ...tile, mode: "dot" as const }, { ...tile, mode: "contour" as const },
+        withLayers({ sampleId: "s2" }), { ...tile, extras: { ...NO_EXTRAS, zChannel: "APC-A" } },
+      ]) {
+        expect(overlayOf(t, "s1", drawn("bead"), samples, gatesOf)).toMatchObject({ relief: null, kinds: [] });
+        expect(plan("bead", t).key).toBe(plan("standard", t).key);
+      }
+    });
   });
 
   describe("ヒートマップ", () => {

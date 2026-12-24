@@ -11,6 +11,9 @@ import { beginDrag } from "../../lib/drag.ts";
 import type { DragSession } from "../../lib/drag.ts";
 import { hitLabel, labelSpot, placeLabels } from "../../layout/gateLabels.ts";
 import type { Label } from "../../layout/gateLabels.ts";
+import { sheetSummit } from "../../layout/relief.ts";
+import type { Relief } from "../../layout/relief.ts";
+import { hitRelief, placeRelief, reliefSize, wishOf } from "../../layout/reliefLabels.ts";
 import type { Ax, Drawable, Geom, Px } from "../../layout/gateShape.ts";
 import type { GateCursor } from "../../layout/gateDrag.ts";
 import {
@@ -25,7 +28,6 @@ import {
   pxv,
   rangeParts,
   straightenPolyPx,
-  toGeom,
   vpx,
 } from "../../layout/gateShape.ts";
 import {
@@ -42,18 +44,20 @@ import {
 import { gateColorOf, gateText, quadrantGroupOf } from "../../lib/gates.ts";
 import { backgroundCss, gateInk } from "../../render/colormap.ts";
 import type { Background } from "../../render/colormap.ts";
+import { toHex } from "../../render/oklch.ts";
+import { gateTone, nameInk } from "../../render/relief/look.ts";
 import { gateAt } from "../../store/autoGate.ts";
-import { keysInUse, useCompDragMode, useCompStore } from "../../store/comp.ts";
+import { useCompDragMode } from "../../store/comp.ts";
 import type { PlotMode } from "../../store/display.ts";
 import { createGate, createQuadrants, reshapeGate, useGateEditStore } from "../../store/gateEdit.ts";
-import { compKeyMismatches, gateApplies, useGateStore } from "../../store/gates.ts";
+import { useGateStore } from "../../store/gates.ts";
 import { useCountsOf } from "../../store/gateCounts.ts";
 import { useGatesFor } from "../../store/gateScope.ts";
-import { fluorNames, useSessionStore } from "../../store/session.ts";
 import { useUIStore } from "../../store/ui.ts";
 import { openPopulation } from "../../store/view.ts";
 import type { PlotAxis } from "../plot/frame.ts";
 import GateMenu from "./GateMenu.tsx";
+import ReliefLabels from "./ReliefLabels.tsx";
 
 export interface GateLayerProps {
   /** プロットの枠。操作を受け取り、カーソルの形を付ける。 */
@@ -69,8 +73,9 @@ export interface GateLayerProps {
   gateId: string | null;
   mode: PlotMode;
   background: Background;
-  /** 母集団の子のほかに描くゲート。 */
-  extra?: readonly string[];
+  /** 載せるゲートと、そのうち点線で描くもの（useGateShapes.ts）。 */
+  shapes: readonly Drawable[];
+  dashes: ReadonlyMap<string, string>;
   /** 名前の文字の大きさ（px）。 */
   fontSize: number;
   /** 名前を置けない場所（凡例）。 */
@@ -79,6 +84,10 @@ export interface GateLayerProps {
   detailed?: boolean;
   /** 選択中のプロットか（ハンドルを出しておく）。 */
   active?: boolean;
+  /** 立体の図に載せるとき。山が立っている間（up）は、実線は絵の中にあり、名前は山頂に立てる。 */
+  over?: { relief: Relief; seen: Relief["own"]; up: boolean } | null;
+  /** 引いている・動かしている間は true。 */
+  onBusy?: (busy: boolean) => void;
 }
 
 /** ドラッグや作図の途中。 */
@@ -111,16 +120,13 @@ function draft(act: Act | null, ax: Ax, ay: Ax): Geom | null {
 }
 
 export default function GateLayer(p: GateLayerProps) {
-  const { area, width, height, x, y, sampleId, gateId, mode, background } = p;
+  const { area, width, height, x, y, sampleId, gateId, mode, background, shapes, over, onBusy } = p;
   const root = useRef<SVGGElement | null>(null);
   const clip = `gate-clip-${useId().replace(/\W/g, "")}`;
 
   const gates = useGatesFor(sampleId);
   const counts = useCountsOf(sampleId, p.pool ?? null);
   const selectedId = useGateStore((s) => s.selectedGateId);
-  const compKey = useCompStore((s) => s.compKey);
-  const sample = useSessionStore((s) => s.samples.find((q) => q.sample_id === sampleId));
-  const showAll = useGateEditStore((s) => s.showAll);
   const showLabels = useGateEditStore((s) => s.showLabels);
   const compDrag = useCompDragMode((s) => s.enabled);
 
@@ -128,29 +134,13 @@ export default function GateLayer(p: GateLayerProps) {
   const ax = useMemo(() => makeAx(x.spec, x.range, width, false), [x.spec, x.range, width]);
   const ay = useMemo(() => makeAx(y.spec, y.range, height, true), [y.spec, y.range, height]);
 
-  const shapes = useMemo(() => {
-    const extra = new Set(p.extra);
-    return gates.flatMap((g) => {
-      const here =
-        (g.parent ?? null) === gateId || showAll || extra.has(g.id) ||
-        (!!p.active && g.id === selectedId);
-      const d = here && gateApplies(g, sampleId) ? toGeom(g, x.channel, y.channel, hist) : null;
-      return d ? [d] : [];
-    });
-  }, [gates, gateId, showAll, p.extra, p.active, selectedId, sampleId, x.channel, y.channel, hist]);
-
-  /** 引いたあとに補正が変わったゲート。 */
-  const stale = useMemo(() => {
-    void compKey; // 使っている鍵の一覧は、補正が変わるたびに変わる
-    const inUse = keysInUse(useCompStore.getState());
-    return new Set(compKeyMismatches(gates, inUse, new Set(fluorNames(sample ?? null))).map((g) => g.id));
-  }, [gates, compKey, sample]);
-
   // ---- 途中の状態。いまの値は ref、描き直しは state で
   const [act, setAct] = useState<Act | null>(null);
   const [hover, setHover] = useState(false);
   const [menu, setMenu] = useState<{ gateId: string; x: number; y: number } | null>(null);
-  const live = { ax, ay, shapes, width, height, x, y, hist, sampleId, gateId, labels: [] as Label[], size: p.fontSize };
+  const live = {
+    ax, ay, shapes, width, height, x, y, hist, sampleId, gateId, named: (_: Px): string | null => null,
+  };
   const now = useRef(live);
   now.current = live;
   const busy = useRef<{ act: Act | null; saving: boolean; drag: DragSession | null }>({
@@ -184,6 +174,9 @@ export default function GateLayer(p: GateLayerProps) {
     };
   }, []);
 
+  const editing = act !== null;
+  useEffect(() => onBusy?.(editing), [onBusy, editing]);
+
   // 軸・サンプルが変わったら、途中のものは意味を失う
   useEffect(() => cancel, [cancel, x.channel, y.channel, sampleId, gateId, mode, compDrag]);
 
@@ -215,8 +208,8 @@ export default function GateLayer(p: GateLayerProps) {
     };
     /** 名前の上なら、そのゲート。名前は線より手前に見えている。 */
     const named = (q: Px) => {
-      const { shapes, labels, size } = now.current;
-      const id = hitLabel(labels, q, size);
+      const { shapes, named } = now.current;
+      const id = named(q);
       return id === null ? null : (shapes.find((d) => d.gate.id === id) ?? null);
     };
     const cursor = (c: GateCursor | null) => {
@@ -499,25 +492,49 @@ export default function GateLayer(p: GateLayerProps) {
     d,
     geom: geomOf(d),
     sel: isSelected(d),
-    color: gateInk(gateColorOf(d.gate, gates), background),
+    color: over ? toHex(gateTone(gateColorOf(d.gate, gates))) : gateInk(gateColorOf(d.gate, gates), background),
     // 選んだゲートと、表示中の母集団の子を目立たせる
     opacity: isSelected(d) ? 1
       : (d.gate.parent ?? null) !== gateId ? 0.45 : selectedId ? 0.75 : 1,
   }));
   const colorOf = new Map(items.map((i) => [i.d.gate.id, i]));
 
-  const labels = !showLabels ? [] : placeLabels(
-    [...items].sort((a, b) => Number(b.sel) - Number(a.sel)).flatMap(({ d, geom }) => {
+  const first = showLabels ? [...items].sort((a, b) => Number(b.sel) - Number(a.sel)) : [];
+  const names = () => {
+    const labels = placeLabels(first.flatMap(({ d, geom }) => {
       const spot = labelSpot(geom, ax, ay, p.fontSize);
       return spot ? [{ id: d.gate.id, ...gateText(d.gate.name, counts?.[d.gate.id], p.detailed), ...spot }] : [];
-    }),
-    width, height, p.fontSize, p.taken,
-  );
-  now.current.labels = labels;
+    }), width, height, p.fontSize, p.taken);
+    now.current.named = (q) => hitLabel(labels, q, p.fontSize);
+    return labels.map((l) => {
+      const it = colorOf.get(l.id)!;
+      return (
+        <text
+          key={l.id} className={it.sel ? "gate-label sel" : "gate-label"}
+          x={l.x} y={l.y} fill={it.color} opacity={it.opacity} fontSize={p.fontSize}
+        >
+          {l.text}
+        </text>
+      );
+    });
+  };
+  const summits = ({ relief, seen, up }: NonNullable<typeof over>) => {
+    const to = { ax, ay, size: reliefSize(width, first.length, !!p.detailed), detailed: !!p.detailed };
+    const labels = placeRelief(first.flatMap(({ d, geom }) =>
+      wishOf({ id: d.gate.id, name: d.gate.name, geom }, counts?.[d.gate.id], to,
+             up ? sheetSummit(relief, { id: d.gate.id, geom }, width, seen) : null) ?? []), width, height, to.size);
+    now.current.named = (q) => hitRelief(labels, q.x, q.y);
+    return (
+      <ReliefLabels
+        labels={labels} paper={relief.paper} lookOf={(id) => colorOf.get(id)!} moving={!!moving}
+        colorOf={(id) => toHex(nameInk(gateTone(gateColorOf(colorOf.get(id)!.d.gate, gates)), background))}
+      />
+    );
+  };
 
   const repeats = crossRepeats(shapes);
   const lines = items.map(({ d, geom, sel, color, opacity }) => {
-    const dash = stale.has(d.gate.id) ? "5 3" : d.swapped ? "2 3" : undefined;
+    const dash = p.dashes.get(d.gate.id);
     let body = "";
     let band = null;
     if (geom.k === "quad") {
@@ -541,8 +558,9 @@ export default function GateLayer(p: GateLayerProps) {
     }
     if (!body) return null;
     const open = geom.k === "quad" || band;
+    const look = ["gate-shape", sel && "sel", over?.up && !dash && "away"].filter(Boolean).join(" ");
     return (
-      <g key={d.gate.id} className={sel ? "gate-shape sel" : "gate-shape"} opacity={opacity}>
+      <g key={d.gate.id} className={look} opacity={opacity}>
         {band}
         <path className="gate-under" d={body} fill={open ? "none" : color} strokeDasharray={dash} />
         <path className="gate-core" d={body} stroke={color} strokeDasharray={dash} />
@@ -582,17 +600,7 @@ export default function GateLayer(p: GateLayerProps) {
         <rect width={width} height={height} fill="none" />
         <g clipPath={`url(#${clip})`}>
           {lines}
-          {labels.map((l) => {
-            const it = colorOf.get(l.id)!;
-            return (
-              <text
-                key={l.id} className={it.sel ? "gate-label sel" : "gate-label"}
-                x={l.x} y={l.y} fill={it.color} opacity={it.opacity} fontSize={p.fontSize}
-              >
-                {l.text}
-              </text>
-            );
-          })}
+          {over ? summits(over) : names()}
           {grips}
           <Preview act={act} height={height} />
         </g>

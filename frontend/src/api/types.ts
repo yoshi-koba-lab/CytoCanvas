@@ -416,12 +416,16 @@ export interface GridRequest {
   bins?: number;
   sigma?: number;
   comp_key?: string | null;
-  /** 密度の順位（色）も返すか。点と等高線は、件数だけあれば描ける。 */
+  /** 密度の順位（色）も返すか。点と輪郭線は、件数だけあれば描ける。 */
   rank?: boolean;
   /** 色を、密度ではなくこのチャネルの値（マスごとの平均）にする。 */
   z?: AxisRequest;
   /** これらのサンプルの細胞を、1枚にまとめて描く。 */
   pool?: string[];
+  /** 立体に描くための高さも返す。 */
+  relief?: boolean;
+  /** 細胞を1つずつ、このゲートの並びのどれに入るかで分けて返す（いくつかに入れば、後のもの）。 */
+  kinds?: string[];
 }
 
 export interface GridResponse {
@@ -440,6 +444,10 @@ export interface GridResponse {
   y?: { off?: [number, number] };
   /** 色にしたのがクラスタの番号のとき: クラスタごとの、細胞の数と場所（display）。 */
   clusters?: ClusterSpot[];
+  /** 高さ（backend/core/relief.py。読むのは render/relief/field.ts）。 */
+  relief?: { density: string; share: string };
+  /** 同じマスの、同じ種類の細胞のまとまり。 */
+  cells?: { at: string; kind: string; n: string };
 }
 
 export interface ClusterSpot {

@@ -14,13 +14,20 @@ import type { AxisSpec } from "../../render/axis.ts";
 import { legendOf, paintLegend } from "../../layout/legend.ts";
 import { SvgPainter } from "../../layout/painter.ts";
 import { contentOf, countAxisOf } from "../../layout/plotContent.ts";
+import { crossRepeats } from "../../layout/gateShape.ts";
+import { reliefOf, tickLines } from "../../layout/relief.ts";
+import { gateColorOf } from "../../lib/gates.ts";
 import type { PlotData } from "../../render/plotData.ts";
+import type { ReliefStyle } from "../../render/relief/field.ts";
 import { fitAxis } from "../../store/axes.ts";
-import { useCompStore } from "../../store/comp.ts";
+import { useCompDragMode, useCompStore } from "../../store/comp.ts";
 import { axisCount, hasPlane, lookOf, useDisplayStore } from "../../store/display.ts";
 import { fallbackDisplayRange } from "../../lib/ranges.ts";
 import type { AxisKey, PlotMode } from "../../store/display.ts";
+import { useCountsOf } from "../../store/gateCounts.ts";
 import { useGateEditStore } from "../../store/gateEdit.ts";
+import { useGateStore } from "../../store/gates.ts";
+import { useGatesFor } from "../../store/gateScope.ts";
 import { useImagesStore } from "../../store/images.ts";
 import { useChannelLabeler } from "../../store/labels.ts";
 import type { AxisSetup, Overlay } from "../../store/plotRequest.ts";
@@ -28,6 +35,7 @@ import { useRem } from "../../store/prefs.ts";
 import { useSessionStore } from "../../store/session.ts";
 import CompDragLayer from "../CompDragLayer.tsx";
 import GateLayer from "../gates/GateLayer.tsx";
+import { useGateDashes, useGateShapes } from "../gates/useGateShapes.ts";
 import Icon from "../Icon.tsx";
 import Axis from "./Axis.tsx";
 import type { AxisChange } from "./Axis.tsx";
@@ -36,6 +44,8 @@ import FitMark from "./FitMark.tsx";
 import HeatLayer from "./HeatLayer.tsx";
 import PlateLayer from "./PlateLayer.tsx";
 import PlotCanvas from "./PlotCanvas.tsx";
+import ReliefCanvas from "./ReliefCanvas.tsx";
+import ReliefSingle from "./ReliefSingle.tsx";
 import { frameFor, squareIn, withoutOverlap } from "./frame.ts";
 import type { Mark } from "./frame.ts";
 
@@ -111,13 +121,15 @@ export default function Plot(p: PlotProps) {
 
   // ---- 絵の中身と凡例
   const look = useDisplayStore(useShallow((s) => lookOf(s.plot)));
-  const [x0, x1] = seenX;
   const labelOf = useChannelLabeler(sampleId);
+  const style = useRef<ReliefStyle | null>(null);
+  // ウェルの色は、バーを動かしている間も付いてくる
+  const [x0, x1] = mode === "plate" ? seenX : [0, 0];
   const content = useMemo(() => {
-    const c = contentOf(mode, data, over, look, labelOf);
-    // ウェルの色は、バーを動かしている間も付いてくる
+    const c = contentOf(mode, data, over, look, labelOf, style.current);
     return c.plate ? { ...c, plate: { ...c.plate, range: [x0, x1] as [number, number] } } : c;
   }, [mode, data, over, look, labelOf, x0, x1]);
+  useEffect(() => { style.current = content.relief; }, [content]);
   const counts = useMemo(() => countAxisOf(content), [content]);
   const fontSize = (p.single ? 0.8125 : 0.6875) * rem;
   const legend = useMemo(() => {
@@ -135,6 +147,26 @@ export default function Plot(p: PlotProps) {
       .filter((t) => t.at >= -1 && t.at <= side + 1);
   const xMarks = x.channel && !table ? withoutOverlap(marksOf(x.spec, seenX), 0.6875 * rem) : [];
   const yMarks = hist ? countMarks(counts.top, side) : y.channel && !flat ? marksOf(y.spec, seenY) : [];
+
+  // ---- ゲートと、立体の図
+  const shapes = useGateShapes({
+    sampleId, gateId, x: x.channel, y: hist ? null : y.channel, hist, extra: p.extraGates, active,
+  });
+  const dashes = useGateDashes(sampleId, shapes);
+  const gates = useGatesFor(sampleId);
+  const relief = useMemo(() => {
+    if (!content.relief) return null;
+    const repeats = crossRepeats(shapes);
+    return reliefOf(content, shapes.map(({ gate, geom }) => ({
+      id: gate.id, geom, color: gateColorOf(gate, gates), repeat: repeats.has(gate.id), dashed: dashes.has(gate.id),
+    })), x.spec, y.spec, p.single);
+  }, [content, shapes, dashes, gates, x.spec, y.spec, p.single]);
+  const seen = useMemo(() => ({ x: seenX, y: seenY }), [seenX, seenY]);
+  const stage = useMemo(() => ({ ...size, left, top, side }), [size, left, top, side]);
+  const lines = useMemo(() => (relief
+    ? { x: tickLines({ spec: x.spec, range: seenX }, side), y: tickLines({ spec: y.spec, range: seenY }, side) }
+    : { x: [], y: [] }), [relief, x.spec, y.spec, seenX, seenY, side]);
+  const gateCounts = useCountsOf(relief && p.single ? sampleId : null, over.pool);
 
   // ---- 囲んで拡大
   const [area, setArea] = useState<HTMLDivElement | null>(null);
@@ -168,6 +200,15 @@ export default function Plot(p: PlotProps) {
       },
     });
   };
+
+  // 場所を決める操作の間は、山を寝かせて真上から見る
+  const [busy, setBusy] = useState(false);
+  const picked = useGateStore((s) => active && shapes.some((d) => d.editable && d.gate.id === s.selectedGateId));
+  const mixing = useCompDragMode((s) => s.enabled) && active;
+  const up = !!relief && look.relief && !editing && !busy && !picked && !mixing && !zoom && !live.x && !live.y;
+  const [flatNow, setFlatNow] = useState(true);
+  /** 単一プロットで、板が傾いている（軸やゲートは、傾いた図のほうに出す）。 */
+  const lifted = !!relief && !!p.single && (up || !flatNow);
 
   // ---- 細胞の画像
   const compKey = useCompStore((s) => s.compKey);
@@ -205,10 +246,20 @@ export default function Plot(p: PlotProps) {
   return (
     <div
       ref={box}
-      className={`plot${active ? " active" : ""}${p.single ? " single" : ""}${data.loading && !empty ? " loading" : ""}`}
+      className={`plot${active ? " active" : ""}${p.single ? " single" : ""}${data.loading && !empty ? " loading" : ""}${
+        relief ? " relief" : ""}${up ? " up" : ""}${lifted ? " lifted" : ""}`}
     >
       {size.w > 0 && (
         <>
+          {relief && !p.single && <ReliefCanvas relief={relief} stage={stage} up={up} seen={seen} ticks={lines} />}
+          {relief && p.single && (
+            <ReliefSingle
+              relief={relief} counts={grid!.counts} stage={stage} up={up} onFlat={setFlatNow}
+              x={x} y={y} seen={seen} ticks={lines} shapes={shapes} dashes={dashes} gates={gates} gateCounts={gateCounts}
+              sampleId={sampleId} pool={pool} channels={sample?.channels ?? []} labelOf={labelOf}
+              onChannel={(a, channel) => onAxes({ [a]: { channel } })}
+            />
+          )}
           <svg className="plot-ticks" width={size.w} height={size.h} aria-hidden="true">
             <g transform={`translate(${left} ${top + side})`}>
               {xMarks.map((m) => (
@@ -254,15 +305,16 @@ export default function Plot(p: PlotProps) {
             onMouseDown={onDown}
             onDoubleClick={() => onAxes({ x: { range: null }, ...(flat ? {} : { y: { range: null } }) })}
           >
-            <PlotCanvas content={content} side={side} x={seenX} y={seenY} />
+            {!relief && <PlotCanvas content={content} side={side} x={seenX} y={seenY} />}
             <svg className="plot-over" width={side} height={side}>
               {!data.note && plane && <GateLayer
                 area={area} width={side} height={side}
                 x={{ channel: x.channel, spec: x.spec, range: seenX }}
                 y={{ channel: hist ? null : y.channel, spec: hist ? COUNT : y.spec, range: hist ? [0, 1] : seenY }}
                 sampleId={sampleId} pool={pool} gateId={gateId} mode={mode} background={look.background}
-                extra={p.extraGates} fontSize={fontSize} taken={legend?.taken}
-                detailed={p.single} active={active}
+                shapes={shapes} dashes={dashes} fontSize={fontSize} taken={legend?.taken}
+                detailed={p.single} active={active} onBusy={setBusy}
+                over={relief && { relief, seen, up }}
               />}
               {fit && x.channel && active && !editing && !data.note && (
                 <FitMark

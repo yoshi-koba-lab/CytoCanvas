@@ -47,6 +47,10 @@ export const STYLE_KEYS = [
   "showOutliers",
   "histBins",
   "histSmooth",
+  "style",
+  "relief",
+  "terrain",
+  "terrainReverse",
 ] as const satisfies readonly (keyof PlotSettings)[];
 
 /** ワークシートに書ける表示変換（core/wscheck.py の DISPLAY_TYPES）。 */

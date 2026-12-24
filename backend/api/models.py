@@ -241,12 +241,16 @@ class GridRequest(Req):
     bins: int = 512
     sigma: float = 1.2
     comp_key: str | None = None
-    #: 密度の順位（色）も返すか。点と等高線は、件数だけあれば描ける。
+    #: 密度の順位（色）も返すか。点と輪郭線は、件数だけあれば描ける。
     rank: bool = True
     #: 色を、密度ではなくこのチャネルの値（マスごとの平均）にする。
     z: AxisRequest | None = None
     #: これらのサンプルの細胞を、1枚にまとめて描く（``sample_id`` は軸の決まりごとに使う）
     pool: list[str] | None = None
+    #: 立体に描くための高さも返す（core/relief.py）。
+    relief: bool = False
+    #: 細胞を、入っているゲートで分けて返す（``relief`` のとき）。両方に入っていれば、後のゲートの細胞とする。
+    kinds: list[str] | None = None
 
 
 class GridResponse(Res):

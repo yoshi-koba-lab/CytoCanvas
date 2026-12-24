@@ -18,11 +18,15 @@
 .toolbar .sep { margin: 0 var(--sp-1); }
 .toolbar .spacer { flex: 1 1 0; }
 .toolbar.narrow { gap: var(--sp-2); }
-.toolbar.narrow :is(.tb-label, .tb-label ~ svg) { display: none; }
+.toolbar.narrow > :not(.style-btn) :is(.tb-label, .tb-label ~ svg),
+.toolbar.tight :is(.sep, .tb-label, .tb-label ~ svg),
+.toolbar.bare > .plot-n { display: none; }
 /* 名前の欄は、狭ければ縮む。先に次の段へ送られると、ボタンだけが下の段に残る */
 .toolbar.narrow > .tb-sample { flex: 100 1 8rem; max-width: 12.5rem; }
 .toolbar.narrow > .tb-sample > select { flex: 1 1 0; width: 0; min-width: 0; }
 .toolbar.narrow > .tb-pop { flex: 100 1 6.5rem; min-width: 0; max-width: 9rem; }
+.toolbar.tight > .tb-sample { flex-basis: 6.25rem; }
+.toolbar.tight > .tb-pop { flex-basis: 5.25rem; }
 .tb-pop {
   max-width: 16rem;
   gap: var(--sp-2);
@@ -113,6 +117,52 @@
   fill: var(--accent-bg);
   stroke: var(--accent);
 }
+
+/* ---- 立体の図（等高線・模型・粒） ------------------------------------------- */
+.plot-relief {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: opacity 120ms;
+}
+.plot.loading .plot-relief {
+  opacity: 0.55;
+  transition: opacity 200ms 250ms;
+}
+.plot.relief .plot-area { box-shadow: none; }
+.plot.relief .plot-ticks g { transition: translate 300ms var(--ease); }
+/* 傾けた図では、軸もゲートも図のほうに出す */
+.plot.relief.single :is(.plot-ticks, .axis-zone, .plot-area) { transition: opacity 160ms; }
+.plot.lifted :is(.plot-ticks, .axis-zone, .plot-area) {
+  opacity: 0;
+  pointer-events: none;
+}
+.relief-single {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.relief-single.up { cursor: grab; pointer-events: auto; }
+.relief-single.up:active { cursor: grabbing; }
+.orbit-floor {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.orbit-over {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+.orbit-tick { font-size: var(--fs-xs); }
+.orbit-name {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+.orbit-name:hover { text-decoration: underline; }
+
 .plot-message {
   position: absolute;
   top: 50%;
@@ -421,7 +471,7 @@ body.axis-dragging-x * { cursor: ew-resize !important; user-select: none !import
   color: var(--text-3);
   pointer-events: none;
 }
-.chan-menu-q { width: 100%; padding-left: var(--sp-8); }
+.chan-menu-search > .chan-menu-q { width: 100%; padding-left: var(--sp-8); }
 .chan-menu-list {
   max-height: min(29rem, 60vh);
   overflow-y: auto;

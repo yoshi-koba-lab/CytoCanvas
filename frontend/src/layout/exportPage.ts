@@ -4,19 +4,30 @@
  * 相手（layout/painter.ts）が PNG・SVG・PDF のどれでも、ここの手順は1つ。
  * 座標と文字の大きさは CSS px（紙の上では 1 px = 0.75 pt。2列で 18.4 cm）。
  */
-import type { DisplaySpec, Gate } from "../api/types.ts";
+import type { DisplaySpec, Gate, GateCounts } from "../api/types.ts";
 import type { AxisSpec } from "../render/axis.ts";
 import { ticksForDisplayRange } from "../render/axis.ts";
 import { backgroundInk } from "../render/colormap.ts";
+import type { Background } from "../render/colormap.ts";
+import { rgbHex, toHex } from "../render/oklch.ts";
+import { orbitView } from "../render/relief/camera.ts";
+import type { Pose, Stage } from "../render/relief/camera.ts";
+import { drawScene } from "../render/relief/gl.ts";
+import type { Scene } from "../render/relief/gl.ts";
+import { gateTone, nameInk } from "../render/relief/look.ts";
 import { labelSpot, placeLabels } from "./gateLabels.ts";
 import type { Label } from "./gateLabels.ts";
 import { crossRepeats, makeAx, rangeParts, strokesOf, toGeom } from "./gateShape.ts";
-import { textWidth } from "./painter.ts";
+import type { Drawable } from "./gateShape.ts";
+import { makeCanvas, textWidth } from "./painter.ts";
 import type { Box, Painter } from "./painter.ts";
 import { paintContent } from "./plotContent.ts";
 import type { PlotContent } from "./plotContent.ts";
 import { paintLegend } from "./legend.ts";
 import type { Legend } from "./legend.ts";
+import { orbitAxis, reliefOf, sheetScene, sheetSummit, singleScene, singleSummit, tickLines } from "./relief.ts";
+import type { Relief } from "./relief.ts";
+import { paintReliefLabels, placeRelief, reliefSize, wishOf } from "./reliefLabels.ts";
 
 /** プロットのまわり（左 = Y 軸の名前と目盛、下 = X 軸の目盛と名前、上 = 題名）。 */
 const PAD = { left: 54, right: 12, top: 22, bottom: 40 };
@@ -45,7 +56,10 @@ export interface TileAxis {
 /** プロットに重ねるゲート。 */
 export interface TileGate {
   gate: Gate;
+  /** 図の背景で見える色と、もとの色（白い背景での色）。 */
   color: string;
+  own: string;
+  counts?: GateCounts;
   /** 名前と割合。収まらなければ `short`（割合だけ）。 */
   full: string;
   short: string;
@@ -67,6 +81,8 @@ export interface PageTile {
   legend?: (side: number, size: number, top: number) => Legend | null;
   /** 前のタイルから矢印を引く（前のタイルのゲートの中を描いている）。 */
   arrowFromPrev?: boolean;
+  /** 単一プロットのときだけ: 立体の図を傾ける向き。真上からなら null。 */
+  pose?: Pose | null;
 }
 
 export interface PageOptions {
@@ -156,16 +172,22 @@ function drawAxes(p: Painter, tile: PageTile, { box, plot }: TileLayout): void {
   p.text(box.x + 11, plot.y + plot.h / 2, tile.y.label || tile.y.channel, { ...name, va: "m", turn: true });
 }
 
+type Shape = Drawable & TileGate;
+
+/** 載せるゲートの形。 */
+const shapesOf = ({ gates = [], x, y, content }: PageTile): Shape[] => gates.flatMap((g) => {
+  const d = toGeom(g.gate, x.channel, y.channel, content?.mode === "hist");
+  return d ? [{ ...d, ...g }] : [];
+});
+
 /** ゲートの線・名前・右上の n と %。名前の置き方は画面と同じ。 */
-function drawOver(p: Painter, { x, y, content, gates = [], stats = [], ...tile }: PageTile, plot: Box): void {
+function drawOver(p: Painter, tile: PageTile, plot: Box, shapes: readonly Shape[], relief: Relief | null): void {
+  const { x, y, content, stats = [] } = tile;
   const ax = makeAx(x.display, x.range, plot.w, false);
   const ay = makeAx(y.display, y.range, plot.h, true);
-  const shapes = gates.flatMap((g) => {
-    const d = toGeom(g.gate, x.channel, y.channel, content?.mode === "hist");
-    return d ? [{ ...d, ...g }] : [];
-  });
+  const up = !!relief && !!content?.look.relief; // 立っている図では、線は絵の中にある
   const repeats = crossRepeats(shapes);
-  for (const { gate, geom, color } of shapes) {
+  for (const { gate, geom, color, own } of up ? [] : shapes) {
     if (repeats.has(gate.id)) continue;
     if ("holes" in geom && geom.holes?.length) {
       // 除いたところのある区間は、線だけだと、どちらが残した側か分からない
@@ -175,8 +197,9 @@ function drawOver(p: Painter, { x, y, content, gates = [], stats = [], ...tile }
         p.rect(at, { fill: color, alpha: 0.1 });
       }
     }
+    const stroke = relief ? toHex(gateTone(own)) : color;
     for (const { pts, closed } of strokesOf(geom, ax, ay))
-      p.path(pts.map((q) => [plot.x + q.x, plot.y + q.y]), { stroke: color, width: 1.3 }, closed);
+      p.path(pts.map((q) => [plot.x + q.x, plot.y + q.y]), { stroke, width: 1.3 }, closed);
   }
 
   const heat = content?.mode === "heat"; // 右上は、色の目盛が使う
@@ -185,38 +208,122 @@ function drawOver(p: Painter, { x, y, content, gates = [], stats = [], ...tile }
     const y = heat ? plot.h * 0.02 : 3 + i * (FS.stats + 2);
     return { id: "", text: s, x: heat ? 4 : plot.w - 4 - w, y: y + 0.8 * FS.stats, w };
   });
-  const legend = tile.legend?.(plot.w, FS.stats, stats.length * (FS.stats + 2)) ?? null;
-  const names = placeLabels(shapes.flatMap(({ gate, geom, full, short }) => {
-    const spot = labelSpot(geom, ax, ay, FS.gate);
-    return spot ? [{ id: gate.id, full, short, ...spot }] : [];
-  }), plot.w, plot.h, FS.gate, [...lines, ...(legend?.taken ?? [])]);
   const background = content?.look.background ?? "light";
-  const paper = background === "dark" ? "#000000" : "#ffffff";
+  const paper = relief ? rgbHex(relief.paper.board) : background === "dark" ? "#000000" : "#ffffff";
   const write = (l: Label, size: number, color: string, bold: boolean) => {
     const at = { x: plot.x + l.x, y: plot.y + l.y };
     p.rect({ x: at.x - 2, y: at.y - 0.8 * size - 1, w: l.w + 4, h: size + 1 }, { fill: paper, alpha: 0.72 });
     p.text(at.x, at.y, l.text, { size, color, bold });
   };
+  if (relief) {
+    for (const l of lines) write(l, FS.stats, relief.paper.ink, false);
+    const seen = { x: x.range, y: y.range };
+    const detailed = tile.pose !== undefined;
+    const size = reliefSize(plot.w, shapes.length, detailed);
+    const wishes = shapes.flatMap((d) => wishOf(
+      { id: d.gate.id, name: d.gate.name, geom: d.geom }, d.counts, { ax, ay, size, detailed },
+      up ? sheetSummit(relief, { id: d.gate.id, geom: d.geom }, plot.w, seen) : null) ?? []);
+    const taken = lines.map((l) => ({ x: l.x, y: l.y - FS.stats, w: l.w, h: FS.stats * 1.3 }));
+    paintReliefLabels(p, placeRelief(wishes, plot.w, plot.h, size, { taken }), plot, relief.paper, inkOf(shapes, background));
+    return;
+  }
+  const legend = tile.legend?.(plot.w, FS.stats, stats.length * (FS.stats + 2)) ?? null;
+  const names = placeLabels(shapes.flatMap(({ gate, geom, full, short }) => {
+    const spot = labelSpot(geom, ax, ay, FS.gate);
+    return spot ? [{ id: gate.id, full, short, ...spot }] : [];
+  }), plot.w, plot.h, FS.gate, [...lines, ...(legend?.taken ?? [])]);
   if (content && legend) paintLegend(p, content, legend, plot);
   for (const l of lines) write(l, FS.stats, backgroundInk(background), false);
   const colorOf = new Map(shapes.map((d) => [d.gate.id, d.color]));
   for (const l of names) write(l, FS.gate, colorOf.get(l.id)!, true);
 }
 
+// ---------------------------------------------------------------------------
+// 立体の図
+// ---------------------------------------------------------------------------
+/** 立体の図の、ゲートの名前の色。 */
+const inkOf = (shapes: readonly Shape[], background: Background) => (id: string): string =>
+  toHex(nameInk(gateTone(shapes.find((d) => d.gate.id === id)?.own ?? "#808080"), background));
+
+/** 描く向きによらない部分。立体に描く図でなければ null。 */
+function reliefFor({ content, x, y, pose }: PageTile, shapes: readonly Shape[]): Relief | null {
+  if (!content?.relief) return null;
+  const repeats = crossRepeats(shapes);
+  return reliefOf(content, shapes.map(({ gate, geom, own }) => ({ id: gate.id, geom, color: own, repeat: repeats.has(gate.id) })),
+                  x.display, y.display, pose !== undefined);
+}
+
+const seenIn = ({ x, y }: PageTile, side: number) => ({
+  seen: { x: x.range, y: y.range },
+  ticks: {
+    x: tickLines({ spec: x.display, range: x.range }, side), y: tickLines({ spec: y.display, range: y.range }, side),
+  },
+});
+
+function drawPicture(p: Painter, at: Box, scene: Scene): void {
+  p.picture(at, (fine) => {
+    const g = makeCanvas(at.w * fine, at.h * fine);
+    if (!drawScene(g, scene, fine, fine >= 4 ? 1 : 1.5)) throw new Error("立体の図を描けませんでした。もう一度書き出してください。");
+    return g.canvas;
+  });
+}
+
+/** 並べた図。山と影は、枠の少し外にも出る。 */
+function drawSheet(p: Painter, tile: PageTile, { box, plot }: TileLayout, relief: Relief): void {
+  const at = { x: box.x, y: plot.y - 8, w: box.w, h: plot.h + 24 };
+  const stage: Stage = { w: at.w, h: at.h, left: plot.x - at.x, top: 8, side: plot.w };
+  const { seen, ticks } = seenIn(tile, plot.w);
+  drawPicture(p, at, sheetScene(relief, stage, tile.content!.look.relief ? 1 : 0, seen, ticks));
+}
+
+/** 傾けた図。目盛と名前は、板の辺に沿って書く。 */
+function drawOrbit(p: Painter, tile: PageTile, { box, plot }: TileLayout, shapes: readonly Shape[], relief: Relief, pose: Pose): void {
+  const at = { x: box.x, y: plot.y - 4, w: box.w, h: box.y + box.h - plot.y + 4 };
+  const stage: Stage = { w: at.w, h: at.h, left: plot.x - at.x, top: 4, side: plot.w };
+  const { x, y, content, stats = [] } = tile;
+  const { paper } = relief;
+  const { seen, ticks } = seenIn(tile, plot.w);
+  p.rect(at, { fill: paper.around });
+  drawPicture(p, at, singleScene(relief, stage, pose, seen, ticks, content!.grid!.counts));
+  const view = orbitView(stage, pose);
+  for (const axis of ["x", "y"] as const) {
+    const { display, range, label, channel } = tile[axis];
+    const a = orbitAxis(view, pose, axis, { spec: display, range }, plot.w, FS.tick);
+    for (const t of a.ticks) p.text(at.x + t.x, at.y + t.y, t.label, { size: FS.tick, color: paper.soft, ha: "c", va: "m" });
+    p.text(at.x + a.name.x, at.y + a.name.y, label || channel, { size: FS.axis, color: paper.ink, ha: "c", va: "m", angle: a.name.angle });
+  }
+  stats.forEach((s, i) => p.text(at.x + at.w - 6, at.y + 4 + i * (FS.stats + 2), s, { size: FS.stats, color: paper.soft, ha: "r", va: "t" }));
+  const size = reliefSize(plot.w, shapes.length, true);
+  const to = {
+    ax: makeAx(x.display, x.range, plot.w, false), ay: makeAx(y.display, y.range, plot.h, true), size, detailed: true,
+  };
+  const wishes = shapes.flatMap((d) => wishOf(
+    { id: d.gate.id, name: d.gate.name, geom: d.geom }, d.counts, to, singleSummit(relief, d.gate.id, view, seen)) ?? []);
+  const wide = Math.max(0, ...stats.map((s) => textWidth(s, FS.stats)));
+  const taken = wide ? [{ x: at.w - 6 - wide, y: 0, w: wide, h: 4 + stats.length * (FS.stats + 2) }] : [];
+  paintReliefLabels(p, placeRelief(wishes, at.w, at.h, size, { taken }), at, paper, inkOf(shapes, content!.look.background));
+}
+
 function drawTile(p: Painter, tile: PageTile, at: TileLayout): void {
   const table = tile.content?.mode === "heat";
   const lay = table ? { ...at, plot: tableBox(at) } : at;
   const { box, plot } = lay;
-  if (tile.content) paintContent(p, tile.content, plot);
-  else if (tile.note) {
-    p.text(plot.x + plot.w / 2, plot.y + plot.h / 2, tile.note,
-           { size: FS.stats, color: MUTED, ha: "c", va: "m" });
+  const shapes = shapesOf(tile);
+  const relief = reliefFor(tile, shapes);
+  if (relief && tile.pose) drawOrbit(p, tile, lay, shapes, relief, tile.pose);
+  else {
+    if (relief) drawSheet(p, tile, lay, relief);
+    else if (tile.content) paintContent(p, tile.content, plot);
+    else if (tile.note) {
+      p.text(plot.x + plot.w / 2, plot.y + plot.h / 2, tile.note,
+             { size: FS.stats, color: MUTED, ha: "c", va: "m" });
+    }
+    if (!table) {
+      if (!relief) p.rect(plot, { stroke: INK, width: 1 });
+      drawAxes(p, tile, lay);
+    }
+    if (tile.content) drawOver(p, tile, plot, shapes, relief);
   }
-  if (!table) {
-    p.rect(plot, { stroke: INK, width: 1 });
-    drawAxes(p, tile, lay);
-  }
-  if (tile.content) drawOver(p, tile, plot);
 
   const tx = box.x + PAD.left * 0.35;
   p.text(tx, box.y + 2, tile.title ?? "", { size: FS.title, color: INK, va: "t", bold: true });

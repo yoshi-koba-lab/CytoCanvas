@@ -32,11 +32,17 @@ export interface TextStyle {
   bold?: boolean;
   /** 左へ 90° 回す（Y 軸の名前）。 */
   turn?: boolean;
+  /** (x, y) を中心に、右へ回す角度（ラジアン）。 */
+  angle?: number;
+  /** 文字は塗らず、縁だけを引く。絵の上の文字を読めるように、先に下へ敷く。 */
+  outline?: { color: string; width: number; alpha: number };
 }
 
 export interface Painter {
   /** 格子の点（密度・散布）。`paper` は点の無いところの色（null = 透明）。 */
   dots(bins: number, groups: readonly Dots[], paper: string | null, b: Box): void;
+  /** 線や文字にできない絵。`draw` は、1px あたりの画素数を受け取って、b の大きさの絵を返す。 */
+  picture(b: Box, draw: (fine: number) => HTMLCanvasElement): void;
   rect(b: Box, style: ShapeStyle): void;
   path(pts: Point[], style: ShapeStyle, close?: boolean): void;
   text(x: number, y: number, s: string, style: TextStyle): void;
@@ -50,12 +56,14 @@ export function circle(x: number, y: number, r: number): Point[] {
   ]);
 }
 
-const FONT_STACK = "'Helvetica Neue', Helvetica, Arial, 'Hiragino Sans', 'Yu Gothic', sans-serif";
+export const FONT_STACK = "'Helvetica Neue', Helvetica, Arial, 'Hiragino Sans', 'Yu Gothic', sans-serif";
 const fontOf = (size: number, bold?: boolean) => `${bold ? "700 " : ""}${size}px ${FONT_STACK}`;
 
 /** y から、文字の下端（baseline）まで。どの形式でも同じ位置に出すため、書体に聞かずに決める。 */
 const drop = (t: TextStyle) =>
   t.va === "t" ? 0.8 * t.size : t.va === "m" ? 0.34 * t.size : t.va === "b" ? -0.16 * t.size : 0;
+
+const angleOf = (t: TextStyle) => t.angle ?? (t.turn ? -Math.PI / 2 : 0);
 
 export function makeCanvas(w: number, h: number): CanvasRenderingContext2D {
   const c = document.createElement("canvas");
@@ -90,8 +98,9 @@ function paintBehind(g: CanvasRenderingContext2D, color: string, x: number, y: n
   g.restore();
 }
 
-/** 紙の図として足りる細かさ（600 dpi）。 */
+/** 紙の図として足りる細かさ（点は 600 dpi、陰影のある絵は 400 dpi）。 */
 const PRINT = 600 / 96;
+const SHADED = 400 / 96;
 
 /**
  * 点の絵を PNG にする（PDF と SVG 用）。
@@ -144,6 +153,14 @@ export class CanvasPainter implements Painter {
     if (paper) paintBehind(g, paper, x, y, w, h);
   }
 
+  picture(b: Box, draw: (fine: number) => HTMLCanvasElement): void {
+    const { g, fine } = this;
+    g.save();
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.drawImage(draw(fine), Math.round(b.x * fine), Math.round(b.y * fine), Math.round(b.w * fine), Math.round(b.h * fine));
+    g.restore();
+  }
+
   private shape(style: ShapeStyle, trace: () => void): void {
     const { g } = this;
     g.globalAlpha = style.alpha ?? 1;
@@ -178,11 +195,18 @@ export class CanvasPainter implements Painter {
     const { g } = this;
     g.save();
     g.translate(x, y);
-    if (t.turn) g.rotate(-Math.PI / 2);
+    g.rotate(angleOf(t));
     g.font = fontOf(t.size, t.bold);
-    g.fillStyle = t.color;
     g.textAlign = t.ha === "c" ? "center" : t.ha === "r" ? "right" : "left";
-    g.fillText(s, 0, drop(t));
+    if (t.outline) {
+      g.globalAlpha = t.outline.alpha;
+      g.strokeStyle = t.outline.color;
+      g.lineWidth = t.outline.width;
+      g.strokeText(s, 0, drop(t));
+    } else {
+      g.fillStyle = t.color;
+      g.fillText(s, 0, drop(t));
+    }
     g.restore();
   }
 }
@@ -218,6 +242,13 @@ export class SvgPainter implements Painter {
     );
   }
 
+  picture(b: Box, draw: (fine: number) => HTMLCanvasElement): void {
+    this.parts.push(
+      `<image x="${n2(b.x)}" y="${n2(b.y)}" width="${n2(b.w)}" height="${n2(b.h)}" ` +
+        `preserveAspectRatio="none" xlink:href="${draw(SHADED).toDataURL("image/png")}"/>`,
+    );
+  }
+
   rect(b: Box, style: ShapeStyle): void {
     this.parts.push(
       `<rect x="${n2(b.x)}" y="${n2(b.y)}" width="${n2(b.w)}" height="${n2(b.h)}" ${SvgPainter.look(style)}/>`,
@@ -233,12 +264,17 @@ export class SvgPainter implements Painter {
   text(x: number, y: number, s: string, t: TextStyle): void {
     if (!s) return;
     const anchor = t.ha === "c" ? "middle" : t.ha === "r" ? "end" : "start";
-    const at = t.turn
-      ? `transform="translate(${n2(x)},${n2(y)}) rotate(-90)" y="${n2(drop(t))}"`
+    const angle = angleOf(t);
+    const at = angle
+      ? `transform="translate(${n2(x)},${n2(y)}) rotate(${n2((angle * 180) / Math.PI)})" y="${n2(drop(t))}"`
       : `x="${n2(x)}" y="${n2(y + drop(t))}"`;
+    const paint = t.outline
+      ? `fill="none" stroke="${esc(t.outline.color)}" stroke-width="${n2(t.outline.width)}" ` +
+        `stroke-linejoin="round" opacity="${t.outline.alpha}"`
+      : `fill="${esc(t.color)}"`;
     this.parts.push(
       `<text ${at} font-family="${FONT_STACK}" font-size="${n2(t.size)}"` +
-        `${t.bold ? ' font-weight="700"' : ""} fill="${esc(t.color)}" text-anchor="${anchor}" ` +
+        `${t.bold ? ' font-weight="700"' : ""} ${paint} text-anchor="${anchor}" ` +
         `xml:space="preserve">${esc(s)}</text>`,
     );
   }
@@ -280,6 +316,10 @@ export class ScenePainter implements Painter {
     this.ops.push(["image", b.x, b.y, b.w, b.h, this.images.push(dotsUrl(bins, groups, paper, b.w)) - 1]);
   }
 
+  picture(b: Box, draw: (fine: number) => HTMLCanvasElement): void {
+    this.ops.push(["image", b.x, b.y, b.w, b.h, this.images.push(draw(SHADED).toDataURL("image/png")) - 1]);
+  }
+
   rect(b: Box, s: ShapeStyle): void {
     this.ops.push(["rect", b.x, b.y, b.w, b.h, hex(s.fill), hex(s.stroke), s.width ?? 1, s.alpha ?? 1]);
   }
@@ -292,10 +332,12 @@ export class ScenePainter implements Painter {
 
   text(x: number, y: number, s: string, t: TextStyle): void {
     if (!s) return;
-    const dy = drop(t);
+    const [dy, angle] = [drop(t), t.angle ?? !!t.turn];
+    const [sin, cos] = angle === true ? [-1, 0] : [Math.sin(Number(angle)), Math.cos(Number(angle))];
     this.ops.push([
-      "text", t.turn ? x + dy : x, t.turn ? y : y + dy, t.ha ?? "l", t.size, hex(t.color),
-      !!t.bold, !!t.turn, s, textWidth(s, t.size, t.bold),
+      "text", x - sin * dy, y + cos * dy, t.ha ?? "l", t.size, hex(t.color),
+      !!t.bold, angle, s, textWidth(s, t.size, t.bold),
+      ...(t.outline ? [[hex(t.outline.color), t.outline.width, t.outline.alpha]] : []),
     ]);
   }
 
